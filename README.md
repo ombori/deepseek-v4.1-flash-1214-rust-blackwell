@@ -6,7 +6,7 @@ This repository (`ombori/deepseek-v4.1-flash-1214-rust-blackwell`) supersedes ou
 
 Derived from and inspired by Tobias Lütke's [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch) (Apache-2.0) — see [`NOTICE`](./NOTICE) and [Inspirations, References & Attributions](#inspirations-references--attributions). Runs natively on **[PhyStack](https://build.phystack.com)** for edge inference.
 
-![DeepSeek-V4.1-Flash-1214 v0.2.0 Benchmark Overview on 4x RTX PRO 6000 Blackwell Max-Q](./assets/benchmark_overview.png)
+![DeepSeek-V4.1-Flash-1214 v0.4.0 Benchmark Overview on 4x RTX PRO 6000 Blackwell Max-Q](./assets/benchmark_overview.png)
 
 ---
 
