@@ -188,6 +188,28 @@ pub fn dspark_fixed_k_env() -> Option<usize> {
     })
 }
 
+/// Wave 69A: Reads the per-GPU single-wave strip-attention ceiling for the DP cost model
+/// (`SAGE_SINGLE_WAVE_MAX_B` / `SAGE_ATTN_STRIP_CAP`, default `2048`).
+#[must_use]
+pub fn dp_single_wave_max_b_env() -> usize {
+    static MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_B.get_or_init(|| {
+        let strip_cap = std::env::var("SAGE_ATTN_STRIP_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(2048);
+        match std::env::var("SAGE_SINGLE_WAVE_MAX_B")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+        {
+            Some(v) => strip_cap.min(v),
+            None => strip_cap,
+        }
+    })
+}
+
 /// Reads the `SAGE_COPY_DRAFT_MAX_K` environment override once (default [`COPY_DRAFT_MAX_K`] = `31`).
 ///
 /// Setting `SAGE_COPY_DRAFT_MAX_K=5` or `SAGE_COPY_DRAFT_MAX_K=0` cleanly disables wide
@@ -767,6 +789,9 @@ pub struct DsparkController {
     copy_wide_costs_us: [CostWindow; 2],
     /// Total B=1 rounds served by wide Copy-Draft verify (`k > COPY_LADDER_BASE_K`).
     copy_wide_rounds: u64,
+    /// Wave 69A: Explicit per-GPU single-wave strip-attention ceiling (`0` = defer to
+    /// [`dp_single_wave_max_b_env`], default `2048`).
+    dp_single_wave_limit: usize,
 }
 
 impl Default for DsparkController {
@@ -848,6 +873,26 @@ impl DsparkController {
             copy_max_k: COPY_DRAFT_MAX_K,
             copy_wide_costs_us: [Self::EMPTY_COST; 2],
             copy_wide_rounds: 0,
+            dp_single_wave_limit: 0,
+        }
+    }
+
+    /// Wave 69A: Configures the explicit per-GPU single-wave strip-attention ceiling
+    /// (`0` defers to [`dp_single_wave_max_b_env`], default `2048`).
+    #[inline]
+    pub const fn set_dp_single_wave_limit(&mut self, limit: usize) {
+        self.dp_single_wave_limit = limit;
+    }
+
+    /// Wave 69A: Returns the effective per-GPU single-wave strip-attention ceiling used to
+    /// price the 1-wave -> 2-wave cliff in [`Self::estimated_dp_step_us`].
+    #[inline]
+    #[must_use]
+    pub fn effective_dp_single_wave_limit(&self) -> usize {
+        if self.dp_single_wave_limit > 0 {
+            self.dp_single_wave_limit
+        } else {
+            dp_single_wave_max_b_env()
         }
     }
 
@@ -861,7 +906,10 @@ impl DsparkController {
     }
 
     #[inline]
-    const fn depths_for_mut(&mut self, is_stochastic: bool) -> &mut [DepthCalibrator; DSPARK_MAX_K] {
+    const fn depths_for_mut(
+        &mut self,
+        is_stochastic: bool,
+    ) -> &mut [DepthCalibrator; DSPARK_MAX_K] {
         if is_stochastic {
             &mut self.depths_stoch
         } else {
@@ -870,7 +918,11 @@ impl DsparkController {
     }
 
     #[inline]
-    const fn dp_depths_for(&self, cb: usize, is_stochastic: bool) -> &[DepthCalibrator; DSPARK_MAX_K] {
+    const fn dp_depths_for(
+        &self,
+        cb: usize,
+        is_stochastic: bool,
+    ) -> &[DepthCalibrator; DSPARK_MAX_K] {
         if cb >= 1 {
             if is_stochastic {
                 &self.dp_long_depths_stoch
@@ -1058,7 +1110,11 @@ impl DsparkController {
     pub fn expected_committed_tokens_for(&self, k: usize, is_stochastic: bool) -> f64 {
         let mut expected = 1.0f64;
         let mut cum = 1.0f64;
-        for depth in self.depths_for(is_stochastic).iter().take(k.min(DSPARK_MAX_K)) {
+        for depth in self
+            .depths_for(is_stochastic)
+            .iter()
+            .take(k.min(DSPARK_MAX_K))
+        {
             cum *= depth.fast_mean.clamp(0.0, 1.0);
             expected += cum;
         }
@@ -1252,9 +1308,9 @@ impl DsparkController {
         // Short context (`cb = 0`) has negligible MLA KV cost so `wide_cliff = 0` preserves
         // `c16/c32/c64` cold-start & coding `K = 5/7`, while long context (`cb = 1, 2`) prices
         // the real 4x MLA KV bandwidth drop (~10 ms scaled cliff on `ctx32k` at `b=64 -> b=96`).
-        let is_wide_dp = |local_b: usize| -> bool {
-            ep_n >= 2 && local_b.saturating_mul(ep_n) > 64
-        };
+        let is_wide_dp =
+            |local_b: usize| -> bool { ep_n >= 2 && local_b.saturating_mul(ep_n) > 64 };
+        let single_wave_limit = self.effective_dp_single_wave_limit();
         let analytic = |local_b: usize| -> f64 {
             let b = size_f64(local_b.max(1));
             let bw_floor = if ep_n <= 1 { 8_200.0 } else { 9_000.0 };
@@ -1264,8 +1320,7 @@ impl DsparkController {
             // compute-saturated W4A4/MXFP4 TC slope (`55 + 30 = 85 us/tok`, matching `48 ms @ 256`
             // -> `110 ms @ 1024` = `81 us/tok` real slope) above `128` where expert weights are
             // fully amortized.
-            let high_slope =
-                200.0 * (b - 16.0).clamp(0.0, 112.0) + 55.0 * (b - 128.0).max(0.0);
+            let high_slope = 200.0 * (b - 16.0).clamp(0.0, 112.0) + 55.0 * (b - 128.0).max(0.0);
             let ctx_per_tok = match cb {
                 0 => 30.0,
                 1 => 120.0,
@@ -1280,11 +1335,11 @@ impl DsparkController {
             } else {
                 0.0
             };
-            // Wave 63B: Multi-GPU DP super-batch crosses the 1-wave -> 2-wave strip-attention
-            // cliff at `local_b > 1024` (`attn_strip_cap.min(1024)`), adding an extra strip
-            // attention + AG wave (~16 ms measured on 4x RTX PRO 6000: 110 ms at 1024 vs 165 ms
-            // at 1536). Pricing the cliff prevents K=5 (1536) from starving K=3 (1024, 1-wave).
-            let two_wave_cliff = if ep_n >= 2 && local_b > 1024 {
+            // Wave 63B / 69A: Price the 1-wave -> 2-wave strip-attention cliff ONLY above the
+            // active `single_wave_limit` (`attn_strip_cap`, default `2048`, or `SAGE_SINGLE_WAVE_MAX_B`),
+            // so single-wave `local_b = 1536` (`C=1024 K=5`) and `2048` (`C=2048 K=3` / `C=4096 K=1`)
+            // are never penalized by a phantom +16 ms 2-wave cliff.
+            let two_wave_cliff = if ep_n >= 2 && local_b > single_wave_limit {
                 16_000.0
             } else {
                 0.0
@@ -1393,12 +1448,7 @@ impl DsparkController {
     /// Estimated DP-Attention batched `DSpark` draft duration (microseconds) for
     /// `local_draft_tokens = max_rank_cnt * k` and draft depth `k`.
     #[must_use]
-    pub fn estimated_dp_draft_us(
-        &self,
-        local_draft_tokens: usize,
-        k: usize,
-        ep_n: usize,
-    ) -> f64 {
+    pub fn estimated_dp_draft_us(&self, local_draft_tokens: usize, k: usize, ep_n: usize) -> f64 {
         if k == 0 {
             return 0.0;
         }
@@ -1598,10 +1648,7 @@ impl DsparkController {
             } else {
                 12
             }
-        } else if chosen_k == COPY_LADDER_BASE_K
-            && chosen_k < max_legal_k
-            && exp5_cb >= 4.0
-        {
+        } else if chosen_k == COPY_LADDER_BASE_K && chosen_k < max_legal_k && exp5_cb >= 4.0 {
             12
         } else {
             50
@@ -1630,18 +1677,13 @@ impl DsparkController {
                     c >= 2
                         && c < chosen_k
                         && is_legal(c)
-                        && dp_pad_local_b_shared(
-                            max_rank_cnt.saturating_mul(c + 1),
-                            local_cap,
-                        )
-                        .saturating_mul(ep_n)
+                        && dp_pad_local_b_shared(max_rank_cnt.saturating_mul(c + 1), local_cap)
+                            .saturating_mul(ep_n)
                             <= 64
                 })
             {
-                let b_pad_n = dp_pad_local_b_shared(
-                    max_rank_cnt.saturating_mul(k_narrow + 1),
-                    local_cap,
-                );
+                let b_pad_n =
+                    dp_pad_local_b_shared(max_rank_cnt.saturating_mul(k_narrow + 1), local_cap);
                 if self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_n)]
                     .median()
                     .is_none()
@@ -1650,32 +1692,40 @@ impl DsparkController {
                 }
             }
         }
-        // Wave 63B: Whenever a high-concurrency DP batch (`max_rank_cnt * (max_legal_k + 1) > 1024`)
-        // has already measured its current choice (`chosen_pad`) but has NEVER measured the
-        // single-wave strip-attention ceiling `k_1w` (`local_b <= 1024`, e.g., C=1024 K=3 -> `1024`),
-        // probe `k_1w` ONCE immediately (works even when C=64/256 ran earlier in the same `cb`!).
-        if ep_n >= 2 && chosen_k > 0 {
+        // Wave 63B / 69A: Whenever a high-concurrency DP batch (`max_pad > 1024`) has already
+        // measured its current choice (`chosen_pad`) but has NEVER measured the lower anchor
+        // bucket `k_1w` (`<= single_wave_limit` if crossing into 2-wave, else `<= 1024` so e.g.
+        // C=1024 measures BOTH `K=5 (1536)` on step 1 and `K=3 (1024)` on step 2), probe `k_1w`
+        // ONCE immediately so the controller chooses empirically from real silicon timings!
+        if ep_n >= 2 && max_legal_k > 0 {
             let max_pad =
                 dp_pad_local_b_shared(max_rank_cnt.saturating_mul(max_legal_k + 1), local_cap);
             let chosen_pad =
                 dp_pad_local_b_shared(max_rank_cnt.saturating_mul(chosen_k + 1), local_cap);
-            if max_pad > 1024
+            let single_wave_limit = self.effective_dp_single_wave_limit();
+            let probe_cap = if single_wave_limit < max_pad {
+                single_wave_limit
+            } else {
+                1024
+            };
+            let upper_measured = (chosen_k > 0
                 && self.dp_step_bucket_us[cb][dp_bucket_idx(chosen_pad)]
                     .median()
-                    .is_some()
+                    .is_some())
+                || self.dp_step_bucket_us[cb][dp_bucket_idx(max_pad)]
+                    .median()
+                    .is_some();
+            if max_pad > probe_cap
+                && upper_measured
                 && let Some(k_1w) = CANDIDATES.iter().copied().rev().find(|&c| {
                     c >= 1
                         && is_legal(c)
-                        && dp_pad_local_b_shared(
-                            max_rank_cnt.saturating_mul(c + 1),
-                            local_cap,
-                        ) <= 1024
+                        && dp_pad_local_b_shared(max_rank_cnt.saturating_mul(c + 1), local_cap)
+                            <= probe_cap
                 })
             {
-                let b_pad_1w = dp_pad_local_b_shared(
-                    max_rank_cnt.saturating_mul(k_1w + 1),
-                    local_cap,
-                );
+                let b_pad_1w =
+                    dp_pad_local_b_shared(max_rank_cnt.saturating_mul(k_1w + 1), local_cap);
                 if k_1w != chosen_k
                     && self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_1w)]
                         .median()
@@ -1843,9 +1893,10 @@ impl DsparkController {
             .unwrap_or(0);
         if best_k < max_legal {
             let max_probe_overhead = (self.estimated_cost_us(0).max(1_000.0) * 1.5).min(20_000.0);
-            let probe_overhead = (self.estimated_cost_us(max_legal) - self.estimated_cost_us(best_k))
-                .abs()
-                .clamp(1_000.0, max_probe_overhead);
+            let probe_overhead = (self.estimated_cost_us(max_legal)
+                - self.estimated_cost_us(best_k))
+            .abs()
+            .clamp(1_000.0, max_probe_overhead);
             if self.look_budget_us >= probe_overhead {
                 self.look_budget_us -= probe_overhead;
                 return max_legal;
@@ -1994,12 +2045,7 @@ impl DsparkController {
             } else {
                 None
             };
-            return self.choose_b1_strategy(
-                mode,
-                max_extra.min(DSPARK_MAX_K),
-                stoch_pld,
-                dspark,
-            );
+            return self.choose_b1_strategy(mode, max_extra.min(DSPARK_MAX_K), stoch_pld, dspark);
         }
 
         let eff_max = self.effective_copy_max_k();
@@ -2165,8 +2211,7 @@ impl DsparkController {
             self.copy_wide_rounds = self.copy_wide_rounds.saturating_add(1);
         }
         if k_base > 0 {
-            self.pld_buckets[Self::pld_bucket_idx(ngram_len)]
-                .observe(k_base, acc.min(k_base));
+            self.pld_buckets[Self::pld_bucket_idx(ngram_len)].observe(k_base, acc.min(k_base));
         }
 
         // Progressive Copy-Draft width ladder update (`5 -> 15 -> 31`, immediate fallback on <50%).
@@ -2577,9 +2622,7 @@ fn echo_rank_step_cost_us(
     } else {
         let t = size_f64(rank_lane_count.saturating_mul(max_dspark_k).max(1));
         let base = if eff_ep <= 1 { 1_200.0 } else { 1_350.0 };
-        base + 150.0 * size_f64(max_dspark_k)
-            + 90.0 * t.min(16.0)
-            + 150.0 * (t - 16.0).max(0.0)
+        base + 150.0 * size_f64(max_dspark_k) + 90.0 * t.min(16.0) + 150.0 * (t - 16.0).max(0.0)
     };
     (verify_us + draft_us).max(1.0)
 }
@@ -2631,8 +2674,7 @@ fn echo_fill_rank_slack(
             if delta == 0 || delta > slack {
                 continue;
             }
-            let gain =
-                echo_lane_expected_tokens(lane, next) - echo_lane_expected_tokens(lane, cur);
+            let gain = echo_lane_expected_tokens(lane, next) - echo_lane_expected_tokens(lane, cur);
             let gain_per_tok = gain / size_f64(delta);
             if gain_per_tok <= 1e-9 {
                 continue;
@@ -2789,8 +2831,7 @@ fn echo_step_up_rank_bucket(
             .iter()
             .map(|&i| echo_lane_expected_tokens(&lanes[i], vlens[i]))
             .sum();
-        let cur_cost =
-            echo_rank_step_cost_us(cur_bucket, rank_indices.len(), max_dspark_k, eff_ep);
+        let cur_cost = echo_rank_step_cost_us(cur_bucket, rank_indices.len(), max_dspark_k, eff_ep);
         let cur_tps = cur_exp / cur_cost;
 
         let mut trial_vlens = vlens.to_vec();
@@ -3097,7 +3138,9 @@ mod tests {
     #[test]
     fn cold_start_calibration_preserves_raw_confidences() {
         let ctrl = DsparkController::new();
-        let raw = [0.92, 0.81, 0.64, 0.45, 0.22, 0.15, 0.10, 0.08, 0.06, 0.04, 0.02];
+        let raw = [
+            0.92, 0.81, 0.64, 0.45, 0.22, 0.15, 0.10, 0.08, 0.06, 0.04, 0.02,
+        ];
         assert_eq!(ctrl.calibrate_confidences(raw), raw);
     }
 
@@ -3674,9 +3717,8 @@ mod tests {
     fn dp_adaptive_selects_k7_on_high_acceptance_at_low_c_and_drops_to_k5_when_tail_collapses() {
         let mut ctrl = DsparkController::new();
         // Cold-start priors at depths 5..6 are conservative (0.55, 0.45): C=1 starts at K=5.
-        let cold_k = ctrl.choose_dp_adaptive_dspark_k(
-            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
-        );
+        let cold_k =
+            ctrl.choose_dp_adaptive_dspark_k(1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K);
         assert_eq!(
             cold_k, 5,
             "conservative cold-start priors for depths 5..6 should start at K=5"
@@ -3686,16 +3728,14 @@ mod tests {
         for _ in 0..10 {
             ctrl.observe_dp_batch_acceptance(7, &[7, 7, 7, 7], false);
         }
-        let k_c1 = ctrl.choose_dp_adaptive_dspark_k(
-            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
-        );
+        let k_c1 =
+            ctrl.choose_dp_adaptive_dspark_k(1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K);
         assert_eq!(
             k_c1, 7,
             "high acceptance at C=1 must select K=7 (exp_tok gain outweighs small extra cost)"
         );
-        let k_c8 = ctrl.choose_dp_adaptive_dspark_k(
-            8, 2, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
-        );
+        let k_c8 =
+            ctrl.choose_dp_adaptive_dspark_k(8, 2, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K);
         assert_eq!(
             k_c8, 7,
             "high acceptance at C=8 (B_pad=16 shared by k=5 and k=7) must select K=7"
@@ -3703,22 +3743,37 @@ mod tests {
 
         // Wave 44A + Wave 60A: Calibrated `high_slope = 200.0` lets high-acceptance `c64..c512`
         // select `K = 7` while `nb > 512` remains capped at `K <= 5` so large batches stay lean.
-        let k_c64 = ctrl.choose_dp_adaptive_dspark_k(
-            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
-        );
+        let k_c64 =
+            ctrl.choose_dp_adaptive_dspark_k(64, 16, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K);
         assert_eq!(
             k_c64, 7,
             "high-acceptance c64 coding must select K=7 with calibrated high_slope=200.0, got {k_c64}"
         );
         let k_c512 = ctrl.choose_dp_adaptive_dspark_k(
-            512, 128, 4, 2048, 8192, 0, false, false, DSPARK_MAX_K,
+            512,
+            128,
+            4,
+            2048,
+            8192,
+            0,
+            false,
+            false,
+            DSPARK_MAX_K,
         );
         assert_eq!(
             k_c512, 7,
             "Wave 60A: high-acceptance c512 must unlock K=7 under Super-Batch, got {k_c512}"
         );
         let k_c520 = ctrl.choose_dp_adaptive_dspark_k(
-            520, 130, 4, 2048, 8192, 0, false, false, DSPARK_MAX_K,
+            520,
+            130,
+            4,
+            2048,
+            8192,
+            0,
+            false,
+            false,
+            DSPARK_MAX_K,
         );
         assert!(
             k_c520 <= COPY_LADDER_BASE_K,
@@ -3726,9 +3781,8 @@ mod tests {
         );
 
         // Stochastic depths are tracked independently of greedy depths!
-        let k_stoch_cold = ctrl.choose_dp_adaptive_dspark_k(
-            1, 1, 4, 1024, 4096, 0, true, false, DSPARK_MAX_K,
-        );
+        let k_stoch_cold =
+            ctrl.choose_dp_adaptive_dspark_k(1, 1, 4, 1024, 4096, 0, true, false, DSPARK_MAX_K);
         assert_eq!(
             k_stoch_cold, 5,
             "stochastic calibrators must remain isolated from greedy high-acceptance updates"
@@ -3738,9 +3792,8 @@ mod tests {
         for _ in 0..12 {
             ctrl.observe_dp_batch_acceptance(7, &[5, 5, 5, 5], false);
         }
-        let k_tail_drop = ctrl.choose_dp_adaptive_dspark_k(
-            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
-        );
+        let k_tail_drop =
+            ctrl.choose_dp_adaptive_dspark_k(1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K);
         assert_eq!(
             k_tail_drop, 5,
             "when depths 5..6 acceptance collapses, C=1 must drop cleanly back to K=5"
@@ -3766,9 +3819,8 @@ mod tests {
         }
 
         // 1. Analytical SM120 fallback must immediately trim C=256 (local_b=64) to K=0 (plain decode).
-        let k_analytic = ctrl.choose_dp_adaptive_dspark_k(
-            256, 64, 4, 1024, 4096, 1, true, false, DSPARK_MAX_K,
-        );
+        let k_analytic =
+            ctrl.choose_dp_adaptive_dspark_k(256, 64, 4, 1024, 4096, 1, true, false, DSPARK_MAX_K);
         assert_eq!(
             k_analytic, 0,
             "low acceptance (~2.5 tok/step) at C=256 (local_b=64) must trim to K=0 on SM120 fallback"
@@ -3787,9 +3839,8 @@ mod tests {
             ctrl.observe_dp_draft_bucket(192, 31_000.0);
             ctrl.observe_dp_draft_bucket(320, 48_000.0);
         }
-        let k_measured = ctrl.choose_dp_adaptive_dspark_k(
-            256, 64, 4, 1024, 4096, 1, true, false, DSPARK_MAX_K,
-        );
+        let k_measured =
+            ctrl.choose_dp_adaptive_dspark_k(256, 64, 4, 1024, 4096, 1, true, false, DSPARK_MAX_K);
         assert_eq!(
             k_measured, 0,
             "measured C=256 bucket costs must pick K=0 (plain decode beats fixed K=5)"
@@ -4064,8 +4115,10 @@ mod tests {
 
         let mut rank_sums = [0usize; 2];
         for (i, (&vlen, lane)) in lens.iter().zip(lanes.iter()).enumerate() {
-            let max_allowed =
-                1 + lane.max_extra.min(lane.dspark_k + lane.sa_chain_k).min(MAX_CHAINED_VERIFY_K);
+            let max_allowed = 1 + lane
+                .max_extra
+                .min(lane.dspark_k + lane.sa_chain_k)
+                .min(MAX_CHAINED_VERIFY_K);
             assert!(
                 (1..=max_allowed).contains(&vlen),
                 "lane {i}: vlen={vlen} outside 1..={max_allowed}"
@@ -4139,21 +4192,45 @@ mod tests {
             dp_ctrl.observe_dp_batch_acceptance(11, &[11, 11, 11, 11], false);
         }
         let k_dp_c1_default = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
-            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            1,
+            1,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_dp_c1_default, DSPARK_DEFAULT_MAX_K,
             "C=1 DP adaptive under default cap must stay at K=7"
         );
         let k_dp_c1 = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
-            1, 1, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+            1,
+            1,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_MAX_K,
         );
         assert_eq!(
             k_dp_c1, 11,
             "C=1 DP adaptive with high acceptance must unlock K=11"
         );
         let k_dp_c8 = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
-            8, 2, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+            8,
+            2,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_MAX_K,
         );
         assert_eq!(
             k_dp_c8, DSPARK_MAX_DP_BATCH_K,
@@ -4252,7 +4329,15 @@ mod tests {
             dp_ctrl.observe_dp_batch_acceptance(7, &[acc; 8], false);
         }
         let k_c64_analytic = dp_ctrl.choose_dp_adaptive_dspark_k_capped(
-            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            64,
+            16,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_c64_analytic, 7,
@@ -4269,7 +4354,15 @@ mod tests {
             dp_measured.observe_dp_batch_acceptance(7, &[acc; 8], false);
         }
         let k_c64_measured = dp_measured.choose_dp_adaptive_dspark_k_capped(
-            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            64,
+            16,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_c64_measured, 7,
@@ -4284,7 +4377,15 @@ mod tests {
         let mut c16_high = DsparkController::new();
         // Cold-start cb=0 starts at K=5 (never prematurely trapped at K=3 before observing depths 3..5).
         let cold_c16 = c16_high.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             cold_c16, 5,
@@ -4301,7 +4402,15 @@ mod tests {
             c16_high.expected_committed_tokens_for(7, false)
         );
         let k_c16_unmeas = c16_high.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert!(
             matches!(k_c16_unmeas, 5 | 7),
@@ -4316,14 +4425,30 @@ mod tests {
             c16_high.observe_dp_step_bucket(32, 2, 38_000.0);
         }
         let k_c16_cb0_meas = c16_high.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_c16_cb0_meas, 7,
             "high-acceptance c16 coding (cb=0, measured 20/25/27ms) must select K=7, got {k_c16_cb0_meas}"
         );
         let k_c16_cb2_meas = c16_high.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 2, false, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            2,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_c16_cb2_meas, 7,
@@ -4347,7 +4472,15 @@ mod tests {
             c64_high.expected_committed_tokens_for(7, false)
         );
         let k_c64 = c64_high.choose_dp_adaptive_dspark_k_capped(
-            64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            64,
+            16,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_c64, 7,
@@ -4374,7 +4507,15 @@ mod tests {
             ctx32k.observe_dp_step_bucket(24, 2, 35_000.0);
         }
         let k_ctx32k_prior = ctx32k.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 2, true, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            2,
+            true,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_ctx32k_prior, 3,
@@ -4386,7 +4527,15 @@ mod tests {
             ctx32k.observe_dp_step_bucket(32, 2, 38_000.0);
         }
         let k_ctx32k_measured = ctx32k.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 2, true, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            2,
+            true,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_ctx32k_measured, 3,
@@ -4398,7 +4547,15 @@ mod tests {
             c8_ctrl.observe_dp_batch_acceptance(7, &high_acc_16, false);
         }
         let k_c8 = c8_ctrl.choose_dp_adaptive_dspark_k_capped(
-            8, 2, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            8,
+            2,
+            4,
+            1024,
+            4096,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_c8, 7,
@@ -4416,7 +4573,15 @@ mod tests {
             .collect();
         for _ in 0..100 {
             let _ = ctrl.choose_dp_adaptive_dspark_k_capped(
-                64, 16, 4, 1024, 4096, 0, false, false, DSPARK_DEFAULT_MAX_K,
+                64,
+                16,
+                4,
+                1024,
+                4096,
+                0,
+                false,
+                false,
+                DSPARK_DEFAULT_MAX_K,
             );
             ctrl.observe_dp_batch_acceptance_varlen_cb(&c64_outcomes, 0, false);
         }
@@ -4438,10 +4603,26 @@ mod tests {
             ctrl.observe_dp_step_bucket(24, 2, 38_000.0);
         }
         let k_step1 = ctrl.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 2, false, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            2,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         let k_step2 = ctrl.choose_dp_adaptive_dspark_k_capped(
-            16, 4, 4, 1024, 4096, 2, false, false, DSPARK_DEFAULT_MAX_K,
+            16,
+            4,
+            4,
+            1024,
+            4096,
+            2,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert!(
             k_step1 == 3 || k_step2 == 3,
@@ -4455,7 +4636,15 @@ mod tests {
         //    and `local_b=768` timing are measured before adapting!
         let mut ctrl_512 = DsparkController::new();
         let k_512_cb0 = ctrl_512.choose_dp_adaptive_dspark_k_capped(
-            512, 128, 4, 1024, 4096, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            512,
+            128,
+            4,
+            1024,
+            4096,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_512_cb0, 5,
@@ -4466,7 +4655,15 @@ mod tests {
         //    and `local_b=1024` timing are measured before adapting!
         let mut ctrl_1024 = DsparkController::new();
         let k_1024_cb0 = ctrl_1024.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 1024, 4096, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            1024,
+            4096,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_1024_cb0, 3,
@@ -4477,7 +4674,15 @@ mod tests {
         //    rather than blindly locking to K=0 before measuring the bucket!
         let mut ctrl_1024_cb1 = DsparkController::new();
         let k_1024_cb1 = ctrl_1024_cb1.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 1024, 4096, 1, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            1024,
+            4096,
+            1,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_1024_cb1, 3,
@@ -4485,7 +4690,15 @@ mod tests {
         );
         let mut ctrl_512_cb1 = DsparkController::new();
         let k_512_cb1 = ctrl_512_cb1.choose_dp_adaptive_dspark_k_capped(
-            512, 128, 4, 1024, 4096, 1, true, true, DSPARK_DEFAULT_MAX_K,
+            512,
+            128,
+            4,
+            1024,
+            4096,
+            1,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_512_cb1, 5,
@@ -4507,7 +4720,15 @@ mod tests {
             ctrl_1024.observe_dp_batch_acceptance(3, &[3, 3, 3, 3, 2, 2], true);
         }
         let k_1024_meas = ctrl_1024.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 1024, 4096, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            1024,
+            4096,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_1024_meas, 3,
@@ -4522,7 +4743,15 @@ mod tests {
         // and MUST probe K=5 on cold start at both cb=0 and cb=1!
         let mut ctrl_cb0 = DsparkController::new();
         let k_cold_cb0 = ctrl_cb0.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_cold_cb0, 5,
@@ -4531,7 +4760,15 @@ mod tests {
 
         let mut ctrl_cb1 = DsparkController::new();
         let k_cold_cb1 = ctrl_cb1.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 2048, 8192, 1, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            1,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_cold_cb1, 5,
@@ -4553,7 +4790,15 @@ mod tests {
             ctrl_cb0.observe_dp_batch_acceptance(5, &[5, 5, 5, 4, 4, 5], true);
         }
         let k_meas = ctrl_cb0.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_meas, 5,
@@ -4583,7 +4828,15 @@ mod tests {
         }
         for (nb, mr) in [(128, 32), (256, 64), (512, 128)] {
             let k = ctrl_k7.choose_dp_adaptive_dspark_k_capped(
-                nb, mr, 4, 2048, 8192, 0, false, false, DSPARK_DEFAULT_MAX_K,
+                nb,
+                mr,
+                4,
+                2048,
+                8192,
+                0,
+                false,
+                false,
+                DSPARK_DEFAULT_MAX_K,
             );
             assert_eq!(
                 k, 7,
@@ -4591,7 +4844,15 @@ mod tests {
             );
         }
         let k_576 = ctrl_k7.choose_dp_adaptive_dspark_k_capped(
-            576, 144, 4, 2048, 8192, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            576,
+            144,
+            4,
+            2048,
+            8192,
+            0,
+            false,
+            false,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_576, 5,
@@ -4602,7 +4863,15 @@ mod tests {
         for cb in [0, 1] {
             let mut ctrl_2048 = DsparkController::new();
             let k_2048 = ctrl_2048.choose_dp_adaptive_dspark_k_capped(
-                2048, 512, 4, 2048, 8192, cb, true, true, DSPARK_DEFAULT_MAX_K,
+                2048,
+                512,
+                4,
+                2048,
+                8192,
+                cb,
+                true,
+                true,
+                DSPARK_DEFAULT_MAX_K,
             );
             assert_eq!(
                 k_2048, 3,
@@ -4614,7 +4883,15 @@ mod tests {
         for cb in [0, 1] {
             let mut ctrl_4096 = DsparkController::new();
             let k_4096 = ctrl_4096.choose_dp_adaptive_dspark_k_capped(
-                4096, 1024, 4, 2048, 8192, cb, true, true, DSPARK_DEFAULT_MAX_K,
+                4096,
+                1024,
+                4,
+                2048,
+                8192,
+                cb,
+                true,
+                true,
+                DSPARK_DEFAULT_MAX_K,
             );
             assert_eq!(
                 k_4096, 1,
@@ -4637,7 +4914,15 @@ mod tests {
             ctrl_2048_meas.observe_dp_batch_acceptance(3, &[3, 3, 3, 3, 2, 3], true);
         }
         let k_2048_meas = ctrl_2048_meas.choose_dp_adaptive_dspark_k_capped(
-            2048, 512, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            2048,
+            512,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_2048_meas, 3,
@@ -4656,7 +4941,15 @@ mod tests {
             ctrl_4096_meas.observe_dp_batch_acceptance(1, &[1, 1, 1, 1, 1, 0], true);
         }
         let k_4096_meas = ctrl_4096_meas.choose_dp_adaptive_dspark_k_capped(
-            4096, 1024, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            4096,
+            1024,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k_4096_meas, 1,
@@ -4679,9 +4972,7 @@ mod tests {
         for r in 0..ep_size {
             for i in 176..per_rank {
                 let s = r * per_rank + i;
-                q_bimodal[s] = [
-                    0.40, 0.35, 0.30, 0.25, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                ];
+                q_bimodal[s] = [0.40, 0.35, 0.30, 0.25, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             }
         }
         let pruned = prune_dspark_lens_by_cum_q(
@@ -4695,7 +4986,8 @@ mod tests {
             );
             for i in 0..176 {
                 assert_eq!(
-                    pruned[r * per_rank + i], 6,
+                    pruned[r * per_rank + i],
+                    6,
                     "high-confidence stream {i} on rank {r} must stay untouched at vl=6"
                 );
             }
@@ -4711,9 +5003,8 @@ mod tests {
         // 2. Uniform high-confidence coding (all q = 0.95 -> cum_q[4] = 0.774 > max_drop_prob 0.65):
         //    pruning MUST be skipped completely.
         let q_high = vec![[0.95f32; DSPARK_MAX_K]; nb];
-        let unpruned = prune_dspark_lens_by_cum_q(
-            &owners, &base_vl, &q_high, ep_size, 1536, &targets, params,
-        );
+        let unpruned =
+            prune_dspark_lens_by_cum_q(&owners, &base_vl, &q_high, ep_size, 1536, &targets, params);
         assert_eq!(
             unpruned, base_vl,
             "all-high-confidence C=1024 batch must skip pruning and keep 1536"
@@ -4733,9 +5024,7 @@ mod tests {
         let mut q_256 = vec![[0.93f32; DSPARK_MAX_K]; nb_256];
         for (s, qp) in q_256.iter_mut().enumerate() {
             if (s / ep_size) >= 36 {
-                *qp = [
-                    0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.15, 0.0, 0.0, 0.0, 0.0,
-                ];
+                *qp = [0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.15, 0.0, 0.0, 0.0, 0.0];
             }
         }
         let pruned_256 = prune_dspark_lens_by_cum_q(
@@ -4767,9 +5056,8 @@ mod tests {
         let mut q_64 = vec![[0.96f32; DSPARK_MAX_K]; nb_64];
         for r in 0..ep_size {
             for i in 11..per_rank_64 {
-                q_64[r * per_rank_64 + i] = [
-                    0.42, 0.38, 0.32, 0.28, 0.22, 0.18, 0.15, 0.0, 0.0, 0.0, 0.0,
-                ];
+                q_64[r * per_rank_64 + i] =
+                    [0.42, 0.38, 0.32, 0.28, 0.22, 0.18, 0.15, 0.0, 0.0, 0.0, 0.0];
             }
         }
         let pruned_64 = prune_dspark_lens_by_cum_q(
@@ -4782,7 +5070,9 @@ mod tests {
             params,
         );
         for r in 0..ep_size {
-            let r_sum: usize = (0..per_rank_64).map(|i| pruned_64[r * per_rank_64 + i]).sum();
+            let r_sum: usize = (0..per_rank_64)
+                .map(|i| pruned_64[r * per_rank_64 + i])
+                .sum();
             assert_eq!(
                 r_sum, 96,
                 "C=64 K=7 rank {r} should step down 128 -> 96, got {r_sum}"
@@ -4794,9 +5084,8 @@ mod tests {
         let mut q_64_low = vec![[0.96f32; DSPARK_MAX_K]; nb_64];
         for r in 0..ep_size {
             for i in 6..per_rank_64 {
-                q_64_low[r * per_rank_64 + i] = [
-                    0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.0, 0.0, 0.0, 0.0,
-                ];
+                q_64_low[r * per_rank_64 + i] =
+                    [0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.0, 0.0, 0.0, 0.0];
             }
         }
         let pruned_64_2tier = prune_dspark_lens_by_cum_q(
@@ -4904,7 +5193,8 @@ mod tests {
         let mut ctrl = DsparkController::new();
         let analytic_cands = ctrl.cumq_candidate_lower_buckets(1536, 256, 0, 4, 6_000.0, 2);
         assert_eq!(
-            analytic_cands.len(), 2,
+            analytic_cands.len(),
+            2,
             "1536 with min_rank_tokens=256 should propose 1280 and 1024"
         );
         assert_eq!(analytic_cands[0].0, 1280, "1 tier below 1536 must be 1280");
@@ -4939,9 +5229,20 @@ mod tests {
         let mut ctrl = DsparkController::new();
         // Step 1: cold start probes K=5 (local_b=1536, 2-wave).
         let k1 = ctrl.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
-        assert_eq!(k1, 5, "step 1 cold start at C=1024 must probe K=5, got {k1}");
+        assert_eq!(
+            k1, 5,
+            "step 1 cold start at C=1024 must probe K=5, got {k1}"
+        );
         // Observe real 4x RTX PRO 6000 Max-Q silicon measurements for K=5 (1536 -> 165 ms)
         // and realistic coding acceptance (avg_tok ~3.8 at K=5, ~3.0 at K=3).
         ctrl.observe_dp_step_bucket(1536, 0, 165_000.0);
@@ -4951,7 +5252,15 @@ mod tests {
         }
         // Step 2: `early_single_wave_probe` probes K=3 (local_b=1024, 1-wave) because 1024 is unmeasured!
         let k2 = ctrl.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k2, 3,
@@ -4965,11 +5274,156 @@ mod tests {
         }
         // Step 3+: controller must automatically lock single-wave K=3 over 2-wave K=5!
         let k3 = ctrl.choose_dp_adaptive_dspark_k_capped(
-            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
         );
         assert_eq!(
             k3, 3,
             "with real 110ms (1-wave) vs 165ms (2-wave) cliff, C=1024 must auto-select K=3, got {k3}"
+        );
+    }
+
+    #[test]
+    fn wave69a_single_wave_c1024_selects_k5_and_analytic_respects_strip_limit() {
+        // 1. Analytic cost model must NOT add a phantom +16 ms 2-wave cliff for `1536` / `2048`
+        //    when `dp_single_wave_limit == 2048`, and MUST add it strictly above the active limit!
+        let mut ctrl_2048 = DsparkController::new();
+        ctrl_2048.set_dp_single_wave_limit(2048);
+        let d_1024_to_1536_sw =
+            ctrl_2048.estimated_dp_step_us(1536, 0, 4) - ctrl_2048.estimated_dp_step_us(1024, 0, 4);
+        let d_1536_to_2048_sw =
+            ctrl_2048.estimated_dp_step_us(2048, 0, 4) - ctrl_2048.estimated_dp_step_us(1536, 0, 4);
+        assert!(
+            (d_1024_to_1536_sw - 512.0 * 85.0).abs() < 1e-6,
+            "single-wave 2048 must have zero cliff at 1024->1536, got delta {d_1024_to_1536_sw}"
+        );
+        assert!(
+            (d_1536_to_2048_sw - 512.0 * 85.0).abs() < 1e-6,
+            "single-wave 2048 must have zero cliff at 1536->2048, got delta {d_1536_to_2048_sw}"
+        );
+
+        let mut ctrl_1536 = DsparkController::new();
+        ctrl_1536.set_dp_single_wave_limit(1536);
+        let d_1024_to_1536_1536 =
+            ctrl_1536.estimated_dp_step_us(1536, 0, 4) - ctrl_1536.estimated_dp_step_us(1024, 0, 4);
+        let d_1536_to_2048_1536 =
+            ctrl_1536.estimated_dp_step_us(2048, 0, 4) - ctrl_1536.estimated_dp_step_us(1536, 0, 4);
+        assert!(
+            (d_1024_to_1536_1536 - 512.0 * 85.0).abs() < 1e-6,
+            "single-wave 1536 must have zero cliff at 1024->1536, got {d_1024_to_1536_1536}"
+        );
+        assert!(
+            (d_1536_to_2048_1536 - (512.0 * 85.0 + 16_000.0)).abs() < 1e-6,
+            "single-wave 1536 must add +16 ms cliff at 1536->2048, got {d_1536_to_2048_1536}"
+        );
+
+        let mut ctrl_1024 = DsparkController::new();
+        ctrl_1024.set_dp_single_wave_limit(1024);
+        let d_1024_to_1536_legacy =
+            ctrl_1024.estimated_dp_step_us(1536, 0, 4) - ctrl_1024.estimated_dp_step_us(1024, 0, 4);
+        assert!(
+            (d_1024_to_1536_legacy - (512.0 * 85.0 + 16_000.0)).abs() < 1e-6,
+            "legacy 1024 limit must retain +16 ms cliff at 1024->1536, got {d_1024_to_1536_legacy}"
+        );
+
+        // 2. C=1024 single-wave empirical self-tuning: step 1 probes K=5 (1536), step 2 probes
+        //    K=3 (1024) once so BOTH buckets get live timings, then step 3 locks K=5 when
+        //    single-wave 1536 (~120 ms) + E[5] (~3.84) beats K=3 (~100 ms) + E[3] (~2.74)!
+        let k1 = ctrl_2048.choose_dp_adaptive_dspark_k_capped(
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k1, 5,
+            "step 1 cold start at C=1024 must probe K=5, got {k1}"
+        );
+        ctrl_2048.observe_dp_step_bucket(1536, 0, 120_000.0);
+        ctrl_2048.observe_dp_draft_bucket(1280, 6_000.0);
+        for _ in 0..6 {
+            ctrl_2048.observe_dp_batch_acceptance(5, &[0, 2, 3, 4, 5, 5], true);
+        }
+        let k2 = ctrl_2048.choose_dp_adaptive_dspark_k_capped(
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k2, 3,
+            "step 2 must probe K=3 (1024) once for live A/B measurement, got {k2}"
+        );
+        for _ in 0..3 {
+            ctrl_2048.observe_dp_step_bucket(1024, 0, 100_000.0);
+            ctrl_2048.observe_dp_step_bucket(1536, 0, 120_000.0);
+        }
+        let k3 = ctrl_2048.choose_dp_adaptive_dspark_k_capped(
+            1024,
+            256,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k3, 5,
+            "with single-wave 120 ms (1536) vs 100 ms (1024), C=1024 must lock K=5, got {k3}"
+        );
+
+        // 3. When `single_wave_limit == 1536` at C=2048 (max_pad = 2048), step 2 probes the
+        //    exact 1-wave boundary K=2 (local_b = 1536) after step 1 measures K=3 (2048).
+        let k2048_1 = ctrl_1536.choose_dp_adaptive_dspark_k_capped(
+            2048,
+            512,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(k2048_1, 3, "step 1 cold start at C=2048 must probe K=3");
+        ctrl_1536.observe_dp_step_bucket(2048, 0, 190_000.0);
+        ctrl_1536.observe_dp_draft_bucket(1536, 12_000.0);
+        for _ in 0..4 {
+            ctrl_1536.observe_dp_batch_acceptance(3, &[0, 1, 2, 3], true);
+        }
+        let k2048_2 = ctrl_1536.choose_dp_adaptive_dspark_k_capped(
+            2048,
+            512,
+            4,
+            2048,
+            8192,
+            0,
+            true,
+            true,
+            DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k2048_2, 2,
+            "with single_wave_limit=1536 at C=2048, step 2 must probe K=2 (1536), got {k2048_2}"
         );
     }
 }

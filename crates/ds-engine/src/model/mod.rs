@@ -169,7 +169,8 @@ pub(crate) fn narrow_tp_env_enabled() -> bool {
     })
 }
 
-/// Wave 58A: Gate for decoupled DP Super-Batch (`local_step_cap = 2048`, `attn_strip_cap = 1280`,
+/// Wave 58A / 69A: Gate for decoupled DP Super-Batch (`local_step_cap = 2048`,
+/// `attn_strip_cap = 2048` when `est_post_weight_free_gib >= 10.5` else `1536`,
 /// `dp_max_global_b = 8192`) on 4x 96 GiB GPUs while keeping `window_kv` slots at `1024/GPU`
 /// (`SAGE_DP_SUPERBATCH`, default ON; set `=0` to revert to legacy `dp_max_global_b = 4096`).
 #[inline]
@@ -181,7 +182,20 @@ pub(crate) fn dp_superbatch_env_enabled() -> bool {
     })
 }
 
-/// Wave 58A decoupled per-rank capacity breakdown for DP-Attention startup.
+/// Wave 69A: Optional override for per-GPU transient attention & `DSpark` arena strip capacity
+/// (`SAGE_ATTN_STRIP_CAP`, e.g. `1024`, `1280`, `1536`, `2048`, clamped to `slot_stride..=step_cap`).
+#[inline]
+pub(crate) fn dp_attn_strip_cap_env() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("SAGE_ATTN_STRIP_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+    })
+}
+
+/// Wave 58A / 69A decoupled per-rank capacity breakdown for DP-Attention startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DpSuperbatchCaps {
     /// Canonical KV slots owned per GPU (`<= 1024` on 4x 96 GiB; `window_kv` & `comp_state` stride base).
@@ -190,8 +204,8 @@ pub(crate) struct DpSuperbatchCaps {
     pub slot_stride: usize,
     /// Per-GPU step token capacity (`2048` in DP superbatch mode, else `slot_stride`).
     pub local_step_cap: usize,
-    /// Per-GPU attention/DSpark transient arena strip capacity (`1280` in DP superbatch mode ->
-    /// single-pass graphed `C=1024 x block=5` drafting + `<= 1024` 2-wave strip-attention).
+    /// Per-GPU attention/DSpark transient arena strip capacity (`2048` when post-weight free
+    /// VRAM `>= 10.5 GiB` or `1536` for `9.5..10.5 GiB` -> single-wave `C=1024 K=5` & `b=8192`).
     pub attn_strip_cap: usize,
     /// Global tokens across all GPUs in one `MoE` super-batch (`8192` in DP superbatch mode).
     pub dp_max_global_b: usize,
@@ -199,7 +213,7 @@ pub(crate) struct DpSuperbatchCaps {
     pub enabled: bool,
 }
 
-/// Pure helper computing Wave 58A decoupled `(local_max_slots, slot_stride, local_step_cap,
+/// Pure helper computing Wave 58A / 69A decoupled `(local_max_slots, slot_stride, local_step_cap,
 /// attn_strip_cap, dp_max_global_b)` for arbitrary cluster VRAM & GPU count.
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -214,6 +228,36 @@ pub(crate) fn compute_dp_superbatch_caps(
     narrow_max_slots: usize,
     est_post_weight_free_gib: f64,
     superbatch_env: bool,
+) -> DpSuperbatchCaps {
+    compute_dp_superbatch_caps_with_strip_override(
+        dp_attn_enabled,
+        ep_size,
+        lmb,
+        vram_lmb_cap,
+        narrow_max_slots,
+        est_post_weight_free_gib,
+        superbatch_env,
+        None,
+    )
+}
+
+/// Pure helper computing Wave 58A / 69A decoupled DP super-batch capacities with an optional
+/// `SAGE_ATTN_STRIP_CAP` override (clamped to `slot_stride..=step_cap`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "pure sizing helper taking DP-Attention enable, Wave 58A superbatch gate, and optional strip override"
+)]
+#[must_use]
+pub(crate) fn compute_dp_superbatch_caps_with_strip_override(
+    dp_attn_enabled: bool,
+    ep_size: usize,
+    lmb: usize,
+    vram_lmb_cap: usize,
+    narrow_max_slots: usize,
+    est_post_weight_free_gib: f64,
+    superbatch_env: bool,
+    strip_cap_override: Option<usize>,
 ) -> DpSuperbatchCaps {
     if !dp_attn_enabled {
         return DpSuperbatchCaps {
@@ -232,7 +276,18 @@ pub(crate) fn compute_dp_superbatch_caps(
         let step_cap = DP_MAX_LOCAL_BATCH
             .min(dp_attn::DP_MAX_GLOBAL_TOKENS / ep_size.max(1))
             .max(slot_stride);
-        let strip_cap = slot_stride.max(1280).min(step_cap);
+        // Wave 69A: Raising `attn_strip_cap` from `1280 -> 2048` costs only `+54.09 MiB/GPU`
+        // in the colored transient arena (`+0.63 MiB/GPU` in `DsparkState`; `+18.24 MiB/GPU`
+        // for `1280 -> 1536`), unlocking single-wave `C=1024 K=5` (`1536`) and single-wave
+        // `C=2048 K=3` / `C=4096 K=1` (`2048`) without touching KV cache capacity.
+        let default_strip_cap = if est_post_weight_free_gib >= 10.5 {
+            2048
+        } else {
+            1536
+        };
+        let strip_cap = strip_cap_override
+            .unwrap_or(default_strip_cap)
+            .clamp(slot_stride, step_cap);
         let dp_max_global_b = (step_cap * ep_size).min(dp_attn::DP_MAX_GLOBAL_TOKENS);
         DpSuperbatchCaps {
             local_max_slots: lmb,
@@ -1145,8 +1200,8 @@ pub struct Nvfp4Wht16Weight {
     pub alpha: f32,
 }
 
-/// Wave 61A (`SAGE_DENSE_WHT16_NVFP4`): selects which backbone dense projections are converted to
-/// WHT-16 rotated NVFP4 at boot time (default `Off` for safe A/B testing).
+/// Wave 61A / Wave 68 (`SAGE_DENSE_WHT16_NVFP4`): selects which backbone dense projections are
+/// converted to WHT-16 rotated NVFP4 at boot time (default `Off` for safe A/B testing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DenseWht16Nvfp4Mode {
     /// Disabled (`0` / unset / `false`): 0 extra VRAM, 100% bit-identical MXFP8 baseline.
@@ -1157,10 +1212,12 @@ enum DenseWht16Nvfp4Mode {
     Wo,
     /// Convert `shared_w13` + `shared_w2` + `wo_b` + `wq_b` on all 40 backbone layers (`1` / `true` / `all`).
     All,
+    /// Wave 68: Convert `shared_w13` + `shared_w2` + `wo_b` + `wq_b` + `wq_a_kv` + `wo_a` (`full`).
+    Full,
 }
 
 impl DenseWht16Nvfp4Mode {
-    /// Parses `SAGE_DENSE_WHT16_NVFP4` value (`0`/`false`/`off`, `shared`, `wo`, `1`/`true`/`all`).
+    /// Parses `SAGE_DENSE_WHT16_NVFP4` value (`0`/`false`/`off`, `shared`, `wo`, `1`/`true`/`all`, `full`).
     #[must_use]
     fn parse(raw: Option<&str>) -> Self {
         let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
@@ -1182,6 +1239,8 @@ impl DenseWht16Nvfp4Mode {
             || s.eq_ignore_ascii_case("all")
         {
             Self::All
+        } else if s.eq_ignore_ascii_case("full") {
+            Self::Full
         } else {
             tracing::warn!(
                 raw = s,
@@ -1205,6 +1264,7 @@ impl DenseWht16Nvfp4Mode {
             Self::Shared => "shared",
             Self::Wo => "wo",
             Self::All => "all",
+            Self::Full => "full",
         }
     }
 
@@ -1215,12 +1275,22 @@ impl DenseWht16Nvfp4Mode {
 
     #[must_use]
     const fn convert_wo(self) -> bool {
-        matches!(self, Self::Wo | Self::All)
+        matches!(self, Self::Wo | Self::All | Self::Full)
     }
 
     #[must_use]
     const fn convert_wq(self) -> bool {
-        matches!(self, Self::All)
+        matches!(self, Self::All | Self::Full)
+    }
+
+    #[must_use]
+    const fn convert_wq_a_kv(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    #[must_use]
+    const fn convert_wo_a(self) -> bool {
+        matches!(self, Self::Full)
     }
 
     /// Conservative GDDR7 byte estimate across 40 backbone layers for routed-expert budgeting.
@@ -1238,18 +1308,23 @@ impl DenseWht16Nvfp4Mode {
         let wo_bytes = 900 * 1024 * 1024;
         // wq_b [32768, 1280]: 22.5 MiB/layer * 40 = 900 MiB
         let wq_bytes = 900 * 1024 * 1024;
+        // wq_a_kv [1792, 5120]: 4.92 MiB/layer * 40 = ~197 MiB
+        let wq_a_kv_bytes = 197 * 1024 * 1024;
+        // wo_a [8192, 4096]: 18.0 MiB/layer * 40 = 720 MiB
+        let wo_a_bytes = 720 * 1024 * 1024;
         match self {
             Self::Off => 0,
             Self::Shared => shared_bytes,
             Self::Wo => shared_bytes + wo_bytes,
             Self::All => shared_bytes + wo_bytes + wq_bytes,
+            Self::Full => shared_bytes + wo_bytes + wq_bytes + wq_a_kv_bytes + wo_a_bytes,
         }
     }
 
-    /// Wave 64A: Conservative GDDR7 byte estimate reclaimed across 40 backbone layers when
+    /// Wave 64A / Wave 68: Conservative GDDR7 byte estimate reclaimed across 40 backbone layers when
     /// `SAGE_DENSE_WHT16_DROP_FP8=1` frees duplicate MXFP8 `weight`/`scale`/`scale_swizzled`
     /// buffers immediately after boot-converting them to WHT-16 NVFP4.
-    /// Full `all` drops `~4.59 GiB/GPU` (`18.35 GiB` cluster-wide, net `-2.09 GiB/GPU` vs MXFP8).
+    /// `all` drops `~4.59 GiB/GPU` (net `-2.09 GiB/GPU`); `full` drops `~6.22 GiB/GPU` (net `-2.83 GiB/GPU`).
     #[must_use]
     const fn estimated_dropped_fp8_bytes(self, full_shared: bool, ep_size: usize) -> usize {
         let shared_div = if full_shared || ep_size <= 1 {
@@ -1264,11 +1339,16 @@ impl DenseWht16Nvfp4Mode {
         let wo_bytes = 1_651 * 1024 * 1024;
         // wq_b [32768, 1280]: 41.29 MiB/layer * 40 = ~1,651 MiB
         let wq_bytes = 1_651 * 1024 * 1024;
+        // wq_a_kv [1792, 5120]: 9.03 MiB/layer * 40 = ~361 MiB
+        let wq_a_kv_bytes = 361 * 1024 * 1024;
+        // wo_a [8192, 4096]: 33.03 MiB/layer * 40 = ~1,321 MiB
+        let wo_a_bytes = 1_321 * 1024 * 1024;
         match self {
             Self::Off => 0,
             Self::Shared => shared_bytes,
             Self::Wo => shared_bytes + wo_bytes,
             Self::All => shared_bytes + wo_bytes + wq_bytes,
+            Self::Full => shared_bytes + wo_bytes + wq_bytes + wq_a_kv_bytes + wo_a_bytes,
         }
     }
 }
@@ -5356,12 +5436,18 @@ fn load_layer_slabs(
         hc_ffn_fn: load_f32_hbm(store, &format!("{p}.hc_ffn_fn"), stream)?,
         hc_ffn_scale: load_f32_hbm(store, &format!("{p}.hc_ffn_scale"), stream)?,
         hc_ffn_base: load_f32_hbm(store, &format!("{p}.hc_ffn_base"), stream)?,
-        wq_a_kv: load_stacked_fp8_w13_hbm(
-            store,
-            &format!("{p}.attn.wq_a"),
-            &format!("{p}.attn.wkv"),
-            stream,
-        )?,
+        wq_a_kv: {
+            let mut w = load_stacked_fp8_w13_hbm(
+                store,
+                &format!("{p}.attn.wq_a"),
+                &format!("{p}.attn.wkv"),
+                stream,
+            )?;
+            if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_wq_a_kv() {
+                populate_nvfp4_wht16(&mut w, stream)?;
+            }
+            w
+        },
         q_norm: load_u16_hbm(store, &format!("{p}.attn.q_norm.weight"), stream)?,
         wq_b: {
             let mut w = load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?;
@@ -5372,7 +5458,13 @@ fn load_layer_slabs(
         },
         kv_norm: load_u16_hbm(store, &format!("{p}.attn.kv_norm.weight"), stream)?,
         attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
-        wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
+        wo_a: {
+            let mut w = load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?;
+            if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_wo_a() {
+                populate_nvfp4_wht16(&mut w, stream)?;
+            }
+            w
+        },
         wo_b: {
             let mut w = load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?;
             if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_wo() {
@@ -5601,6 +5693,12 @@ impl DsparkState {
         if dense_nvfp4_mode.convert_wq() {
             extra_dspark_dense_b += 72 * 1024 * 1024;
         }
+        if dense_nvfp4_mode.convert_wq_a_kv() {
+            extra_dspark_dense_b += 16 * 1024 * 1024;
+        }
+        if dense_nvfp4_mode.convert_wo_a() {
+            extra_dspark_dense_b += 56 * 1024 * 1024;
+        }
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         // SAFETY: querying live device memory into stack locals.
@@ -5766,12 +5864,18 @@ impl DsparkState {
                 hc_ffn_fn: load_f32_hbm(store, &format!("{p}.hc_ffn_fn"), stream)?,
                 hc_ffn_scale: load_f32_hbm(store, &format!("{p}.hc_ffn_scale"), stream)?,
                 hc_ffn_base: load_f32_hbm(store, &format!("{p}.hc_ffn_base"), stream)?,
-                wq_a_kv: load_stacked_fp8_w13_hbm(
-                    store,
-                    &format!("{p}.attn.wq_a"),
-                    &format!("{p}.attn.wkv"),
-                    stream,
-                )?,
+                wq_a_kv: {
+                    let mut w = load_stacked_fp8_w13_hbm(
+                        store,
+                        &format!("{p}.attn.wq_a"),
+                        &format!("{p}.attn.wkv"),
+                        stream,
+                    )?;
+                    if dense_nvfp4_mode.convert_wq_a_kv() {
+                        populate_nvfp4_wht16_with_drop(&mut w, false, stream)?;
+                    }
+                    w
+                },
                 wkv: load_fp8_hbm(store, &format!("{p}.attn.wkv"), stream)?,
                 q_norm: load_u16_hbm(store, &format!("{p}.attn.q_norm.weight"), stream)?,
                 wq_b: {
@@ -5784,7 +5888,13 @@ impl DsparkState {
                 },
                 kv_norm: load_u16_hbm(store, &format!("{p}.attn.kv_norm.weight"), stream)?,
                 attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
-                wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
+                wo_a: {
+                    let mut w = load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?;
+                    if dense_nvfp4_mode.convert_wo_a() {
+                        populate_nvfp4_wht16_with_drop(&mut w, false, stream)?;
+                    }
+                    w
+                },
                 wo_b: {
                     let mut w = load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?;
                     if dense_nvfp4_mode.convert_wo() {
@@ -6204,21 +6314,31 @@ impl Gb300ModelRunner {
             .filter(|&n| n >= 1);
         on_phase("Discovering NVIDIA Blackwell SM120 GPUs & enabling PCIe 5.0 P2P mesh");
         // Auto-size per-peer P2P staging: 10 MiB/peer fits local_b <= 1024 BF16 (80 MiB/GPU at N=4,
-        // 180 MiB at N=9), scaling to 16 MiB/peer under Wave 58A Super-Batch (so local_b = 1280
-        // DSpark draft & local_b = 1536 K=5 verify final_norm AG hit 1-hop hardware DMA Direct CE-AG!),
-        // and up to 20 MiB/peer when --max-num-seqs 8192 on 4 GPUs.
+        // 180 MiB at N=9), scaling to 16 MiB/peer under Wave 58A/69A Super-Batch when
+        // `est_local_batch >= 512` (so local_b = 1536 K=5 BF16 final_norm AG = 15.00 MiB and
+        // local_b = 2048 MXFP8 AG = 10.41 MiB stay on 0-SM hardware DMA Direct CE-AG!), and
+        // 20 MiB/peer when `est_local_batch >= 1024` (keeping local_b = 2048 BF16 final_norm AG
+        // = 20.00 MiB on Direct CE-AG for only +32 MiB/GPU at N=4). Override via `SAGE_P2P_STAGING_MIB`.
         let est_local_batch = max_batch
             .min(dp_attn::DP_MAX_GLOBAL_TOKENS)
             .div_ceil(req_gpus.unwrap_or(4))
             .min(DP_MAX_LOCAL_BATCH);
         let min_staging_mib = if dp_superbatch_env_enabled() && est_local_batch >= 1024 {
+            20
+        } else if dp_superbatch_env_enabled() && est_local_batch >= 512 {
             16
         } else {
             10
         };
-        let p2p_staging_mib = (est_local_batch * (ds41::HIDDEN_SIZE * 2))
-            .div_ceil(1024 * 1024)
-            .max(min_staging_mib);
+        let p2p_staging_mib = std::env::var("SAGE_P2P_STAGING_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or_else(|| {
+                (est_local_batch * (ds41::HIDDEN_SIZE * 2))
+                    .div_ceil(1024 * 1024)
+                    .max(min_staging_mib)
+            });
         let p2p_staging_bytes_per_peer = p2p_staging_mib * 1024 * 1024;
         let mesh = Sm120Mesh::init(req_gpus, p2p_staging_bytes_per_peer)?;
         let ep_size = mesh.world_size();
@@ -6299,7 +6419,7 @@ impl Gb300ModelRunner {
                 .min(dp_attn::DP_MAX_GLOBAL_TOKENS)
                 .div_ceil(ep_size)
                 .clamp(16, vram_lmb_cap);
-            let caps = compute_dp_superbatch_caps(
+            let caps = compute_dp_superbatch_caps_with_strip_override(
                 true,
                 ep_size,
                 lmb,
@@ -6307,6 +6427,7 @@ impl Gb300ModelRunner {
                 narrow_max_slots,
                 est_post_weight_free_gib,
                 dp_superbatch_env_enabled(),
+                dp_attn_strip_cap_env(),
             );
             let full_shared = dp_shared_overlap_env_enabled() && est_post_weight_free_gib >= 11.0;
             (caps, full_shared)
@@ -6320,11 +6441,14 @@ impl Gb300ModelRunner {
         let local_step_cap = caps.local_step_cap;
         let attn_strip_cap = caps.attn_strip_cap;
         if dp_attn_enabled {
+            let single_wave_limit = dp_attn::dp_single_wave_strip_limit(attn_strip_cap);
             info!(
                 ep_size,
                 local_max_slots = local_max_batch,
                 local_step_cap,
                 attn_strip_cap,
+                single_wave_limit,
+                p2p_staging_mib,
                 dp_max_global_b,
                 dp_superbatch = caps.enabled,
                 dp_shared_full,
@@ -7250,6 +7374,13 @@ impl Gb300ModelRunner {
                             );
                         }
 
+                        let mut dspark_controller = crate::dspark_control::DsparkController::new();
+                        if dp_attn_enabled {
+                            dspark_controller.set_dp_single_wave_limit(
+                                dp_attn::dp_single_wave_strip_limit(scratch.attn_strip_cap),
+                            );
+                        }
+
                         Ok(Box::new(Self {
                             device,
                             aux_stream,
@@ -7301,7 +7432,7 @@ impl Gb300ModelRunner {
                             engram_epoch: 0,
                             dspark,
                             vision: vision_ref.clone(),
-                            dspark_controller: crate::dspark_control::DsparkController::new(),
+                            dspark_controller,
                             last_decode_drafter: LastDecodeDrafter::PlainOrDspark,
                             prefix_cache: Vec::new(),
                             prefix_cache_clock: 0,

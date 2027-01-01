@@ -1778,8 +1778,42 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Single-source Sparse MLA attention reading `DeepInfer` MXFP8 (`528` B/tok) KV into BF16 output.
+        pub fn ds_sparse_mla_attn_rope_qkv_bf16(
+            q_bf16: *const u16,
+            kv_mxfp8: *const u8,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Single-source Sparse MLA attention reading `DeepInfer` MXFP8 (`528` B/tok) KV into prequant MXFP8 output.
         pub fn ds_sparse_mla_attn_rope_qkv_mxfp8(
+            q_bf16: *const u16,
+            kv_mxfp8: *const u8,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68B: Single-source Sparse MLA attention reading `DeepInfer` MXFP8 (`528` B/tok) KV into fused WHT-16 NVFP4 prequant output.
+        pub fn ds_sparse_mla_attn_rope_qkv_nvfp4(
             q_bf16: *const u16,
             kv_mxfp8: *const u8,
             attn_sink: *const f32,
@@ -1818,6 +1852,27 @@ pub mod ffi {
         ) -> i32;
         /// Dual-source Sparse MLA attention reading `DeepInfer` MXFP8 window (`528` B/tok) + FP4-E4M3 main (`288` B/tok) KV into prequant MXFP8 output.
         pub fn ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_base: *const u8,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68B: Dual-source Sparse MLA attention reading MXFP8 window + FP4-E4M3 main KV into fused WHT-16 NVFP4 prequant output.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_nvfp4(
             q_bf16: *const u16,
             win_kv_base: *const u8,
             comp_kv_base: *const u8,
@@ -1897,6 +1952,55 @@ pub mod ffi {
             fast_contig: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 68: Extended paged dual-source Sparse MLA attention into BF16 output (supports in-place `o_bf16 == q_bf16` and cached presched).
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bf16_paged_ex(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            use_cached_presched: i32,
+            presched_group_off: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68: Paged bounded-replay dual-source Sparse MLA attention into BF16 output (supports in-place `o_bf16 == q_bf16`).
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bounded_bf16_paged(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            min_win_pos: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 56B: Extended paged dual-source Sparse MLA attention supporting cross-layer cached GroupQ presched.
         pub fn ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged_ex(
             q_bf16: *const u16,
@@ -1947,6 +2051,55 @@ pub mod ffi {
         ) -> i32;
         /// Paged bounded-replay variant of `ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged`.
         pub fn ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            min_win_pos: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68B: Extended paged dual-source Sparse MLA attention writing fused WHT-16 NVFP4 prequant output (with optional cached GroupQ presched).
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_nvfp4_paged_ex(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            use_cached_presched: i32,
+            presched_group_off: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68B: Paged bounded-replay dual-source Sparse MLA attention writing fused WHT-16 NVFP4 prequant output.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bounded_nvfp4_paged(
             q_bf16: *const u16,
             win_kv_base: *const u8,
             comp_kv_pool: *const u8,
@@ -3211,6 +3364,31 @@ pub mod ffi {
             o_groups: i32,
             o_lora_rank: i32,
             group_in_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68: SM120 grouped output-LoRA A projection over WHT-16 rotated NVFP4 weights.
+        pub fn ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+            attn_out_bf16: *const u16,
+            wo_a_nvfp4: *const u8,
+            wo_a_sf_swizzled: *const u8,
+            o_lat_bf16: *mut u16,
+            m: i32,
+            o_groups: i32,
+            o_lora_rank: i32,
+            group_in_dim: i32,
+            alpha: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 68B: SM120 1-call strided-batched grouped output-LoRA A projection over prequantized WHT-16 NVFP4 activations in `act_fp8/act_sf`.
+        pub fn ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+            wo_a_nvfp4: *const u8,
+            wo_a_sf_swizzled: *const u8,
+            o_lat_bf16: *mut u16,
+            m: i32,
+            o_groups: i32,
+            o_lora_rank: i32,
+            group_in_dim: i32,
+            alpha: f32,
             stream: DsStream,
         ) -> i32;
         /// Argmax over each of the `m` logits rows into `out_ids` (greedy decode).
@@ -19546,5 +19724,785 @@ mod tests {
 
         // SAFETY: restore device 0 for any subsequent tests.
         let _ = unsafe { ffi::ds_cuda_set_device(0) };
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA Blackwell SM120 GPU"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave 68 grouped wo_a WHT-16 NVFP4 parity across full & Narrow-TP groups + CUDA Graph replay"
+    )]
+    fn test_sm120_wave68_grouped_wo_a_wht16_nvfp4() {
+        let stream = CudaStream::new().expect("stream");
+        // SAFETY: initializes cuBLASLt handles and scratch buffers before CUDA Graph capture.
+        unsafe {
+            ffi::ds_quant_gemm_prealloc_current_dev();
+        }
+
+        let d32 = |v: usize| i32::try_from(v).expect("dim fits i32");
+        let full_groups = 8usize;
+        let o_lora_rank = 1024usize;
+        let group_in_dim = 4096usize;
+        let n_full = full_groups * o_lora_rank; // 8192
+        let scale_mult = 16.0f32;
+        let alpha = 0.0625f32;
+        let ms = [1usize, 17, 64, 256, 1024];
+        let bench_ms = [64usize, 256, 1024, 2048];
+        let max_m = 2048usize;
+
+        // Verify exact 128-row-aligned swizzled NVFP4 scale boundary across groups.
+        // SAFETY: pure size calculation helpers.
+        let sw_full_bytes =
+            unsafe { ffi::ds_nvfp4_swizzled_scale_bytes(d32(n_full), d32(group_in_dim)) };
+        // SAFETY: pure size calculation helpers.
+        let sw_one_group_bytes =
+            unsafe { ffi::ds_nvfp4_swizzled_scale_bytes(d32(o_lora_rank), d32(group_in_dim)) };
+        assert_eq!(
+            sw_full_bytes,
+            full_groups * sw_one_group_bytes,
+            "8-group wo_a NVFP4 swizzled scales must match 8x single-group tile bytes"
+        );
+
+        let mut seed = 0x6800_2027_CAFE_BABEu64;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        // Build full 8-group MXFP8 wo_a [8192, 4096] + 2D blk32 scales [256, 128]
+        // with realistic bounded E4M3 weight exponents (exp in 4..=8 -> |w| in 0.125..3.875).
+        let mut w_fp8_h = vec![0u8; n_full * group_in_dim];
+        for b in &mut w_fp8_h {
+            let exp = u8::try_from(4 + (next_u64() % 5)).expect("exp 4..=8");
+            let mant = u8::try_from(next_u64() & 7).expect("3-bit mantissa");
+            let sign = u8::try_from((next_u64() & 1) << 7).expect("sign bit");
+            *b = sign | (exp << 3) | mant;
+        }
+        let mut next_f32 = |lo: f32, hi: f32| -> f32 {
+            let bits = u32::try_from(next_u64() & 0x00FF_FFFF).expect("24-bit mantissa");
+            let u = f64::from(bits) / f64::from(1u32 << 24);
+            let v = f64::from(lo) + u * f64::from(hi - lo);
+            bf16::from_f64(v).to_f32()
+        };
+        let w_sf_2d_h = vec![125u8; (n_full / 32) * (group_in_dim / 32)];
+        let w_fp8_d = DeviceBuf::from_slice(&w_fp8_h, &stream).expect("up w_fp8");
+        let w_sf_2d_d = DeviceBuf::from_slice(&w_sf_2d_h, &stream).expect("up w_sf_2d");
+
+        // Swizzle MXFP8 scales for reference `ds_cublaslt_grouped_wo_a_mxfp8`.
+        // SAFETY: pure size calculation helper.
+        let fp8_sw_full =
+            unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(n_full), d32(group_in_dim)) };
+        // SAFETY: pure size calculation helper.
+        let fp8_sw_one =
+            unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(o_lora_rank), d32(group_in_dim)) };
+        let mut w_sf_fp8_sw_d = DeviceBuf::<u8>::alloc(fp8_sw_full).expect("alloc fp8 sw");
+        check_cuda(
+            // SAFETY: live device buffers sized for [8192, 4096].
+            unsafe {
+                ffi::ds_swizzle_fp8_blk32_scales(
+                    w_sf_2d_d.as_ptr(),
+                    w_sf_fp8_sw_d.as_mut_ptr(),
+                    d32(n_full),
+                    d32(group_in_dim),
+                    stream.raw(),
+                )
+            },
+            "wave68_swizzle_fp8_wo_a",
+        )
+        .expect("swizzle fp8 wo_a");
+
+        // Convert once to WHT-16 NVFP4 via production boot converter.
+        let mut w_nvfp4_d =
+            DeviceBuf::<u8>::alloc(n_full * (group_in_dim / 2)).expect("alloc w_nvfp4");
+        let mut w_sf_nvfp4_d = DeviceBuf::<u8>::alloc(sw_full_bytes).expect("alloc w_sf_nvfp4");
+        check_cuda(
+            // SAFETY: live device buffers sized for [8192, 4096] with 2D blk32 scales.
+            unsafe {
+                ffi::ds_mxfp8_to_wht16_nvfp4_swizzled_sm120(
+                    w_fp8_d.as_ptr(),
+                    w_sf_2d_d.as_ptr(),
+                    w_nvfp4_d.as_mut_ptr(),
+                    w_sf_nvfp4_d.as_mut_ptr(),
+                    d32(n_full),
+                    d32(group_in_dim),
+                    1,
+                    scale_mult,
+                    stream.raw(),
+                )
+            },
+            "wave68_convert_wo_a",
+        )
+        .expect("convert wo_a");
+
+        // Synthetic BF16 attention output [max_m, 8 * 4096] with occasional outliers.
+        let mut attn_h = vec![0u16; max_m * full_groups * group_in_dim];
+        for (i, slot) in attn_h.iter_mut().enumerate() {
+            let val = if i % 61 == 0 {
+                next_f32(-8.0, 8.0)
+            } else {
+                next_f32(-2.0, 2.0)
+            };
+            *slot = bf16::from_f32(val).to_bits();
+        }
+        let attn_d = DeviceBuf::from_slice(&attn_h, &stream).expect("up attn_out");
+        let mut out_ref_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_ref");
+        let mut out_nv_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_nv");
+        let mut out_pq_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_pq");
+        let mut out_graph_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_graph");
+
+        let diff_metrics = |a: &[u16], b: &[u16]| -> (f64, f64) {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut diff2 = 0.0f64;
+            for (&xb, &yb) in a.iter().zip(b.iter()) {
+                let x = f64::from(bf16::from_bits(xb).to_f32());
+                let y = f64::from(bf16::from_bits(yb).to_f32());
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+                let d = x - y;
+                diff2 += d * d;
+            }
+            let rel_l2 = (diff2 / nb.max(1e-30)).sqrt();
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            (rel_l2, cos)
+        };
+
+        // Test both full 8-group (`g_start = 0, o_groups = 8`) and Narrow-TP 2-group slice (`g_start = 2, o_groups = 2`).
+        for &(g_start, o_groups) in &[(0usize, 8usize), (2usize, 2usize)] {
+            let fp8_w_off = g_start * o_lora_rank * group_in_dim;
+            let fp8_sf_off = g_start * fp8_sw_one;
+            let nv_w_off = g_start * o_lora_rank * (group_in_dim / 2);
+            let nv_sf_off = g_start * sw_one_group_bytes;
+            // SAFETY: offsets are exact 128-row-aligned group boundaries inside the full 8-group weight buffers.
+            let w_fp8_ptr = unsafe { w_fp8_d.as_ptr().add(fp8_w_off) };
+            // SAFETY: aligned group boundary inside `w_sf_fp8_sw_d`.
+            let w_sf_fp8_ptr = unsafe { w_sf_fp8_sw_d.as_ptr().add(fp8_sf_off) };
+            // SAFETY: aligned group boundary inside `w_nvfp4_d`.
+            let w_nv_ptr = unsafe { w_nvfp4_d.as_ptr().add(nv_w_off) };
+            // SAFETY: aligned group boundary inside `w_sf_nvfp4_d`.
+            let w_sf_nv_ptr = unsafe { w_sf_nvfp4_d.as_ptr().add(nv_sf_off) };
+
+            for &m in &ms {
+                let out_elems = m * o_groups * o_lora_rank;
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m` and `o_groups <= 8`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8(
+                            attn_d.as_ptr(),
+                            w_fp8_ptr,
+                            w_sf_fp8_ptr,
+                            out_ref_d.as_mut_ptr(),
+                            d32(m),
+                            d32(o_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            stream.raw(),
+                        )
+                    },
+                    "wave68_ref_mxfp8",
+                )
+                .expect("ref grouped wo_a mxfp8");
+
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m` and `o_groups <= 8`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                            attn_d.as_ptr(),
+                            w_nv_ptr,
+                            w_sf_nv_ptr,
+                            out_nv_d.as_mut_ptr(),
+                            d32(m),
+                            d32(o_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68_wht16_nvfp4",
+                )
+                .expect("grouped wo_a wht16 nvfp4");
+                check_cuda(
+                    // SAFETY: `ds_cublaslt_grouped_wo_a_wht16_nvfp4` populated `act_fp8/act_sf` for `m <= 2048`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+                            w_nv_ptr,
+                            w_sf_nv_ptr,
+                            out_pq_d.as_mut_ptr(),
+                            d32(m),
+                            d32(o_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68_wht16_nvfp4_prequant",
+                )
+                .expect("grouped wo_a wht16 nvfp4 prequant");
+                stream.sync().expect("sync eager");
+
+                let mut ref_h = vec![0u16; max_m * n_full];
+                let mut nv_h = vec![0u16; max_m * n_full];
+                let mut pq_h = vec![0u16; max_m * n_full];
+                out_ref_d
+                    .copy_to_host(&mut ref_h, &stream)
+                    .expect("d2h ref");
+                out_nv_d.copy_to_host(&mut nv_h, &stream).expect("d2h nv");
+                out_pq_d.copy_to_host(&mut pq_h, &stream).expect("d2h pq");
+                let (rel_l2, cos) = diff_metrics(&nv_h[..out_elems], &ref_h[..out_elems]);
+                let (pq_rel, pq_cos) = diff_metrics(&pq_h[..out_elems], &nv_h[..out_elems]);
+                eprintln!(
+                    "Wave 68 grouped wo_a WHT-16 NVFP4: o_groups={o_groups} m={m} cos={cos:.6} rel_l2={rel_l2:.6} prequant_cos={pq_cos:.6} prequant_rel_l2={pq_rel:.6}"
+                );
+                assert!(
+                    cos >= 0.990,
+                    "Wave 68 grouped wo_a WHT-16 NVFP4 (o_groups={o_groups}, m={m}) cos={cos:.6} < 0.990 (rel_l2={rel_l2:.6})"
+                );
+                assert!(
+                    pq_rel.to_bits() == 0u64 && pq_h[..out_elems] == nv_h[..out_elems],
+                    "Wave 68B grouped wo_a prequant (o_groups={o_groups}, m={m}) mismatch vs full: rel_l2={pq_rel:.6}"
+                );
+
+                // CUDA Graph capture & replay must be bit-exact (`rel_l2 == 0.0`) vs eager.
+                let attn_ptr = attn_d.as_ptr();
+                let graph_out_ptr = out_graph_d.as_mut_ptr();
+                let graph = CudaGraphExec::capture(&stream, |st| {
+                    check_cuda(
+                        // SAFETY: live device pointers captured on `st` after warmup above.
+                        unsafe {
+                            ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                                attn_ptr,
+                                w_nv_ptr,
+                                w_sf_nv_ptr,
+                                graph_out_ptr,
+                                d32(m),
+                                d32(o_groups),
+                                d32(o_lora_rank),
+                                d32(group_in_dim),
+                                alpha,
+                                st.raw(),
+                            )
+                        },
+                        "wave68_graph_capture",
+                    )
+                })
+                .expect("capture wave68 graph");
+
+                check_cuda(
+                    // SAFETY: clears `out_graph_d` before replay.
+                    unsafe {
+                        ffi::ds_cuda_memset_async(
+                            out_graph_d.as_mut_ptr().cast(),
+                            0,
+                            out_elems * std::mem::size_of::<u16>(),
+                            stream.raw(),
+                        )
+                    },
+                    "wave68_clear_graph_out",
+                )
+                .expect("clear graph out");
+                graph.launch(&stream).expect("launch wave68 graph");
+                stream.sync().expect("sync graph");
+
+                let mut graph_h = vec![0u16; max_m * n_full];
+                out_graph_d
+                    .copy_to_host(&mut graph_h, &stream)
+                    .expect("d2h graph");
+                let (g_rel, _) = diff_metrics(&graph_h[..out_elems], &nv_h[..out_elems]);
+                assert!(
+                    g_rel.to_bits() == 0u64 && graph_h[..out_elems] == nv_h[..out_elems],
+                    "Wave 68 grouped wo_a graph replay (o_groups={o_groups}, m={m}) not bit-exact: rel_l2={g_rel:.6}"
+                );
+            }
+        }
+
+        // Wave 68B: CUDA event timings (us) for MXFP8 batched prequant vs NVFP4 batched/prequant & full.
+        let ev_start = CudaEvent::new_timed().expect("ev_start");
+        let ev_stop = CudaEvent::new_timed().expect("ev_stop");
+        let iters = 30u32;
+        let iters_f64 = f64::from(iters);
+        for &m in &bench_ms {
+            // Warm + populate MXFP8 prequant buffer.
+            for _ in 0..3 {
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8(
+                            attn_d.as_ptr(),
+                            w_fp8_d.as_ptr(),
+                            w_sf_fp8_sw_d.as_ptr(),
+                            out_ref_d.as_mut_ptr(),
+                            d32(m),
+                            d32(full_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_bench_mxfp8_warm",
+                )
+                .expect("bench mxfp8 warm");
+            }
+            stream.sync().expect("sync mxfp8 warm");
+            ev_start.record(&stream).expect("rec start fp8");
+            for _ in 0..iters {
+                check_cuda(
+                    // SAFETY: reads prequant MXFP8 activations populated above.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                            w_fp8_d.as_ptr(),
+                            w_sf_fp8_sw_d.as_ptr(),
+                            out_ref_d.as_mut_ptr(),
+                            d32(m),
+                            d32(full_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_bench_mxfp8_pq",
+                )
+                .expect("bench mxfp8 pq");
+            }
+            ev_stop.record(&stream).expect("rec stop fp8");
+            stream.sync().expect("sync fp8 bench");
+            let us_fp8 = ev_stop.elapsed_us(&ev_start).expect("el fp8") / iters_f64;
+
+            // Warm + populate NVFP4 prequant buffer.
+            for _ in 0..3 {
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                            attn_d.as_ptr(),
+                            w_nvfp4_d.as_ptr(),
+                            w_sf_nvfp4_d.as_ptr(),
+                            out_nv_d.as_mut_ptr(),
+                            d32(m),
+                            d32(full_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_bench_nvfp4_warm",
+                )
+                .expect("bench nvfp4 warm");
+            }
+            stream.sync().expect("sync nvfp4 warm");
+            ev_start.record(&stream).expect("rec start nv pq");
+            for _ in 0..iters {
+                check_cuda(
+                    // SAFETY: reads prequant NVFP4 activations populated above.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+                            w_nvfp4_d.as_ptr(),
+                            w_sf_nvfp4_d.as_ptr(),
+                            out_pq_d.as_mut_ptr(),
+                            d32(m),
+                            d32(full_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_bench_nvfp4_pq",
+                )
+                .expect("bench nvfp4 pq");
+            }
+            ev_stop.record(&stream).expect("rec stop nv pq");
+            stream.sync().expect("sync nv pq bench");
+            let us_nv_pq = ev_stop.elapsed_us(&ev_start).expect("el nv pq") / iters_f64;
+
+            ev_start.record(&stream).expect("rec start nv full");
+            for _ in 0..iters {
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                            attn_d.as_ptr(),
+                            w_nvfp4_d.as_ptr(),
+                            w_sf_nvfp4_d.as_ptr(),
+                            out_nv_d.as_mut_ptr(),
+                            d32(m),
+                            d32(full_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_bench_nvfp4_full",
+                )
+                .expect("bench nvfp4 full");
+            }
+            ev_stop.record(&stream).expect("rec stop nv full");
+            stream.sync().expect("sync nv full bench");
+            let us_nv_full = ev_stop.elapsed_us(&ev_start).expect("el nv full") / iters_f64;
+
+            eprintln!(
+                "Wave 68B timing (o_groups=8, m={m}): mxfp8_batched_pq={us_fp8:.1}us nvfp4_pq={us_nv_pq:.1}us nvfp4_full={us_nv_full:.1}us (mxfp8/nvfp4_pq={:.2}x)",
+                us_fp8 / us_nv_pq.max(1e-6),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA Blackwell SM120 GPU"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave 68B fused MLA-epilogue WHT-16 NVFP4 parity across 1warp/warp_split/splitkv_merge/TC-emit + CUDA Graph"
+    )]
+    fn test_sm120_wave68b_mla_epilogue_wht16_nvfp4() {
+        let stream = CudaStream::new().expect("stream");
+        // SAFETY: initializes cuBLASLt handles and scratch before kernel launches / CUDA Graph capture.
+        unsafe {
+            ffi::ds_quant_gemm_prealloc_current_dev();
+        }
+
+        let d32 = |v: usize| i32::try_from(v).expect("dim fits i32");
+        let n_heads = 64usize;
+        let head_dim = 512usize;
+        let rope_dim = 64usize;
+        let o_groups = 8usize;
+        let o_lora_rank = 1024usize;
+        let group_in_dim = (n_heads / o_groups) * head_dim; // 4096
+        let n_full = o_groups * o_lora_rank; // 8192
+        let scale_mult = 16.0f32;
+        let alpha = 0.0625f32;
+        let max_m = 1024usize;
+        let n_kv = 128usize;
+        let win_kv_bytes = 528usize;
+        let max_pos = 256usize;
+        let sm_scale = f32::from(u16::try_from(head_dim).expect("head_dim fits u16"))
+            .sqrt()
+            .recip();
+
+        let mut seed = 0x68B0_2027_DEAD_BEEFu64;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        // WHT-16 NVFP4 `wo_a` weights [8192, 4096] converted from MXFP8.
+        let mut w_fp8_h = vec![0u8; n_full * group_in_dim];
+        for b in &mut w_fp8_h {
+            let exp = u8::try_from(4 + (next_u64() % 5)).expect("exp 4..=8");
+            let mant = u8::try_from(next_u64() & 7).expect("3-bit mantissa");
+            let sign = u8::try_from((next_u64() & 1) << 7).expect("sign bit");
+            *b = sign | (exp << 3) | mant;
+        }
+        let mut next_f32 = |lo: f32, hi: f32| -> f32 {
+            let bits = u32::try_from(next_u64() & 0x00FF_FFFF).expect("24-bit mantissa");
+            let u = f64::from(bits) / f64::from(1u32 << 24);
+            let v = f64::from(lo) + u * f64::from(hi - lo);
+            bf16::from_f64(v).to_f32()
+        };
+        let w_sf_2d_h = vec![125u8; (n_full / 32) * (group_in_dim / 32)];
+        let w_fp8_d = DeviceBuf::from_slice(&w_fp8_h, &stream).expect("up w_fp8");
+        let w_sf_2d_d = DeviceBuf::from_slice(&w_sf_2d_h, &stream).expect("up w_sf_2d");
+        // SAFETY: pure size calculation helper.
+        let sw_full_bytes =
+            unsafe { ffi::ds_nvfp4_swizzled_scale_bytes(d32(n_full), d32(group_in_dim)) };
+        let mut w_nvfp4_d =
+            DeviceBuf::<u8>::alloc(n_full * (group_in_dim / 2)).expect("alloc w_nvfp4");
+        let mut w_sf_nvfp4_d = DeviceBuf::<u8>::alloc(sw_full_bytes).expect("alloc w_sf_nvfp4");
+        check_cuda(
+            // SAFETY: live device buffers sized for [8192, 4096].
+            unsafe {
+                ffi::ds_mxfp8_to_wht16_nvfp4_swizzled_sm120(
+                    w_fp8_d.as_ptr(),
+                    w_sf_2d_d.as_ptr(),
+                    w_nvfp4_d.as_mut_ptr(),
+                    w_sf_nvfp4_d.as_mut_ptr(),
+                    d32(n_full),
+                    d32(group_in_dim),
+                    1,
+                    scale_mult,
+                    stream.raw(),
+                )
+            },
+            "wave68b_convert_wo_a",
+        )
+        .expect("convert wo_a");
+
+        // Build BF16 Q [max_m, 64, 512], MXFP8 KV [n_kv, 528], RoPE cos_sin, attn_sink, pos_ids.
+        let mut q_h = vec![0u16; max_m * n_heads * head_dim];
+        for slot in &mut q_h {
+            *slot = bf16::from_f32(next_f32(-1.5, 1.5)).to_bits();
+        }
+        let mut kv_h = vec![0u8; n_kv * win_kv_bytes];
+        for t in 0..n_kv {
+            let row = &mut kv_h[t * win_kv_bytes..(t + 1) * win_kv_bytes];
+            for b in &mut row[..512] {
+                let exp = u8::try_from(4 + (next_u64() % 5)).expect("exp 4..=8");
+                let mant = u8::try_from(next_u64() & 7).expect("3-bit mantissa");
+                let sign = u8::try_from((next_u64() & 1) << 7).expect("sign bit");
+                *b = sign | (exp << 3) | mant;
+            }
+            for s in &mut row[512..528] {
+                *s = 126u8; // 0.5
+            }
+        }
+        let mut cos_sin_h = vec![0.0f32; max_pos * rope_dim];
+        let rope_dim_f64 = f64::from(u32::try_from(rope_dim).expect("rope_dim fits u32"));
+        for pos in 0..max_pos {
+            let pos_f64 = f64::from(u32::try_from(pos).expect("pos fits u32"));
+            for p in 0..(rope_dim / 2) {
+                let p_f64 = f64::from(u32::try_from(p).expect("p fits u32"));
+                let inv_freq = 10_000.0f64.powf(-(2.0 * p_f64) / rope_dim_f64);
+                let ang = pos_f64 * inv_freq;
+                cos_sin_h[pos * rope_dim + p * 2] = bf16::from_f64(ang.cos()).to_f32();
+                cos_sin_h[pos * rope_dim + p * 2 + 1] = bf16::from_f64(ang.sin()).to_f32();
+            }
+        }
+        let sink_h: Vec<f32> = (0..n_heads)
+            .map(|h| -1.0 + f32::from(u16::try_from(h).expect("h fits u16")) * 0.02)
+            .collect();
+        let pos_h: Vec<i32> = (0..max_m).map(|i| d32(i % max_pos)).collect();
+
+        let q_d = DeviceBuf::from_slice(&q_h, &stream).expect("up q");
+        let kv_d = DeviceBuf::from_slice(&kv_h, &stream).expect("up kv");
+        let cos_sin_d = DeviceBuf::from_slice(&cos_sin_h, &stream).expect("up cos_sin");
+        let sink_d = DeviceBuf::from_slice(&sink_h, &stream).expect("up sink");
+        let pos_d = DeviceBuf::from_slice(&pos_h, &stream).expect("up pos");
+
+        let mut attn_bf16_d =
+            DeviceBuf::<u16>::alloc(max_m * n_heads * head_dim).expect("alloc attn_bf16");
+        let mut out_ref_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_ref");
+        let mut out_fused_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_fused");
+        let mut out_graph_d = DeviceBuf::<u16>::alloc(max_m * n_full).expect("alloc out_graph");
+
+        let diff_metrics = |a: &[u16], b: &[u16]| -> (f64, f64) {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut diff2 = 0.0f64;
+            for (&xb, &yb) in a.iter().zip(b.iter()) {
+                let x = f64::from(bf16::from_bits(xb).to_f32());
+                let y = f64::from(bf16::from_bits(yb).to_f32());
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+                let d = x - y;
+                diff2 += d * d;
+            }
+            let rel_l2 = (diff2 / nb.max(1e-30)).sqrt();
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            (rel_l2, cos)
+        };
+
+        // Cover ALL MLA epilogue paths:
+        // - topk=8, m=1 (warp_split), m=17 (1warp)
+        // - topk=64, m=1,17 (splitkv_merge), m=64 (mla_emit_warp_128d WG=2), m=256,1024 (mla_emit_warp_128d WG=4)
+        let cases: &[(usize, &[usize])] = &[(8, &[1, 17]), (64, &[1, 17, 64, 256, 1024])];
+        for &(topk, ms_list) in cases {
+            let mut tk_h = vec![0i32; max_m * topk];
+            for row in 0..max_m {
+                for t in 0..topk {
+                    tk_h[row * topk + t] = d32((row * 7 + t * 3) % n_kv);
+                }
+            }
+            let tk_d = DeviceBuf::from_slice(&tk_h, &stream).expect("up topk");
+
+            for &m in ms_list {
+                let out_elems = m * n_full;
+
+                // Reference: BF16 MLA + separate BF16->WHT-16 NVFP4 `ds_cublaslt_grouped_wo_a_wht16_nvfp4`.
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m`.
+                    unsafe {
+                        ffi::ds_sparse_mla_attn_rope_qkv_bf16(
+                            q_d.as_ptr(),
+                            kv_d.as_ptr(),
+                            sink_d.as_ptr(),
+                            tk_d.as_ptr(),
+                            cos_sin_d.as_ptr(),
+                            pos_d.as_ptr(),
+                            attn_bf16_d.as_mut_ptr(),
+                            d32(m),
+                            d32(n_heads),
+                            d32(head_dim),
+                            d32(rope_dim),
+                            d32(topk),
+                            sm_scale,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_ref_mla_bf16",
+                )
+                .expect("ref mla bf16");
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                            attn_bf16_d.as_ptr(),
+                            w_nvfp4_d.as_ptr(),
+                            w_sf_nvfp4_d.as_ptr(),
+                            out_ref_d.as_mut_ptr(),
+                            d32(m),
+                            d32(o_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_ref_wo_a",
+                )
+                .expect("ref wo_a");
+
+                // Fused Wave 68B: MLA epilogue WHT-16 NVFP4 + 1-call strided-batched `wo_a` prequant.
+                check_cuda(
+                    // SAFETY: live device buffers sized for `m <= max_m`; writes grouped NVFP4 into `act_fp8/act_sf`.
+                    unsafe {
+                        ffi::ds_sparse_mla_attn_rope_qkv_nvfp4(
+                            q_d.as_ptr(),
+                            kv_d.as_ptr(),
+                            sink_d.as_ptr(),
+                            tk_d.as_ptr(),
+                            cos_sin_d.as_ptr(),
+                            pos_d.as_ptr(),
+                            d32(m),
+                            d32(n_heads),
+                            d32(head_dim),
+                            d32(rope_dim),
+                            d32(o_groups),
+                            d32(topk),
+                            sm_scale,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_fused_mla_nvfp4",
+                )
+                .expect("fused mla nvfp4");
+                check_cuda(
+                    // SAFETY: consumes prequantized grouped NVFP4 activations written by MLA above.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+                            w_nvfp4_d.as_ptr(),
+                            w_sf_nvfp4_d.as_ptr(),
+                            out_fused_d.as_mut_ptr(),
+                            d32(m),
+                            d32(o_groups),
+                            d32(o_lora_rank),
+                            d32(group_in_dim),
+                            alpha,
+                            stream.raw(),
+                        )
+                    },
+                    "wave68b_fused_wo_a_pq",
+                )
+                .expect("fused wo_a prequant");
+                stream.sync().expect("sync wave68b");
+
+                let mut ref_h = vec![0u16; max_m * n_full];
+                let mut fused_h = vec![0u16; max_m * n_full];
+                out_ref_d
+                    .copy_to_host(&mut ref_h, &stream)
+                    .expect("d2h ref");
+                out_fused_d
+                    .copy_to_host(&mut fused_h, &stream)
+                    .expect("d2h fused");
+                let (rel_l2, cos) = diff_metrics(&fused_h[..out_elems], &ref_h[..out_elems]);
+                eprintln!(
+                    "Wave 68B fused MLA WHT-16 NVFP4: topk={topk} m={m} cos={cos:.6} rel_l2={rel_l2:.6}"
+                );
+                assert!(
+                    cos >= 0.996,
+                    "Wave 68B fused MLA WHT-16 NVFP4 (topk={topk}, m={m}) cos={cos:.6} < 0.996 (rel_l2={rel_l2:.6})"
+                );
+
+                // Verify CUDA Graph capture & replay bit-exactness on representative non-aligned & aligned shapes.
+                if topk == 64 && (m == 17 || m == 64 || m == 1024) {
+                    let q_ptr = q_d.as_ptr();
+                    let kv_ptr = kv_d.as_ptr();
+                    let sink_ptr = sink_d.as_ptr();
+                    let tk_ptr = tk_d.as_ptr();
+                    let cs_ptr = cos_sin_d.as_ptr();
+                    let pos_ptr = pos_d.as_ptr();
+                    let w_nv_ptr = w_nvfp4_d.as_ptr();
+                    let w_sf_ptr = w_sf_nvfp4_d.as_ptr();
+                    let g_out_ptr = out_graph_d.as_mut_ptr();
+                    let graph = CudaGraphExec::capture(&stream, |st| {
+                        check_cuda(
+                            // SAFETY: live device pointers captured on `st`.
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_qkv_nvfp4(
+                                    q_ptr,
+                                    kv_ptr,
+                                    sink_ptr,
+                                    tk_ptr,
+                                    cs_ptr,
+                                    pos_ptr,
+                                    d32(m),
+                                    d32(n_heads),
+                                    d32(head_dim),
+                                    d32(rope_dim),
+                                    d32(o_groups),
+                                    d32(topk),
+                                    sm_scale,
+                                    st.raw(),
+                                )
+                            },
+                            "wave68b_graph_mla",
+                        )?;
+                        check_cuda(
+                            // SAFETY: live device pointers captured on `st`.
+                            unsafe {
+                                ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+                                    w_nv_ptr,
+                                    w_sf_ptr,
+                                    g_out_ptr,
+                                    d32(m),
+                                    d32(o_groups),
+                                    d32(o_lora_rank),
+                                    d32(group_in_dim),
+                                    alpha,
+                                    st.raw(),
+                                )
+                            },
+                            "wave68b_graph_wo_a",
+                        )
+                    })
+                    .expect("capture wave68b graph");
+
+                    check_cuda(
+                        // SAFETY: clears output buffer before replay.
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                out_graph_d.as_mut_ptr().cast(),
+                                0,
+                                out_elems * std::mem::size_of::<u16>(),
+                                stream.raw(),
+                            )
+                        },
+                        "wave68b_clear_graph_out",
+                    )
+                    .expect("clear graph out");
+                    graph.launch(&stream).expect("launch wave68b graph");
+                    stream.sync().expect("sync wave68b graph");
+
+                    let mut graph_h = vec![0u16; max_m * n_full];
+                    out_graph_d
+                        .copy_to_host(&mut graph_h, &stream)
+                        .expect("d2h graph");
+                    let (g_rel, _) = diff_metrics(&graph_h[..out_elems], &fused_h[..out_elems]);
+                    assert!(
+                        g_rel.to_bits() == 0u64 && graph_h[..out_elems] == fused_h[..out_elems],
+                        "Wave 68B fused MLA+wo_a graph replay (topk={topk}, m={m}) not bit-exact: rel_l2={g_rel:.6}"
+                    );
+                }
+            }
+        }
     }
 }

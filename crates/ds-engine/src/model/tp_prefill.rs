@@ -434,6 +434,8 @@ impl Gb300ModelRunner {
         let pad_k_woa = ((group_in_dim >> 5) + 3) / 4 * 4;
         let wo_a_w_off = my_g_start * ds41::O_LORA_RANK * group_in_dim;
         let wo_a_sf_off = ((my_g_start * ds41::O_LORA_RANK) >> 7) * (pad_k_woa >> 2) * 512;
+        let wo_a_nv_w_off = my_g_start * ds41::O_LORA_RANK * (group_in_dim / 2);
+        let wo_a_nv_sf_off = my_g_start * ds41::O_LORA_RANK * (group_in_dim / 16);
         let wo_b_k_start = my_g_start * ds41::O_LORA_RANK;
         let wo_b_k_len = my_g_count * ds41::O_LORA_RANK;
 
@@ -453,17 +455,33 @@ impl Gb300ModelRunner {
             let l0 = &self.layers[0];
 
             // 1. wq_a_kv (replicated) + sliced wq_b
-            let _ = unsafe {
-                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                    l0.wq_a_kv.weight.as_ptr(),
-                    l0.wq_a_kv.scale_swizzled.as_ptr(),
-                    ps.qr.as_ptr().cast_mut(),
-                    sm,
-                    count_i32(l0.wq_a_kv.n),
-                    count_i32(l0.wq_a_kv.k),
-                    s,
-                )
-            };
+            if let Some(nv) = l0.wq_a_kv.nvfp4_for_m(wm) {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                        ps.h_norm.as_ptr(),
+                        nv.weight.as_ptr(),
+                        nv.scale_swizzled.as_ptr(),
+                        ps.qr.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(l0.wq_a_kv.n),
+                        count_i32(l0.wq_a_kv.k),
+                        nv.alpha,
+                        s,
+                    )
+                };
+            } else if !l0.wq_a_kv.weight.is_empty() {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        l0.wq_a_kv.weight.as_ptr(),
+                        l0.wq_a_kv.scale_swizzled.as_ptr(),
+                        ps.qr.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(l0.wq_a_kv.n),
+                        count_i32(l0.wq_a_kv.k),
+                        s,
+                    )
+                };
+            }
             if wq_b_slice_aligned_128 && let Some(nv) = l0.wq_b.nvfp4_for_m(wm) {
                 let _ = unsafe {
                     ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
@@ -500,18 +518,35 @@ impl Gb300ModelRunner {
             }
 
             // 2. Sliced grouped wo_a + K-sliced wo_b (boot-time `wo_b_tp` when materialized).
-            let _ = unsafe {
-                ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-                    l0.wo_a.weight.as_ptr().add(wo_a_w_off),
-                    l0.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
-                    ps.o_lora.as_ptr().cast_mut(),
-                    sm,
-                    count_i32(my_g_count),
-                    count_i32(ds41::O_LORA_RANK),
-                    count_i32(group_in_dim),
-                    s,
-                )
-            };
+            if let Some(nv) = l0.wo_a.nvfp4_for_m(wm) {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                        ps.q_bf16_ptr(),
+                        nv.weight.as_ptr().add(wo_a_nv_w_off),
+                        nv.scale_swizzled.as_ptr().add(wo_a_nv_sf_off),
+                        ps.o_lora.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(my_g_count),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(group_in_dim),
+                        nv.alpha,
+                        s,
+                    )
+                };
+            } else if !l0.wo_a.weight.is_empty() {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                        l0.wo_a.weight.as_ptr().add(wo_a_w_off),
+                        l0.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
+                        ps.o_lora.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(my_g_count),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(group_in_dim),
+                        s,
+                    )
+                };
+            }
             if let Some(ref w_tp) = l0.wo_b_tp {
                 // SAFETY: `w_tp` is a live boot-time K-sliced MXFP8 weight matching `[5120, wo_b_k_len]`.
                 let _ = unsafe {
@@ -839,17 +874,33 @@ impl Gb300ModelRunner {
             any_warmed = true;
             let sm = count_i32(wm);
             let l0 = &self.layers[0];
-            let _ = unsafe {
-                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                    l0.wq_a_kv.weight.as_ptr(),
-                    l0.wq_a_kv.scale_swizzled.as_ptr(),
-                    ps.qr.as_ptr().cast_mut(),
-                    sm,
-                    count_i32(l0.wq_a_kv.n),
-                    count_i32(l0.wq_a_kv.k),
-                    s,
-                )
-            };
+            if let Some(nv) = l0.wq_a_kv.nvfp4_for_m(wm) {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                        ps.h_norm.as_ptr(),
+                        nv.weight.as_ptr(),
+                        nv.scale_swizzled.as_ptr(),
+                        ps.qr.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(l0.wq_a_kv.n),
+                        count_i32(l0.wq_a_kv.k),
+                        nv.alpha,
+                        s,
+                    )
+                };
+            } else if !l0.wq_a_kv.weight.is_empty() {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        l0.wq_a_kv.weight.as_ptr(),
+                        l0.wq_a_kv.scale_swizzled.as_ptr(),
+                        ps.qr.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(l0.wq_a_kv.n),
+                        count_i32(l0.wq_a_kv.k),
+                        s,
+                    )
+                };
+            }
             let cp_wq_b_nv = l0.wq_b.nvfp4_for_m(wm);
             if let Some(nv) = cp_wq_b_nv {
                 let _ = unsafe {
@@ -868,7 +919,7 @@ impl Gb300ModelRunner {
                         s,
                     )
                 };
-            } else {
+            } else if !l0.wq_b.weight.is_empty() {
                 let _ = unsafe {
                     ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
                         ps.qr.as_ptr(),
@@ -885,18 +936,35 @@ impl Gb300ModelRunner {
                     )
                 };
             }
-            let _ = unsafe {
-                ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-                    l0.wo_a.weight.as_ptr(),
-                    l0.wo_a.scale_swizzled.as_ptr(),
-                    ps.o_lora.as_ptr().cast_mut(),
-                    sm,
-                    count_i32(ds41::O_GROUPS),
-                    count_i32(ds41::O_LORA_RANK),
-                    count_i32(group_in_dim),
-                    s,
-                )
-            };
+            if let Some(nv) = l0.wo_a.nvfp4_for_m(wm) {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                        ps.q_bf16_ptr(),
+                        nv.weight.as_ptr(),
+                        nv.scale_swizzled.as_ptr(),
+                        ps.o_lora.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(ds41::O_GROUPS),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(group_in_dim),
+                        nv.alpha,
+                        s,
+                    )
+                };
+            } else if !l0.wo_a.weight.is_empty() {
+                let _ = unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                        l0.wo_a.weight.as_ptr(),
+                        l0.wo_a.scale_swizzled.as_ptr(),
+                        ps.o_lora.as_ptr().cast_mut(),
+                        sm,
+                        count_i32(ds41::O_GROUPS),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(group_in_dim),
+                        s,
+                    )
+                };
+            }
             if let Some(nv) = l0.wo_b.nvfp4_for_m(wm) {
                 let _ = unsafe {
                     ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
@@ -1835,33 +1903,62 @@ impl Gb300ModelRunner {
                     //    `_transient_arena`: `qr`, `q`, `comp_*`, `idx_*`!).
                     let kv_stage = prefill.sub_out.as_ptr().cast_mut().cast::<u8>();
                     if my_k > 0 {
+                        let cp_wq_a_kv_nv = layer.wq_a_kv.nvfp4_for_m(my_k);
                         check_cuda(
                             unsafe {
-                                ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                                    h_a_s,
-                                    pm_a_s,
-                                    layer.attn_norm.as_ptr(),
-                                    h_norm_local,
-                                    sm,
-                                    d,
-                                    hc,
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
+                                if cp_wq_a_kv_nv.is_some() {
+                                    ffi::ds_hc_pre_rmsnorm_bf16(
+                                        h_a_s,
+                                        pm_a_s,
+                                        layer.attn_norm.as_ptr(),
+                                        h_norm_local,
+                                        sm,
+                                        d,
+                                        hc,
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                        h_a_s,
+                                        pm_a_s,
+                                        layer.attn_norm.as_ptr(),
+                                        h_norm_local,
+                                        sm,
+                                        d,
+                                        hc,
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                }
                             },
                             "cp_prefill_hc_pre_attn_norm",
                         )?;
                         check_cuda(
                             unsafe {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                                    layer.wq_a_kv.weight.as_ptr(),
-                                    layer.wq_a_kv.scale_swizzled.as_ptr(),
-                                    prefill.qr.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(layer.wq_a_kv.n),
-                                    count_i32(layer.wq_a_kv.k),
-                                    s,
-                                )
+                                if let Some(nv) = cp_wq_a_kv_nv {
+                                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                        h_norm_local,
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        prefill.qr.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(layer.wq_a_kv.n),
+                                        count_i32(layer.wq_a_kv.k),
+                                        nv.alpha,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                        layer.wq_a_kv.weight.as_ptr(),
+                                        layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                        prefill.qr.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(layer.wq_a_kv.n),
+                                        count_i32(layer.wq_a_kv.k),
+                                        s,
+                                    )
+                                }
                             },
                             "cp_prefill_wq_a_kv",
                         )?;
@@ -2778,31 +2875,83 @@ impl Gb300ModelRunner {
 
                     // 6. 100% Local Full 64-Head Sparse MLA -> `wo_a` -> `wo_b` -> join `hc_attn_mixes` -> `hc_post_attn`.
                     if my_k > 0 {
+                        let cp_wo_a_nv = layer.wo_a.nvfp4_for_m(my_k);
+                        let cp_wo_a_nv_fused = cp_wo_a_nv.is_some() && my_k <= 2048;
                         check_cuda(
                             unsafe {
-                                ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
-                                    prefill.q_bf16_ptr(),
-                                    prefill.prefill_win_kv.as_ptr(),
-                                    comp_ptr,
-                                    comp_pt_ptr,
-                                    comp_max_pages,
-                                    prefill.d_zero_slots.as_ptr(),
-                                    layer.attn_sink.as_ptr(),
-                                    topk_s,
-                                    rope_ptr,
-                                    pos_s,
-                                    sm,
-                                    count_i32(ds41::NUM_ATTENTION_HEADS),
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    count_i32(ds41::O_GROUPS),
-                                    count_i32(PREFILL_WIN_RING),
-                                    max_comp,
-                                    topk_attn,
-                                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
-                                    count_i32(l_min_win_pos),
-                                    s,
-                                )
+                                if cp_wo_a_nv_fused {
+                                    ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_nvfp4_paged(
+                                        prefill.q_bf16_ptr(),
+                                        prefill.prefill_win_kv.as_ptr(),
+                                        comp_ptr,
+                                        comp_pt_ptr,
+                                        comp_max_pages,
+                                        prefill.d_zero_slots.as_ptr(),
+                                        layer.attn_sink.as_ptr(),
+                                        topk_s,
+                                        rope_ptr,
+                                        pos_s,
+                                        sm,
+                                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        count_i32(ds41::O_GROUPS),
+                                        count_i32(PREFILL_WIN_RING),
+                                        max_comp,
+                                        topk_attn,
+                                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                        count_i32(l_min_win_pos),
+                                        s,
+                                    )
+                                } else if cp_wo_a_nv.is_some() {
+                                    ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_bf16_paged(
+                                        prefill.q_bf16_ptr(),
+                                        prefill.prefill_win_kv.as_ptr(),
+                                        comp_ptr,
+                                        comp_pt_ptr,
+                                        comp_max_pages,
+                                        prefill.d_zero_slots.as_ptr(),
+                                        layer.attn_sink.as_ptr(),
+                                        topk_s,
+                                        rope_ptr,
+                                        pos_s,
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        count_i32(PREFILL_WIN_RING),
+                                        max_comp,
+                                        topk_attn,
+                                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                        count_i32(l_min_win_pos),
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+                                        prefill.q_bf16_ptr(),
+                                        prefill.prefill_win_kv.as_ptr(),
+                                        comp_ptr,
+                                        comp_pt_ptr,
+                                        comp_max_pages,
+                                        prefill.d_zero_slots.as_ptr(),
+                                        layer.attn_sink.as_ptr(),
+                                        topk_s,
+                                        rope_ptr,
+                                        pos_s,
+                                        sm,
+                                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        count_i32(ds41::O_GROUPS),
+                                        count_i32(PREFILL_WIN_RING),
+                                        max_comp,
+                                        topk_attn,
+                                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                        count_i32(l_min_win_pos),
+                                        s,
+                                    )
+                                }
                             },
                             "cp_prefill_sparse_mla_attn_full",
                         )?;
@@ -2811,16 +2960,45 @@ impl Gb300ModelRunner {
                         }
                         check_cuda(
                             unsafe {
-                                ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-                                    layer.wo_a.weight.as_ptr(),
-                                    layer.wo_a.scale_swizzled.as_ptr(),
-                                    prefill.o_lora.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::O_GROUPS),
-                                    count_i32(ds41::O_LORA_RANK),
-                                    count_i32(group_in_dim),
-                                    s,
-                                )
+                                if let Some(nv) = cp_wo_a_nv {
+                                    if cp_wo_a_nv_fused {
+                                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            prefill.o_lora.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::O_GROUPS),
+                                            count_i32(ds41::O_LORA_RANK),
+                                            count_i32(group_in_dim),
+                                            nv.alpha,
+                                            s,
+                                        )
+                                    } else {
+                                        ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                                            prefill.q_bf16_ptr(),
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            prefill.o_lora.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::O_GROUPS),
+                                            count_i32(ds41::O_LORA_RANK),
+                                            count_i32(group_in_dim),
+                                            nv.alpha,
+                                            s,
+                                        )
+                                    }
+                                } else {
+                                    ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                                        layer.wo_a.weight.as_ptr(),
+                                        layer.wo_a.scale_swizzled.as_ptr(),
+                                        prefill.o_lora.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::O_GROUPS),
+                                        count_i32(ds41::O_LORA_RANK),
+                                        count_i32(group_in_dim),
+                                        s,
+                                    )
+                                }
                             },
                             "cp_prefill_grouped_wo_a_full",
                         )?;
@@ -3927,33 +4105,62 @@ impl Gb300ModelRunner {
                     let pos_strip = unsafe { pos_l.add(so) };
                     let slot_s = unsafe { slot_l.add(so) };
 
+                    let tp_tail_wq_a_kv_nv = layer.wq_a_kv.nvfp4_for_m(sub_m);
                     check_cuda(
                         unsafe {
-                            ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                                h_a_s,
-                                pm_a_s,
-                                layer.attn_norm.as_ptr(),
-                                h_norm_s,
-                                sm,
-                                d,
-                                hc,
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
+                            if tp_tail_wq_a_kv_nv.is_some() {
+                                ffi::ds_hc_pre_rmsnorm_bf16(
+                                    h_a_s,
+                                    pm_a_s,
+                                    layer.attn_norm.as_ptr(),
+                                    h_norm_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                    h_a_s,
+                                    pm_a_s,
+                                    layer.attn_norm.as_ptr(),
+                                    h_norm_s,
+                                    sm,
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            }
                         },
                         "tp_prefill_tail_pre_attn_norm",
                     )?;
                     check_cuda(
                         unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                                layer.wq_a_kv.weight.as_ptr(),
-                                layer.wq_a_kv.scale_swizzled.as_ptr(),
-                                prefill.qr.as_ptr().cast_mut(),
-                                sm,
-                                count_i32(layer.wq_a_kv.n),
-                                count_i32(layer.wq_a_kv.k),
-                                s,
-                            )
+                            if let Some(nv) = tp_tail_wq_a_kv_nv {
+                                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                    h_norm_s,
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    prefill.qr.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.wq_a_kv.n),
+                                    count_i32(layer.wq_a_kv.k),
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                    layer.wq_a_kv.weight.as_ptr(),
+                                    layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                    prefill.qr.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.wq_a_kv.n),
+                                    count_i32(layer.wq_a_kv.k),
+                                    s,
+                                )
+                            }
                         },
                         "tp_prefill_tail_wq_a_kv",
                     )?;
@@ -4184,33 +4391,62 @@ impl Gb300ModelRunner {
                 let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
 
                 // 1. Pre-attn norm + wq_a_kv + kv_scatter + compressor + indexer_append_k (into `kv_slot`).
+                let tp_wq_a_kv_nv = layer.wq_a_kv.nvfp4_for_m(sub_m);
                 check_cuda(
                     unsafe {
-                        ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                            h_a_s,
-                            pm_a_s,
-                            layer.attn_norm.as_ptr(),
-                            h_norm_s,
-                            sm,
-                            d,
-                            hc,
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
+                        if tp_wq_a_kv_nv.is_some() {
+                            ffi::ds_hc_pre_rmsnorm_bf16(
+                                h_a_s,
+                                pm_a_s,
+                                layer.attn_norm.as_ptr(),
+                                h_norm_s,
+                                sm,
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                h_a_s,
+                                pm_a_s,
+                                layer.attn_norm.as_ptr(),
+                                h_norm_s,
+                                sm,
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        }
                     },
                     "tp_prefill_hc_pre_attn_norm",
                 )?;
                 check_cuda(
                     unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                            layer.wq_a_kv.weight.as_ptr(),
-                            layer.wq_a_kv.scale_swizzled.as_ptr(),
-                            prefill.qr.as_ptr().cast_mut(),
-                            sm,
-                            count_i32(layer.wq_a_kv.n),
-                            count_i32(layer.wq_a_kv.k),
-                            s,
-                        )
+                        if let Some(nv) = tp_wq_a_kv_nv {
+                            ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                h_norm_s,
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                prefill.qr.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.wq_a_kv.n),
+                                count_i32(layer.wq_a_kv.k),
+                                nv.alpha,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                layer.wq_a_kv.weight.as_ptr(),
+                                layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                prefill.qr.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.wq_a_kv.n),
+                                count_i32(layer.wq_a_kv.k),
+                                s,
+                            )
+                        }
                     },
                     "tp_prefill_wq_a_kv",
                 )?;
@@ -4609,46 +4845,130 @@ impl Gb300ModelRunner {
                         "tp_prefill_mask_window_topk_bounded",
                     )?;
                 }
+                let tp_wo_a_nv = layer.wo_a.nvfp4_for_m(sub_m);
+                let tp_wo_a_nv_fused = tp_wo_a_nv.is_some() && sub_m <= 2048;
                 check_cuda(
                     unsafe {
-                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
-                            prefill.q_bf16_ptr(),
-                            prefill.prefill_win_kv.as_ptr(),
-                            comp_ptr,
-                            comp_pt_ptr,
-                            comp_max_pages,
-                            prefill.d_zero_slots.as_ptr(),
-                            layer.attn_sink.as_ptr().add(my_h_start),
-                            topk_s,
-                            rope_ptr,
-                            pos_strip,
-                            sm,
-                            count_i32(my_h_count),
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            count_i32(my_g_count),
-                            count_i32(PREFILL_WIN_RING),
-                            max_comp,
-                            topk,
-                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
-                            count_i32(l_min_win_pos),
-                            s,
-                        )
+                        if tp_wo_a_nv_fused {
+                            ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_nvfp4_paged(
+                                prefill.q_bf16_ptr(),
+                                prefill.prefill_win_kv.as_ptr(),
+                                comp_ptr,
+                                comp_pt_ptr,
+                                comp_max_pages,
+                                prefill.d_zero_slots.as_ptr(),
+                                layer.attn_sink.as_ptr().add(my_h_start),
+                                topk_s,
+                                rope_ptr,
+                                pos_strip,
+                                sm,
+                                count_i32(my_h_count),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                count_i32(my_g_count),
+                                count_i32(PREFILL_WIN_RING),
+                                max_comp,
+                                topk,
+                                size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                count_i32(l_min_win_pos),
+                                s,
+                            )
+                        } else if tp_wo_a_nv.is_some() {
+                            ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_bf16_paged(
+                                prefill.q_bf16_ptr(),
+                                prefill.prefill_win_kv.as_ptr(),
+                                comp_ptr,
+                                comp_pt_ptr,
+                                comp_max_pages,
+                                prefill.d_zero_slots.as_ptr(),
+                                layer.attn_sink.as_ptr().add(my_h_start),
+                                topk_s,
+                                rope_ptr,
+                                pos_strip,
+                                prefill.q_bf16_ptr(),
+                                sm,
+                                count_i32(my_h_count),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                count_i32(PREFILL_WIN_RING),
+                                max_comp,
+                                topk,
+                                size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                count_i32(l_min_win_pos),
+                                s,
+                            )
+                        } else {
+                            ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+                                prefill.q_bf16_ptr(),
+                                prefill.prefill_win_kv.as_ptr(),
+                                comp_ptr,
+                                comp_pt_ptr,
+                                comp_max_pages,
+                                prefill.d_zero_slots.as_ptr(),
+                                layer.attn_sink.as_ptr().add(my_h_start),
+                                topk_s,
+                                rope_ptr,
+                                pos_strip,
+                                sm,
+                                count_i32(my_h_count),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                count_i32(my_g_count),
+                                count_i32(PREFILL_WIN_RING),
+                                max_comp,
+                                topk,
+                                size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                count_i32(l_min_win_pos),
+                                s,
+                            )
+                        }
                     },
                     "tp_prefill_sparse_mla_attn_slice",
                 )?;
                 check_cuda(
                     unsafe {
-                        ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-                            layer.wo_a.weight.as_ptr().add(wo_a_w_off),
-                            layer.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
-                            prefill.o_lora.as_ptr().cast_mut(),
-                            sm,
-                            count_i32(my_g_count),
-                            count_i32(ds41::O_LORA_RANK),
-                            count_i32(group_in_dim),
-                            s,
-                        )
+                        if let Some(nv) = tp_wo_a_nv {
+                            let wo_a_nv_w_off = my_g_start * ds41::O_LORA_RANK * (group_in_dim / 2);
+                            let wo_a_nv_sf_off =
+                                my_g_start * ds41::O_LORA_RANK * (group_in_dim / 16);
+                            if tp_wo_a_nv_fused {
+                                ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4_prequant(
+                                    nv.weight.as_ptr().add(wo_a_nv_w_off),
+                                    nv.scale_swizzled.as_ptr().add(wo_a_nv_sf_off),
+                                    prefill.o_lora.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(my_g_count),
+                                    count_i32(ds41::O_LORA_RANK),
+                                    count_i32(group_in_dim),
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_grouped_wo_a_wht16_nvfp4(
+                                    prefill.q_bf16_ptr(),
+                                    nv.weight.as_ptr().add(wo_a_nv_w_off),
+                                    nv.scale_swizzled.as_ptr().add(wo_a_nv_sf_off),
+                                    prefill.o_lora.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(my_g_count),
+                                    count_i32(ds41::O_LORA_RANK),
+                                    count_i32(group_in_dim),
+                                    nv.alpha,
+                                    s,
+                                )
+                            }
+                        } else {
+                            ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                                layer.wo_a.weight.as_ptr().add(wo_a_w_off),
+                                layer.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
+                                prefill.o_lora.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(my_g_count),
+                                count_i32(ds41::O_LORA_RANK),
+                                count_i32(group_in_dim),
+                                s,
+                            )
+                        }
                     },
                     "tp_prefill_grouped_wo_a_slice",
                 )?;
