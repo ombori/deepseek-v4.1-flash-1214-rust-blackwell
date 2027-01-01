@@ -541,6 +541,38 @@ pub(super) fn tiled_w2_rs_enabled() -> bool {
     })
 }
 
+/// Wave 62A: Opt-in (`SAGE_MOE_OUTLIER16_W4A4=1`, default OFF for safe A/B testing) for live
+/// DP-Attention Outlier-16 Exact-MX W4A4 routed MoE with `2,992 B/tok` packed PCIe All-Gather,
+/// `M_TILE=128` Outlier-16 W13, and `M_TILE=128` 2-pass `36 KiB` static SMEM Exact-MX W2 colslice.
+#[inline]
+pub(super) fn moe_outlier16_w4a4_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_MOE_OUTLIER16_W4A4")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Wave 62A: Minimum global DP batch size (`SAGE_MOE_OUTLIER16_MIN_B`, default `256`) to route
+/// DP-Attention MoE through Outlier-16 W4A4 when `SAGE_MOE_OUTLIER16_W4A4=1`.
+#[inline]
+pub(super) fn moe_outlier16_min_b() -> usize {
+    static MIN_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_B.get_or_init(|| {
+        std::env::var("SAGE_MOE_OUTLIER16_MIN_B")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256)
+    })
+}
+
+const PACKED_MXFP8_ROW_BYTES: usize =
+    ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+const PACKED_OUTLIER16_ROW_BYTES: usize =
+    (((ds41::HIDDEN_SIZE >> 1) + (ds41::HIDDEN_SIZE >> 4) + 64 + ds41::NUM_EXPERTS_PER_TOK * 8)
+        + 15)
+        & !15;
+
 #[inline]
 fn dp_use_gc_decode(
     b_global: usize,
@@ -1886,6 +1918,21 @@ impl Gb300ModelRunner {
         )
     }
 
+    /// Wave 62A: Single shared predicate gating Outlier-16 Exact-MX W4A4 (`2,992 B/tok` AG +
+    /// `M_TILE=128` W13/W2) across BOTH single-wave and 2-wave `use_attn_ag` strip-attention.
+    #[inline]
+    fn dp_use_outlier16_w4a4(&self, b_global: usize, has_cold_uva: bool) -> bool {
+        moe_outlier16_w4a4_enabled()
+            && self.ep_size > 1
+            && b_global >= 16
+            && b_global >= moe_outlier16_min_b()
+            && self.dp_shared_full
+            && !has_cold_uva
+            && self.expert_layout.local_inter.is_multiple_of(128)
+            && ds41::HIDDEN_SIZE == 5120
+            && ds41::NUM_EXPERTS_PER_TOK == 6
+    }
+
     #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     fn record_layer_moe_dp_streams(
         &self,
@@ -1922,20 +1969,24 @@ impl Gb300ModelRunner {
             && ds41::HIDDEN_SIZE == 5120
             && ds41::NUM_EXPERTS_PER_TOK == 6
             && self.ep_size > 1;
+        let use_outlier16 = self.dp_use_outlier16_w4a4(b_global, self.loaded_uva_experts > 0);
         let mut local_shared_overlap_ran = false;
 
         if use_packed_mxfp8 {
             // High-concurrency DP=N path (B_global > 32):
             // 1. Local Router Gate + TopK ONLY on this rank's `local_b` tokens (N x less router compute!).
-            // 2. Pack local `h_norm[local_b, 5120]` -> MXFP8 + UE8M0 scales + routes (5,328 B/tok vs 10,240 B/tok BF16)
-            //    directly into this rank's slice of `dp.h_norm_global` (in-place -> 0 local copy, 0 extra VRAM!).
-            // 3. 1.92x smaller PCIe 5.0 Ring All-Gather (`ds_p2p_allgather_var_bytes`).
+            // 2. Pack local `h_norm[local_b, 5120]` -> MXFP8+routes (`5,328 B/tok`) or Outlier-16+routes
+            //    (`2,992 B/tok`, Wave 62A) directly into this rank's slice of `dp.h_norm_global`.
+            // 3. Compact PCIe 5.0 Ring All-Gather (`ds_p2p_allgather_var_bytes`).
             //    Wave 34C (`dp_shared_full`): launch `CE_AG` on `comm_stream` (0 SMs) CONCURRENTLY while
             //    `aux_stream` zeroes `dp.sub_out` and runs full local `SharedExpert(scratch.h_norm)` on
             //    ONLY this rank's `local_b` rows (writing `shared_out` back into dead `scratch.h_norm`)!
-            // 4. Unpack into contiguous `(a_fp8, a_sf)` + `dp.moe_{indices,weights}` -> feed SM120 `moe_prefill_w13`.
-            const PACKED_ROW_BYTES: usize =
-                ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+            // 4. Unpack into contiguous prequant scratch + `dp.moe_{indices,weights}` -> feed SM120 `moe_prefill_w13`.
+            let packed_row_bytes = if use_outlier16 {
+                PACKED_OUTLIER16_ROW_BYTES
+            } else {
+                PACKED_MXFP8_ROW_BYTES
+            };
             let overlap_local_shared = self.dp_shared_full && !skip_ag;
             if !skip_ag {
                 let mut my_tok_off = 0usize;
@@ -1988,26 +2039,43 @@ impl Gb300ModelRunner {
                         "dp_local_moe_gate_topk",
                     )?;
                     check_cuda(
-                        // SAFETY: `dp.h_norm_global` has `10,240 B/tok >= 5,328 B/tok`; writing in-place at `my_tok_off`.
+                        // SAFETY: `dp.h_norm_global` has `10,240 B/tok >= packed_row_bytes`; writing in-place at `my_tok_off`.
                         unsafe {
                             let dst_u8 = dp
                                 .h_norm_global
                                 .as_ptr()
                                 .cast::<u8>()
                                 .cast_mut()
-                                .add(my_tok_off * PACKED_ROW_BYTES);
-                            ffi::ds_moe_pack_bf16_to_mxfp8_routes(
-                                self.scratch.h_norm.as_ptr(),
-                                self.scratch.moe_indices.as_ptr(),
-                                self.scratch.moe_weights.as_ptr(),
-                                dst_u8,
-                                count_i32(local_b),
-                                d,
-                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                                s,
-                            )
+                                .add(my_tok_off * packed_row_bytes);
+                            if use_outlier16 {
+                                ffi::ds_moe_pack_bf16_to_nvfp4_outlier16_routes(
+                                    self.scratch.h_norm.as_ptr(),
+                                    self.scratch.moe_indices.as_ptr(),
+                                    self.scratch.moe_weights.as_ptr(),
+                                    dst_u8,
+                                    count_i32(local_b),
+                                    d,
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_moe_pack_bf16_to_mxfp8_routes(
+                                    self.scratch.h_norm.as_ptr(),
+                                    self.scratch.moe_indices.as_ptr(),
+                                    self.scratch.moe_weights.as_ptr(),
+                                    dst_u8,
+                                    count_i32(local_b),
+                                    d,
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    s,
+                                )
+                            }
                         },
-                        "dp_pack_mxfp8_routes",
+                        if use_outlier16 {
+                            "dp_pack_outlier16_routes"
+                        } else {
+                            "dp_pack_mxfp8_routes"
+                        },
                     )?;
                 }
                 if overlap_local_shared {
@@ -2016,18 +2084,22 @@ impl Gb300ModelRunner {
                     dp.ev_dbo_pack_a.record(stream)?;
                     dp.ev_dbo_pack_a.wait_on(comm_stream)?;
                     check_cuda(
-                        // SAFETY: in-place Ring AG (`local_src = null`) over `b_global * 5328` bytes inside `dp.h_norm_global`.
+                        // SAFETY: in-place Ring AG (`local_src = null`) over `b_global * packed_row_bytes` inside `dp.h_norm_global`.
                         unsafe {
                             ffi::ds_p2p_allgather_var_bytes(
                                 count_i32(self.ep_rank),
                                 std::ptr::null(),
                                 dp.h_norm_global.as_ptr().cast::<u8>().cast_mut(),
                                 rank_counts.as_ptr(),
-                                count_i32(PACKED_ROW_BYTES),
+                                count_i32(packed_row_bytes),
                                 comm_stream.raw(),
                             )
                         },
-                        "dp_p2p_allgather_mxfp8_routes_ce_overlap",
+                        if use_outlier16 {
+                            "dp_p2p_allgather_outlier16_routes_ce_overlap"
+                        } else {
+                            "dp_p2p_allgather_mxfp8_routes_ce_overlap"
+                        },
                     )?;
                     dp.ev_dbo_ag_a.record(comm_stream)?;
 
@@ -2045,7 +2117,7 @@ impl Gb300ModelRunner {
                         && b_global >= 64
                         && dp_use_q8_reducescatter_env()
                         && (ds41::HIDDEN_SIZE & 31) == 0
-                        && !tiled_w2_rs_enabled();
+                        && (!tiled_w2_rs_enabled() || use_outlier16);
                     if !q8_rs_null_work_ok {
                         check_cuda(
                             // SAFETY: zeroes `[b_global, 5120]` BF16 so BF16/Q8 RS reduces ONLY routed `dp.sub_out_f32`.
@@ -2181,18 +2253,22 @@ impl Gb300ModelRunner {
                     local_shared_overlap_ran = true;
                 } else {
                     check_cuda(
-                        // SAFETY: in-place Ring AG (`local_src = null`) over `b_global * 5328` bytes inside `dp.h_norm_global`.
+                        // SAFETY: in-place Ring AG (`local_src = null`) over `b_global * packed_row_bytes` inside `dp.h_norm_global`.
                         unsafe {
                             ffi::ds_p2p_allgather_var_bytes(
                                 count_i32(self.ep_rank),
                                 std::ptr::null(),
                                 dp.h_norm_global.as_ptr().cast::<u8>().cast_mut(),
                                 rank_counts.as_ptr(),
-                                count_i32(PACKED_ROW_BYTES),
+                                count_i32(packed_row_bytes),
                                 s,
                             )
                         },
-                        "dp_p2p_allgather_mxfp8_routes",
+                        if use_outlier16 {
+                            "dp_p2p_allgather_outlier16_routes"
+                        } else {
+                            "dp_p2p_allgather_mxfp8_routes"
+                        },
                     )?;
                 }
             }
@@ -2200,19 +2276,35 @@ impl Gb300ModelRunner {
                 ev[0].record(stream)?;
             }
             check_cuda(
-                // SAFETY: unpacks `[b_global, 5328]` into internal `(a_fp8, a_sf)` + `dp.moe_{indices,weights}`.
+                // SAFETY: unpacks `[b_global, packed_row_bytes]` into internal prequant scratch + `dp.moe_{indices,weights}`.
                 unsafe {
-                    ffi::ds_moe_unpack_mxfp8_routes(
-                        dp.h_norm_global.as_ptr().cast::<u8>(),
-                        dp.moe_indices.as_ptr().cast_mut(),
-                        dp.moe_weights.as_ptr().cast_mut(),
-                        count_i32(b_global),
-                        d,
-                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                        s,
-                    )
+                    if use_outlier16 {
+                        ffi::ds_moe_unpack_nvfp4_outlier16_routes(
+                            dp.h_norm_global.as_ptr().cast::<u8>(),
+                            dp.moe_indices.as_ptr().cast_mut(),
+                            dp.moe_weights.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            d,
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            s,
+                        )
+                    } else {
+                        ffi::ds_moe_unpack_mxfp8_routes(
+                            dp.h_norm_global.as_ptr().cast::<u8>(),
+                            dp.moe_indices.as_ptr().cast_mut(),
+                            dp.moe_weights.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            d,
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            s,
+                        )
+                    }
                 },
-                "dp_unpack_mxfp8_routes",
+                if use_outlier16 {
+                    "dp_unpack_outlier16_routes"
+                } else {
+                    "dp_unpack_mxfp8_routes"
+                },
             )?;
             if let Some(ev) = moe_prof {
                 ev[1].record(stream)?;
@@ -2240,7 +2332,7 @@ impl Gb300ModelRunner {
                         && b_global >= 64
                         && dp_use_q8_reducescatter_env()
                         && (ds41::HIDDEN_SIZE & 31) == 0
-                        && !tiled_w2_rs_enabled();
+                        && (!tiled_w2_rs_enabled() || use_outlier16);
                     if !q8_rs_null_work_ok {
                         check_cuda(
                             // SAFETY: zeroes `[b_global, 5120]` BF16 when fallback BF16/tiled RS reads `dp.sub_out`.
@@ -2501,7 +2593,7 @@ impl Gb300ModelRunner {
                     ev[3].record(stream)?;
                     ev[4].record(stream)?;
                 }
-            } else if tiled_w2_rs_enabled() && ds41::HIDDEN_SIZE == 5120 {
+            } else if !use_outlier16 && tiled_w2_rs_enabled() && ds41::HIDDEN_SIZE == 5120 {
                 // Wave 37B (`SGLang PR #9660`): Tile-Signaled Single-Batch Overlap (`W2 -> Ring RS`)!
                 // 1. W13+SwiGLU on `stream` (zeroes `dp.sub_out_f32` and writes `group_ws[0] = num_tiles`).
                 check_cuda(
@@ -2617,24 +2709,45 @@ impl Gb300ModelRunner {
                 return Ok(());
             } else if b_global >= 96 && ds41::HIDDEN_SIZE == 5120 {
                 check_cuda(
-                    // SAFETY: live device buffers on `stream`; `(a_fp8, a_sf)` populated by `ds_moe_unpack_mxfp8_routes`.
+                    // SAFETY: live device buffers on `stream`; prequant scratch populated by unpack.
                     unsafe {
-                        ffi::ds_moe_prefill_mxfp4_w13_prequant(
-                            layer.expert_ptr_table.as_ptr(),
-                            dp.moe_indices.as_ptr(),
-                            dp.moe_weights.as_ptr(),
-                            dp.moe_act.as_ptr().cast_mut(),
-                            dp.sub_out_f32.as_ptr().cast_mut(),
-                            count_i32(b_global),
-                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                            n_loaded,
-                            d,
-                            count_i32(self.expert_layout.local_inter),
-                            ds41::SWIGLU_LIMIT,
-                            s,
-                        )
+                        if use_outlier16 {
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_indices.as_ptr(),
+                                dp.moe_weights.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_moe_prefill_mxfp4_w13_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_indices.as_ptr(),
+                                dp.moe_weights.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        }
                     },
-                    "dp_moe_prefill_w13_prequant",
+                    if use_outlier16 {
+                        "dp_moe_prefill_outlier16_w13_prequant"
+                    } else {
+                        "dp_moe_prefill_w13_prequant"
+                    },
                 )?;
                 // Join `aux_stream` (shared_w2 already completed during W13!) before launching W2 + RS slices.
                 self.ev_join_ffn.wait_on(stream)?;
@@ -2697,21 +2810,41 @@ impl Gb300ModelRunner {
                     let cols_slice = n_blks * 128;
                     check_cuda(
                         unsafe {
-                            ffi::ds_moe_prefill_mxfp4_w2_colslice_prequant(
-                                layer.expert_ptr_table.as_ptr(),
-                                dp.moe_act.as_ptr().cast_mut(),
-                                dp.sub_out_f32.as_ptr().cast_mut(),
-                                count_i32(b_global),
-                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                                n_loaded,
-                                d,
-                                count_i32(self.expert_layout.local_inter),
-                                blk_off,
-                                n_blks,
-                                s,
-                            )
+                            if use_outlier16 {
+                                ffi::ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    dp.moe_act.as_ptr().cast_mut(),
+                                    dp.sub_out_f32.as_ptr().cast_mut(),
+                                    count_i32(b_global),
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    n_loaded,
+                                    d,
+                                    count_i32(self.expert_layout.local_inter),
+                                    blk_off,
+                                    n_blks,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_moe_prefill_mxfp4_w2_colslice_prequant(
+                                    layer.expert_ptr_table.as_ptr(),
+                                    dp.moe_act.as_ptr().cast_mut(),
+                                    dp.sub_out_f32.as_ptr().cast_mut(),
+                                    count_i32(b_global),
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    n_loaded,
+                                    d,
+                                    count_i32(self.expert_layout.local_inter),
+                                    blk_off,
+                                    n_blks,
+                                    s,
+                                )
+                            }
                         },
-                        "dp_moe_prefill_w2_slice",
+                        if use_outlier16 {
+                            "dp_moe_prefill_outlier16_w2_slice"
+                        } else {
+                            "dp_moe_prefill_w2_slice"
+                        },
                     )?;
                     if let Some(ev) = moe_prof {
                         if sl == 0 {
@@ -2761,6 +2894,52 @@ impl Gb300ModelRunner {
                     ev[5].record(stream)?;
                 }
                 return Ok(());
+            } else if use_outlier16 {
+                check_cuda(
+                    // SAFETY: live device buffers on `stream`; Outlier-16 prequant populated by unpack.
+                    unsafe {
+                        ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant(
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_indices.as_ptr(),
+                            dp.moe_weights.as_ptr(),
+                            dp.moe_act.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(self.expert_layout.local_inter),
+                            ds41::SWIGLU_LIMIT,
+                            s,
+                        )
+                    },
+                    "dp_moe_prefill_outlier16_w13_small",
+                )?;
+                check_cuda(
+                    // SAFETY: single full-width W2 slice `(0, 40)` for `D=5120`.
+                    unsafe {
+                        ffi::ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
+                            layer.expert_ptr_table.as_ptr(),
+                            dp.moe_act.as_ptr().cast_mut(),
+                            dp.sub_out_f32.as_ptr().cast_mut(),
+                            count_i32(b_global),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            n_loaded,
+                            d,
+                            count_i32(self.expert_layout.local_inter),
+                            0,
+                            count_i32(ds41::HIDDEN_SIZE / 128),
+                            s,
+                        )
+                    },
+                    "dp_moe_prefill_outlier16_w2_small",
+                )?;
+                self.ev_join_ffn.wait_on(stream)?;
+                if let Some(ev) = moe_prof {
+                    ev[2].record(stream)?;
+                    ev[3].record(stream)?;
+                    ev[4].record(stream)?;
+                }
             } else {
             check_cuda(
                 // SAFETY: live device buffers on `stream`; `(a_fp8, a_sf)` populated by `ds_moe_unpack_mxfp8_routes`.
@@ -4717,11 +4896,15 @@ impl Gb300ModelRunner {
                 }
             }
         } else if use_attn_ag {
-            // Wave 21A / 23A / 58A: 2-Wave Strip-Attention (`Attn_0 -> AG_0 || Attn_1 -> AG_1`)
+            // Wave 21A / 23A / 58A / 62A: 2-Wave Strip-Attention (`Attn_0 -> AG_0 || Attn_1 -> AG_1`)
             // into ONE weight-stationary Super-Batch MoE pass (`B_global <= 8,192`) + 4-slice
             // W2/Q8-RS overlap + 2-strip overlapped Layer-39 `DSpark` KV seeding — 100% CUDA-Graph safe!
-            const PACKED_ROW_BYTES: usize =
-                ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+            let use_outlier16 = self.dp_use_outlier16_w4a4(b_global, has_cold_uva);
+            let packed_row_bytes = if use_outlier16 {
+                PACKED_OUTLIER16_ROW_BYTES
+            } else {
+                PACKED_MXFP8_ROW_BYTES
+            };
             let (off0, rc0, off1, rc1) =
                 dp_split_attn_ag_counts(rank_counts, self.ep_size, encoder_only, strip_limit);
             let h0 = idx_usize(rc0[self.ep_rank]);
@@ -4807,7 +4990,15 @@ impl Gb300ModelRunner {
                         aux_st,
                         None,
                     )?;
-                    self.record_dp_gate_pack_slice(lid, 0, h0, my_off0, ag_buf, stream)?;
+                    self.record_dp_gate_pack_slice(
+                        lid,
+                        0,
+                        h0,
+                        my_off0,
+                        ag_buf,
+                        use_outlier16,
+                        stream,
+                    )?;
                 }
                 dp.ev_dbo_pack_a.record(stream)?;
                 dp.ev_dbo_pack_a.wait_on(comm_st)?;
@@ -4819,7 +5010,7 @@ impl Gb300ModelRunner {
                             ag_buf,
                             off0.as_ptr(),
                             rc0.as_ptr(),
-                            count_i32(PACKED_ROW_BYTES),
+                            count_i32(packed_row_bytes),
                             comm_st.raw(),
                         )
                     },
@@ -4888,7 +5079,15 @@ impl Gb300ModelRunner {
                         aux_st,
                         None,
                     )?;
-                    self.record_dp_gate_pack_slice(lid, h0, h1, my_off1, ag_buf, stream)?;
+                    self.record_dp_gate_pack_slice(
+                        lid,
+                        h0,
+                        h1,
+                        my_off1,
+                        ag_buf,
+                        use_outlier16,
+                        stream,
+                    )?;
                 }
                 dp.ev_dbo_pack_b.record(stream)?;
                 dp.ev_dbo_pack_b.wait_on(comm_st)?;
@@ -4900,7 +5099,7 @@ impl Gb300ModelRunner {
                             ag_buf,
                             off1.as_ptr(),
                             rc1.as_ptr(),
-                            count_i32(PACKED_ROW_BYTES),
+                            count_i32(packed_row_bytes),
                             comm_st.raw(),
                         )
                     },
@@ -5246,7 +5445,9 @@ impl Gb300ModelRunner {
         Ok(true)
     }
 
-    /// Local router gate + top-k + in-place MXFP8+routes pack for one DBO micro-batch slice.
+    /// Local router gate + top-k + in-place MXFP8+routes (or Wave 62A Outlier-16+routes) pack
+    /// for one strip-attention / DBO micro-batch slice.
+    #[expect(clippy::too_many_arguments)]
     fn record_dp_gate_pack_slice(
         &self,
         lid: usize,
@@ -5254,13 +5455,17 @@ impl Gb300ModelRunner {
         local_b: usize,
         my_tok_off: usize,
         ag_buf_base: *mut u8,
+        use_outlier16: bool,
         stream: &CudaStream,
     ) -> Result<()> {
         if local_b == 0 {
             return Ok(());
         }
-        const PACKED_ROW_BYTES: usize =
-            ds41::HIDDEN_SIZE + (ds41::HIDDEN_SIZE >> 5) + ds41::NUM_EXPERTS_PER_TOK * 8;
+        let packed_row_bytes = if use_outlier16 {
+            PACKED_OUTLIER16_ROW_BYTES
+        } else {
+            PACKED_MXFP8_ROW_BYTES
+        };
         let layer = &self.layers[lid];
         let d = count_i32(ds41::HIDDEN_SIZE);
         let s = stream.raw();
@@ -5305,19 +5510,36 @@ impl Gb300ModelRunner {
                 ),
                 "dbo_local_moe_gate_topk",
             )?;
-            let dst_u8 = ag_buf_base.add(my_tok_off * PACKED_ROW_BYTES);
+            let dst_u8 = ag_buf_base.add(my_tok_off * packed_row_bytes);
             check_cuda(
-                ffi::ds_moe_pack_bf16_to_mxfp8_routes(
-                    h_norm_p,
-                    self.scratch.moe_indices.as_ptr(),
-                    self.scratch.moe_weights.as_ptr(),
-                    dst_u8,
-                    count_i32(local_b),
-                    d,
-                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                    s,
-                ),
-                "dbo_pack_mxfp8_routes",
+                if use_outlier16 {
+                    ffi::ds_moe_pack_bf16_to_nvfp4_outlier16_routes(
+                        h_norm_p,
+                        self.scratch.moe_indices.as_ptr(),
+                        self.scratch.moe_weights.as_ptr(),
+                        dst_u8,
+                        count_i32(local_b),
+                        d,
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        s,
+                    )
+                } else {
+                    ffi::ds_moe_pack_bf16_to_mxfp8_routes(
+                        h_norm_p,
+                        self.scratch.moe_indices.as_ptr(),
+                        self.scratch.moe_weights.as_ptr(),
+                        dst_u8,
+                        count_i32(local_b),
+                        d,
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        s,
+                    )
+                },
+                if use_outlier16 {
+                    "dbo_pack_outlier16_routes"
+                } else {
+                    "dbo_pack_mxfp8_routes"
+                },
             )?;
         }
         Ok(())
@@ -5575,7 +5797,7 @@ impl Gb300ModelRunner {
                 None,
             )?;
             dp.ev_dbo_hc_a.record(aux)?;
-            self.record_dp_gate_pack_slice(lid, 0, local_a, my_off_a, ag_buf_a, comp)?;
+            self.record_dp_gate_pack_slice(lid, 0, local_a, my_off_a, ag_buf_a, false, comp)?;
             dp.ev_dbo_pack_a.record(comp)?;
             dp.ev_dbo_pack_a.wait_on(comm)?;
             check_cuda(
@@ -5623,7 +5845,15 @@ impl Gb300ModelRunner {
                 None,
             )?;
             dp.ev_dbo_hc_b.record(aux)?;
-            self.record_dp_gate_pack_slice(lid, local_a, local_b2, my_off_b, ag_buf_b, comp)?;
+            self.record_dp_gate_pack_slice(
+                lid,
+                local_a,
+                local_b2,
+                my_off_b,
+                ag_buf_b,
+                false,
+                comp,
+            )?;
             dp.ev_dbo_pack_b.record(comp)?;
             dp.ev_dbo_pack_b.wait_on(comm)?;
             check_cuda(

@@ -1642,6 +1642,55 @@ int ds_moe_prefill_nvfp4_outlier16_forward(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream);
+// Wave 62A: Live DP-Attention Outlier-16 W4A4 packed routes + M_TILE=128 W13 & W2 colslice.
+void ds_moe_get_outlier16_prequant_ptrs(
+    int m,
+    int hidden_dim,
+    const uint8_t** out_fp4,
+    const uint8_t** out_sf_u43,
+    const DsOutlier16Row** out_outliers);
+int ds_moe_pack_bf16_to_nvfp4_outlier16_routes(
+    const uint16_t* a_bf16,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint8_t* packed_dst,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+int ds_moe_unpack_nvfp4_outlier16_routes(
+    const uint8_t* packed_src,
+    int32_t* moe_indices_dst,
+    float* moe_weights_dst,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    int col_block_off,
+    int col_block_cnt,
+    ds_stream_t stream);
 int ds_moe_pack_bf16_to_mxfp8_routes(
     const uint16_t* a_bf16,
     const int32_t* moe_indices,

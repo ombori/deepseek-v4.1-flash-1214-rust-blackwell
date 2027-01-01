@@ -943,6 +943,44 @@ impl Gb300ModelRunner {
             self.warmed_cp_prefill_m.insert(wm);
         }
 
+        // Pre-warm owner-only DSpark tail seeding cuBLASLt plans (`main_proj` & `dlayer.wkv`)
+        // on idle `s` BEFORE `ep_barrier` so owner_rank != 0 never triggers lazy CUBIN load
+        // right after `tp_prefill_lm_head_p2p_gather` while peers are in P2P!
+        if any_warmed
+            && let Some(ref dsp) = self.dspark
+        {
+            let tail_m = super::PREFILL_DSPARK_TAIL_M.min(strip_cap);
+            if tail_m > 0 {
+                let tm = count_i32(tail_m);
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        ps.dspark_main_hidden_ptr(),
+                        dsp.main_proj.weight.as_ptr(),
+                        dsp.main_proj.scale_swizzled.as_ptr(),
+                        ps.sub_out.as_ptr().cast_mut(),
+                        tm,
+                        count_i32(dsp.main_proj.n),
+                        count_i32(dsp.main_proj.k),
+                        s,
+                    )
+                };
+                if let Some(dlayer) = dsp.layers.first() {
+                    let _ = unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            ps.h_norm.as_ptr(),
+                            dlayer.wkv.weight.as_ptr(),
+                            dlayer.wkv.scale_swizzled.as_ptr(),
+                            ps.comp_latent.as_ptr().cast_mut(),
+                            tm,
+                            count_i32(dlayer.wkv.n),
+                            count_i32(dlayer.wkv.k),
+                            s,
+                        )
+                    };
+                }
+            }
+        }
+
         let sync_res = if any_warmed {
             self.stream.sync()
         } else {

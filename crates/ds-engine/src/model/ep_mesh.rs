@@ -458,6 +458,14 @@ impl EpWorkerPool {
                             break;
                         }
                         let res = runner.execute_ep_worker_command(cmd);
+                        if let Err(ref e) = res {
+                            tracing::error!(
+                                ep_rank = runner.ep_rank,
+                                gpu_id,
+                                error = ?e,
+                                "EP worker command returned error"
+                            );
+                        }
                         ch_w.complete(epoch, res);
                     }
                 })
