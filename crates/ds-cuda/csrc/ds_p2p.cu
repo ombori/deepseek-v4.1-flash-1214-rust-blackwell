@@ -6014,31 +6014,102 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_q8
 }
 
 // =============================================================================
-// Wave 57A: 1-Hop Hardware DMA Copy-Engine Q8 Reduce-Scatter (`CE-RS`)
+// Wave 61B: Low-CTA Pipelined 1-Hop Copy-Engine Reduce-Scatter (`CE-RS`: BF16 / Q8 / INT6)
 // =============================================================================
 // Offloads PCIe 5.0 P2P transfers to hardware Copy Engines (~50 GB/s full-duplex, 0 SMs, ~5W)
 // using 1-hop staggered permutation DMA over existing `recv_buf[r][0..1]` (zero extra VRAM!).
-// Each 32-element block is packed contiguously as 32B INT8 (data slab) + 2B BF16 scale (scale slab)
-// = 34 B/block (1.0625 B/elem, 1.88x fewer bytes than BF16, 1x quantization vs 3x in 3-hop Ring!).
-static inline bool use_ce_reducescatter(int cur_tok) {
-    static int cached = -1;
+// Pack/accum kernels are strictly capped to `SAGE_CE_RS_CTAS` (default 12 <= 6.4% of 188 SMs)
+// so concurrent `W2` GEMMs retain >= 93.6% of SMs (fixing the Wave 57A 188-CTA SM-starvation bug).
+//
+// `SAGE_CE_RS` modes:
+//   0 / unset / false : OFF (default; keeps existing SM Ring Q8 RS unchanged until benchmarked)
+//   1 / bf16          : Low-CTA 1-hop BF16 CE-RS (10,240 B/tok, bit-exact)
+//   2 / q8 / int8     : Low-CTA 1-hop Block-32 Q8 CE-RS (34 B/32 elems = 5,440 B/tok, 1.88x vs BF16, 1x quant)
+//   3 / int6 / q6     : Low-CTA 1-hop Block-32 INT6 CE-RS (26 B/32 elems = 4,160 B/tok, -23.5% vs Q8, 2.46x vs BF16)
+//   auto              : Low-CTA 1-hop Block-32 Q8 CE-RS for cur_tok >= 512
+enum CeRsMode : int {
+    CE_RS_OFF  = 0,
+    CE_RS_BF16 = 1,
+    CE_RS_Q8   = 2,
+    CE_RS_INT6 = 3,
+};
+
+static inline bool ce_rs_str_eq_ci(const char* a, const char* b) {
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static inline CeRsMode ce_reducescatter_mode(int cur_tok) {
+    static int cached = -1; // 0=off, 1=bf16, 2=q8, 3=int6, 4=auto(q8@>=512)
     if (cached < 0) {
         const char* env = getenv("SAGE_CE_RS");
-        if (env && env[0] != '\0') {
-            if (env[0] == '0' || env[0] == 'f' || env[0] == 'F') {
-                cached = 0;
-            } else if (env[0] == '1' || env[0] == 't' || env[0] == 'T') {
-                cached = 1;
-            } else {
-                cached = 2;
-            }
+        if (!env || env[0] == '\0' || ce_rs_str_eq_ci(env, "0") ||
+            ce_rs_str_eq_ci(env, "false") || ce_rs_str_eq_ci(env, "f") ||
+            ce_rs_str_eq_ci(env, "off")) {
+            cached = 0;
+        } else if (ce_rs_str_eq_ci(env, "1") || ce_rs_str_eq_ci(env, "bf16")) {
+            cached = 1;
+        } else if (ce_rs_str_eq_ci(env, "2") || ce_rs_str_eq_ci(env, "q8") ||
+                   ce_rs_str_eq_ci(env, "int8") || ce_rs_str_eq_ci(env, "true") ||
+                   ce_rs_str_eq_ci(env, "t")) {
+            cached = 2;
+        } else if (ce_rs_str_eq_ci(env, "3") || ce_rs_str_eq_ci(env, "int6") ||
+                   ce_rs_str_eq_ci(env, "q6")) {
+            cached = 3;
+        } else if (ce_rs_str_eq_ci(env, "auto")) {
+            cached = 4;
         } else {
-            cached = 0; // Opt-in: 4-slice W2||RS SM Ring Q8 RS beats CE-RS on 4x RTX PRO 6000 (`=1` or `=auto` to enable)
+            cached = 0;
         }
     }
-    if (cached == 0) return false;
-    if (cached == 1) return cur_tok >= 64;
-    return cur_tok >= 512;
+    if (cached == 0) return CE_RS_OFF;
+    if (cached == 4) return (cur_tok >= 512) ? CE_RS_Q8 : CE_RS_OFF;
+    if (cur_tok < 64) return CE_RS_OFF;
+    return static_cast<CeRsMode>(cached);
+}
+
+static inline int ce_rs_max_ctas() {
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 12;
+        if (const char* env = getenv("SAGE_CE_RS_CTAS")) {
+            if (env[0] != '\0') {
+                v = atoi(env);
+            }
+        }
+        if (v < 1) v = 1;
+        if (v > 32) v = 32;
+        cached = v;
+    }
+    return cached;
+}
+
+static inline CeRsMode p2p_ce_rs_select_mode(
+    int cur_tok,
+    int hidden_dim,
+    int col_len,
+    bool allow_q8) {
+    const CeRsMode mode = ce_reducescatter_mode(cur_tok);
+    if (mode == CE_RS_OFF) return CE_RS_OFF;
+    if (mode == CE_RS_BF16) {
+        return CE_RS_BF16; // Exact BF16: valid for any col_len % 8 == 0 even when !allow_q8
+    }
+    if (!allow_q8 || (hidden_dim & 31) != 0 || (col_len & 31) != 0) {
+        return CE_RS_OFF;
+    }
+    return mode;
+}
+
+static inline size_t p2p_ce_rs_bf16_peer_bytes(int n_tok_p, int col_len) {
+    if (n_tok_p <= 0 || col_len <= 0) return 0ULL;
+    const size_t raw_bytes = static_cast<size_t>(n_tok_p) * static_cast<size_t>(col_len) * sizeof(uint16_t);
+    return (raw_bytes + 15ULL) & ~15ULL;
 }
 
 static inline size_t p2p_ce_rs_q8_peer_bytes(int n_tok_p, int col_len) {
@@ -6048,8 +6119,304 @@ static inline size_t p2p_ce_rs_q8_peer_bytes(int n_tok_p, int col_len) {
     return (raw_bytes + 15ULL) & ~15ULL;     // 16B aligned for optimal DMA bursts
 }
 
+static __host__ __device__ __forceinline__ size_t p2p_ce_rs_int6_scale_off(size_t n_blks) {
+    return ((n_blks * 24ULL) + 15ULL) & ~15ULL; // 24B (6x u32) per block, 16B-aligned BF16 scale slab
+}
+
+static inline size_t p2p_ce_rs_int6_peer_bytes(int n_tok_p, int col_len) {
+    if (n_tok_p <= 0 || col_len <= 0) return 0ULL;
+    const size_t n_blks = static_cast<size_t>(n_tok_p) * static_cast<size_t>(col_len >> 5);
+    const size_t sc_off = p2p_ce_rs_int6_scale_off(n_blks);
+    const size_t raw_bytes = sc_off + n_blks * sizeof(uint16_t); // 24B data + 2B scale = 26B/blk
+    return (raw_bytes + 15ULL) & ~15ULL;                         // 16B aligned for optimal DMA bursts
+}
+
+static inline size_t p2p_ce_rs_peer_bytes(CeRsMode mode, int n_tok_p, int col_len) {
+    switch (mode) {
+        case CE_RS_BF16: return p2p_ce_rs_bf16_peer_bytes(n_tok_p, col_len);
+        case CE_RS_Q8:   return p2p_ce_rs_q8_peer_bytes(n_tok_p, col_len);
+        case CE_RS_INT6: return p2p_ce_rs_int6_peer_bytes(n_tok_p, col_len);
+        default:         return 0ULL;
+    }
+}
+
+// Symmetric INT6 [-31..+31] biased by +31 into unsigned [0..62] (6 bits/val -> 4 vals in 24 low bits).
+__device__ __forceinline__ uint32_t pack_u6x4(float a, float b, float c, float d, float inv_s) {
+    const uint32_t u0 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(a * inv_s))) + 31);
+    const uint32_t u1 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(b * inv_s))) + 31);
+    const uint32_t u2 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(c * inv_s))) + 31);
+    const uint32_t u3 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(d * inv_s))) + 31);
+    return u0 | (u1 << 6) | (u2 << 12) | (u3 << 18);
+}
+
+// Quiesce any preceding Ring collective before Step 2 DMA writes into recv_buf[peer][0]
+// (no-op L2 check with zero PCIe traffic when preceded by any Direct collective).
+__device__ __forceinline__ void p2p_ce_rs_quiesce_prior_ring(const DsP2pKernelArgs& args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (blockIdx.x == 0 && tid < 32) {
+        __syncwarp();
+        const int rank = args.rank;
+        const int n_gpus = args.n_gpus;
+        const uint32_t base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        const uint32_t last_direct = ld_acquire_gpu_u32(&args.my_ctrl[7]);
+        if (base_epoch > 0u && last_direct < base_epoch) {
+            if (tid < n_gpus && tid != rank) {
+                st_release_sys_u32(&args.peer_flags[tid][P2P_DIRECT_AG_ACK_BASE + rank], base_epoch);
+            }
+            if (tid < n_gpus && tid != rank) {
+                while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_ACK_BASE + tid]) < base_epoch) {}
+            }
+            __syncwarp();
+            if (tid == 0) {
+                st_release_gpu_u32(&args.my_ctrl[7], base_epoch);
+            }
+        }
+    }
+}
+
 template <bool ZERO_SRC_F32, bool HAS_WORK>
-__global__ void __launch_bounds__(256, 4) p2p_ce_rs_pack_local_kernel(
+__device__ __forceinline__ uint4 p2p_ce_rs_load_bf16_u4(
+    const uint4* __restrict__ work4,
+    float4* __restrict__ f4,
+    bool has_f32,
+    size_t src_u4) {
+    if (has_f32) {
+        const float4 f0 = f4[src_u4 * 2];
+        const float4 f1 = f4[src_u4 * 2 + 1];
+        if constexpr (ZERO_SRC_F32) {
+            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            f4[src_u4 * 2] = z4;
+            f4[src_u4 * 2 + 1] = z4;
+        }
+        if constexpr (HAS_WORK) {
+            const uint4 bv = work4[src_u4];
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+            float2 c0 = __bfloat1622float2(b2[0]);
+            float2 c1 = __bfloat1622float2(b2[1]);
+            float2 c2 = __bfloat1622float2(b2[2]);
+            float2 c3 = __bfloat1622float2(b2[3]);
+            __nv_bfloat162 o0 = __floats2bfloat162_rn(c0.x + f0.x, c0.y + f0.y);
+            __nv_bfloat162 o1 = __floats2bfloat162_rn(c1.x + f0.z, c1.y + f0.w);
+            __nv_bfloat162 o2 = __floats2bfloat162_rn(c2.x + f1.x, c2.y + f1.y);
+            __nv_bfloat162 o3 = __floats2bfloat162_rn(c3.x + f1.z, c3.y + f1.w);
+            return make_uint4(
+                *reinterpret_cast<const uint32_t*>(&o0),
+                *reinterpret_cast<const uint32_t*>(&o1),
+                *reinterpret_cast<const uint32_t*>(&o2),
+                *reinterpret_cast<const uint32_t*>(&o3));
+        } else {
+            __nv_bfloat162 o0 = __floats2bfloat162_rn(f0.x, f0.y);
+            __nv_bfloat162 o1 = __floats2bfloat162_rn(f0.z, f0.w);
+            __nv_bfloat162 o2 = __floats2bfloat162_rn(f1.x, f1.y);
+            __nv_bfloat162 o3 = __floats2bfloat162_rn(f1.z, f1.w);
+            return make_uint4(
+                *reinterpret_cast<const uint32_t*>(&o0),
+                *reinterpret_cast<const uint32_t*>(&o1),
+                *reinterpret_cast<const uint32_t*>(&o2),
+                *reinterpret_cast<const uint32_t*>(&o3));
+        }
+    } else {
+        if constexpr (HAS_WORK) {
+            return work4[src_u4];
+        } else {
+            return make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+template <bool ZERO_SRC_F32, bool HAS_WORK>
+__device__ __forceinline__ void p2p_ce_rs_load_f32x8(
+    const uint4* __restrict__ work4,
+    float4* __restrict__ f4,
+    bool has_f32,
+    size_t src_u4,
+    float2& c0,
+    float2& c1,
+    float2& c2,
+    float2& c3) {
+    if constexpr (HAS_WORK) {
+        const uint4 bv = work4[src_u4];
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        c0 = __bfloat1622float2(b2[0]);
+        c1 = __bfloat1622float2(b2[1]);
+        c2 = __bfloat1622float2(b2[2]);
+        c3 = __bfloat1622float2(b2[3]);
+        if (has_f32) {
+            const float4 f0 = f4[src_u4 * 2];
+            const float4 f1 = f4[src_u4 * 2 + 1];
+            if constexpr (ZERO_SRC_F32) {
+                const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                f4[src_u4 * 2] = z4;
+                f4[src_u4 * 2 + 1] = z4;
+            }
+            c0.x += f0.x; c0.y += f0.y; c1.x += f0.z; c1.y += f0.w;
+            c2.x += f1.x; c2.y += f1.y; c3.x += f1.z; c3.y += f1.w;
+        }
+    } else {
+        if (has_f32) {
+            const float4 f0 = f4[src_u4 * 2];
+            const float4 f1 = f4[src_u4 * 2 + 1];
+            if constexpr (ZERO_SRC_F32) {
+                const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                f4[src_u4 * 2] = z4;
+                f4[src_u4 * 2 + 1] = z4;
+            }
+            c0 = make_float2(f0.x, f0.y);
+            c1 = make_float2(f0.z, f0.w);
+            c2 = make_float2(f1.x, f1.y);
+            c3 = make_float2(f1.z, f1.w);
+        } else {
+            c0 = make_float2(0.0f, 0.0f);
+            c1 = make_float2(0.0f, 0.0f);
+            c2 = make_float2(0.0f, 0.0f);
+            c3 = make_float2(0.0f, 0.0f);
+        }
+    }
+}
+
+template <bool ZERO_SRC_F32, bool HAS_WORK>
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_bf16_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int global_tid = bid * 256 + tid;
+    const int stride_tid = static_cast<int>(gridDim.x) * 256;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int col_n8 = col_len >> 3;
+    const int r_step = stride_tid / col_n8;
+    const int c_step = stride_tid - r_step * col_n8;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    float4* f4 = reinterpret_cast<float4*>(src_f32);
+    const bool has_f32 = (src_f32 != nullptr);
+
+    for (int owner = 0; owner < n_gpus; ++owner) {
+        const int n_tok_p = tok_sl.lens[owner];
+        if (n_tok_p <= 0) continue;
+        const int tok_base_p = tok_sl.offsets[owner];
+        const int n_u4_p = n_tok_p * col_n8;
+
+        int r = global_tid / col_n8;
+        int c = global_tid - r * col_n8;
+
+        if (owner == rank) {
+            uint4* my_out4 = (local_dst != nullptr)
+                ? reinterpret_cast<uint4*>(local_dst)
+                : work4;
+            const int my_dst_tok_base = (local_dst != nullptr) ? 0 : tok_base_p;
+            if constexpr (HAS_WORK) {
+                if (my_out4 == work4 && !has_f32) {
+                    continue;
+                }
+            }
+            for (int idx = global_tid; idx < n_u4_p; idx += stride_tid) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + static_cast<size_t>(c);
+                const size_t dst_u4 = static_cast<size_t>(my_dst_tok_base + r) * row_n8
+                    + col_off_n8 + static_cast<size_t>(c);
+                my_out4[dst_u4] = p2p_ce_rs_load_bf16_u4<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4);
+
+                r += r_step;
+                c += c_step;
+                if (c >= col_n8) { c -= col_n8; ++r; }
+            }
+        } else {
+            uint4* dst4 = reinterpret_cast<uint4*>(
+                args.peer_recv[rank][1] + static_cast<size_t>(owner) * args.peer_stride_bytes);
+            for (int idx = global_tid; idx < n_u4_p; idx += stride_tid) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + static_cast<size_t>(c);
+                dst4[idx] = p2p_ce_rs_load_bf16_u4<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4);
+
+                r += r_step;
+                c += c_step;
+                if (c >= col_n8) { c -= col_n8; ++r; }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_bf16_kernel(
+    uint16_t* __restrict__ out_bf16,
+    int dst_tok_base,
+    int n_my_toks,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int global_tid = bid * 256 + tid;
+    const int stride_tid = static_cast<int>(gridDim.x) * 256;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int col_n8 = col_len >> 3;
+    const int n_u4_my = n_my_toks * col_n8;
+    const int r_step = stride_tid / col_n8;
+    const int c_step = stride_tid - r_step * col_n8;
+
+    uint4* out4 = reinterpret_cast<uint4*>(out_bf16);
+    int r = global_tid / col_n8;
+    int c = global_tid - r * col_n8;
+
+    for (int idx = global_tid; idx < n_u4_my; idx += stride_tid) {
+        const size_t dst_u4 = static_cast<size_t>(dst_tok_base + r) * row_n8
+            + col_off_n8 + static_cast<size_t>(c);
+
+        uint4 lv = out4[dst_u4];
+        const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        float2 a0 = __bfloat1622float2(l2[0]);
+        float2 a1 = __bfloat1622float2(l2[1]);
+        float2 a2 = __bfloat1622float2(l2[2]);
+        float2 a3 = __bfloat1622float2(l2[3]);
+
+        for (int p = 0; p < n_gpus; ++p) {
+            if (p == rank) continue;
+            const uint4 pv = reinterpret_cast<const uint4*>(
+                args.peer_recv[rank][0] + static_cast<size_t>(p) * args.peer_stride_bytes)[idx];
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pv);
+            float2 d0 = __bfloat1622float2(p2[0]);
+            float2 d1 = __bfloat1622float2(p2[1]);
+            float2 d2 = __bfloat1622float2(p2[2]);
+            float2 d3 = __bfloat1622float2(p2[3]);
+            a0.x += d0.x; a0.y += d0.y;
+            a1.x += d1.x; a1.y += d1.y;
+            a2.x += d2.x; a2.y += d2.y;
+            a3.x += d3.x; a3.y += d3.y;
+        }
+
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+        __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+        __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+        out4[dst_u4] = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&o0),
+            *reinterpret_cast<const uint32_t*>(&o1),
+            *reinterpret_cast<const uint32_t*>(&o2),
+            *reinterpret_cast<const uint32_t*>(&o3));
+
+        r += r_step;
+        c += c_step;
+        if (c >= col_n8) { c -= col_n8; ++r; }
+    }
+}
+
+template <bool ZERO_SRC_F32, bool HAS_WORK>
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_kernel(
     uint16_t* __restrict__ work_bf16,
     float* __restrict__ src_f32,
     uint16_t* __restrict__ local_dst,
@@ -6100,38 +6467,8 @@ __global__ void __launch_bounds__(256, 4) p2p_ce_rs_pack_local_kernel(
                     + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
                 const size_t dst_u4 = static_cast<size_t>(my_dst_tok_base + r) * row_n8
                     + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
-
-                uint4 bv;
-                if constexpr (HAS_WORK) {
-                    bv = work4[src_u4];
-                } else {
-                    bv = make_uint4(0u, 0u, 0u, 0u);
-                }
-                if (has_f32) {
-                    const float4 f0 = f4[src_u4 * 2];
-                    const float4 f1 = f4[src_u4 * 2 + 1];
-                    if constexpr (ZERO_SRC_F32) {
-                        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        f4[src_u4 * 2] = z4;
-                        f4[src_u4 * 2 + 1] = z4;
-                    }
-                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
-                    float2 c0 = __bfloat1622float2(b2[0]);
-                    float2 c1 = __bfloat1622float2(b2[1]);
-                    float2 c2 = __bfloat1622float2(b2[2]);
-                    float2 c3 = __bfloat1622float2(b2[3]);
-                    __nv_bfloat162 o0 = __floats2bfloat162_rn(c0.x + f0.x, c0.y + f0.y);
-                    __nv_bfloat162 o1 = __floats2bfloat162_rn(c1.x + f0.z, c1.y + f0.w);
-                    __nv_bfloat162 o2 = __floats2bfloat162_rn(c2.x + f1.x, c2.y + f1.y);
-                    __nv_bfloat162 o3 = __floats2bfloat162_rn(c3.x + f1.z, c3.y + f1.w);
-                    my_out4[dst_u4] = make_uint4(
-                        *reinterpret_cast<const uint32_t*>(&o0),
-                        *reinterpret_cast<const uint32_t*>(&o1),
-                        *reinterpret_cast<const uint32_t*>(&o2),
-                        *reinterpret_cast<const uint32_t*>(&o3));
-                } else {
-                    my_out4[dst_u4] = bv;
-                }
+                my_out4[dst_u4] = p2p_ce_rs_load_bf16_u4<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4);
 
                 r += r_step;
                 cb += cb_step;
@@ -6149,30 +6486,8 @@ __global__ void __launch_bounds__(256, 4) p2p_ce_rs_pack_local_kernel(
                     + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
 
                 float2 c0, c1, c2, c3;
-                if constexpr (HAS_WORK) {
-                    uint4 bv = work4[src_u4];
-                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
-                    c0 = __bfloat1622float2(b2[0]);
-                    c1 = __bfloat1622float2(b2[1]);
-                    c2 = __bfloat1622float2(b2[2]);
-                    c3 = __bfloat1622float2(b2[3]);
-                } else {
-                    c0 = make_float2(0.0f, 0.0f);
-                    c1 = make_float2(0.0f, 0.0f);
-                    c2 = make_float2(0.0f, 0.0f);
-                    c3 = make_float2(0.0f, 0.0f);
-                }
-                if (has_f32) {
-                    const float4 f0 = f4[src_u4 * 2];
-                    const float4 f1 = f4[src_u4 * 2 + 1];
-                    if constexpr (ZERO_SRC_F32) {
-                        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        f4[src_u4 * 2] = z4;
-                        f4[src_u4 * 2 + 1] = z4;
-                    }
-                    c0.x += f0.x; c0.y += f0.y; c1.x += f0.z; c1.y += f0.w;
-                    c2.x += f1.x; c2.y += f1.y; c3.x += f1.z; c3.y += f1.w;
-                }
+                p2p_ce_rs_load_f32x8<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4, c0, c1, c2, c3);
 
                 float amax = fmaxf(
                     fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
@@ -6198,29 +6513,9 @@ __global__ void __launch_bounds__(256, 4) p2p_ce_rs_pack_local_kernel(
             }
         }
     }
-
-    // Quiesce any preceding Ring collective before Step 2 DMA writes into recv_buf[peer][0]
-    // (no-op L2 check with zero PCIe traffic when preceded by any Direct collective).
-    if (bid == 0 && tid < 32) {
-        __syncwarp();
-        const uint32_t base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
-        const uint32_t last_direct = ld_acquire_gpu_u32(&args.my_ctrl[7]);
-        if (base_epoch > 0u && last_direct < base_epoch) {
-            if (tid < n_gpus && tid != rank) {
-                st_release_sys_u32(&args.peer_flags[tid][P2P_DIRECT_AG_ACK_BASE + rank], base_epoch);
-            }
-            if (tid < n_gpus && tid != rank) {
-                while (ld_acquire_sys_u32(&args.peer_flags[rank][P2P_DIRECT_AG_ACK_BASE + tid]) < base_epoch) {}
-            }
-            __syncwarp();
-            if (tid == 0) {
-                st_release_gpu_u32(&args.my_ctrl[7], base_epoch);
-            }
-        }
-    }
 }
 
-__global__ void __launch_bounds__(256, 4) p2p_ce_rs_accum_local_kernel(
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_kernel(
     uint16_t* __restrict__ out_bf16,
     int dst_tok_base,
     int n_my_toks,
@@ -6293,8 +6588,208 @@ __global__ void __launch_bounds__(256, 4) p2p_ce_rs_accum_local_kernel(
     }
 }
 
-static int p2p_reducescatter_var_colslice_ce_q8(
+// Block-32 symmetric INT6 [-31..+31] -> biased unsigned [0..62] (6 bits/elem):
+// Each 32-element block packs into 6x uint32_t (24 B) in Slab 1 + 1x uint16_t BF16 scale in Slab 2
+// (starting at 16B-aligned `p2p_ce_rs_int6_scale_off(n_blks)`).
+// Within each 4-thread sub-warp (8 elems = 48 bits/thread), pairs (0,1) and (2,3) each pack 96 bits
+// into 3x uint32_t via a single `__shfl_xor_sync(mask, p_lo, 1)`:
+//   w0 = lo_e | (hi_e << 24)
+//   w1 = (hi_e >> 8) | (lo_o << 16)
+//   w2 = (lo_o >> 16) | (hi_o << 8)
+template <bool ZERO_SRC_F32, bool HAS_WORK>
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_int6_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int pair = slane >> 1;
+    const int is_odd = slane & 1;
+    const int global_sw = bid * 64 + sw;
+    const int stride_sw = static_cast<int>(gridDim.x) * 64;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int blks_per_row = col_len >> 5;
+    const int r_step = stride_sw / blks_per_row;
+    const int cb_step = stride_sw - r_step * blks_per_row;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    float4* f4 = reinterpret_cast<float4*>(src_f32);
+    const bool has_f32 = (src_f32 != nullptr);
+
+    for (int owner = 0; owner < n_gpus; ++owner) {
+        const int n_tok_p = tok_sl.lens[owner];
+        if (n_tok_p <= 0) continue;
+        const int tok_base_p = tok_sl.offsets[owner];
+        const int n_blks_p = n_tok_p * blks_per_row;
+
+        int r = global_sw / blks_per_row;
+        int cb = global_sw - r * blks_per_row;
+
+        if (owner == rank) {
+            uint4* my_out4 = (local_dst != nullptr)
+                ? reinterpret_cast<uint4*>(local_dst)
+                : work4;
+            const int my_dst_tok_base = (local_dst != nullptr) ? 0 : tok_base_p;
+            if constexpr (HAS_WORK) {
+                if (my_out4 == work4 && !has_f32) {
+                    continue;
+                }
+            }
+            for (int b = global_sw; b < n_blks_p; b += stride_sw) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+                const size_t dst_u4 = static_cast<size_t>(my_dst_tok_base + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+                my_out4[dst_u4] = p2p_ce_rs_load_bf16_u4<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4);
+
+                r += r_step;
+                cb += cb_step;
+                if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+            }
+        } else {
+            uint8_t* dst_base = args.peer_recv[rank][1]
+                + static_cast<size_t>(owner) * args.peer_stride_bytes;
+            uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst_base);
+            uint16_t* dst_sc = reinterpret_cast<uint16_t*>(
+                dst_base + p2p_ce_rs_int6_scale_off(static_cast<size_t>(n_blks_p)));
+
+            for (int b = global_sw; b < n_blks_p; b += stride_sw) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+                float2 c0, c1, c2, c3;
+                p2p_ce_rs_load_f32x8<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4, c0, c1, c2, c3);
+
+                float amax = fmaxf(
+                    fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
+                    fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c3.x), fabsf(c3.y))));
+                unsigned mask = __activemask();
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+
+                float scale = (amax > 0.0f) ? (amax * (1.0f / 31.0f)) : 0.0f;
+                uint16_t sc_bf = f32_to_bf16(scale);
+                float sc_exact = bf16_to_f32(sc_bf);
+                float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+
+                const uint32_t p_lo = pack_u6x4(c0.x, c0.y, c1.x, c1.y, inv_s);
+                const uint32_t p_hi = pack_u6x4(c2.x, c2.y, c3.x, c3.y, inv_s);
+                const uint32_t partner_lo = __shfl_xor_sync(mask, p_lo, 1);
+
+                const size_t w_base = static_cast<size_t>(b) * 6ULL + static_cast<size_t>(pair * 3);
+                if (!is_odd) {
+                    dst_u32[w_base + 0] = p_lo | (p_hi << 24);
+                    dst_u32[w_base + 1] = (p_hi >> 8) | (partner_lo << 16);
+                } else {
+                    dst_u32[w_base + 2] = (p_lo >> 16) | (p_hi << 8);
+                }
+                if (slane == 0) dst_sc[b] = sc_bf;
+
+                r += r_step;
+                cb += cb_step;
+                if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_int6_kernel(
+    uint16_t* __restrict__ out_bf16,
+    int dst_tok_base,
+    int n_my_toks,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int pair = slane >> 1;
+    const int is_odd = slane & 1;
+    const int global_sw = bid * 64 + sw;
+    const int stride_sw = static_cast<int>(gridDim.x) * 64;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int blks_per_row = col_len >> 5;
+    const int n_blks_my = n_my_toks * blks_per_row;
+    const size_t sc_off_bytes = p2p_ce_rs_int6_scale_off(static_cast<size_t>(n_blks_my));
+    const int r_step = stride_sw / blks_per_row;
+    const int cb_step = stride_sw - r_step * blks_per_row;
+    const size_t lane_w_off = static_cast<size_t>(pair * 3 + is_odd);
+
+    uint4* out4 = reinterpret_cast<uint4*>(out_bf16);
+    int r = global_sw / blks_per_row;
+    int cb = global_sw - r * blks_per_row;
+
+    for (int b = global_sw; b < n_blks_my; b += stride_sw) {
+        const size_t dst_u4 = static_cast<size_t>(dst_tok_base + r) * row_n8
+            + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+        uint4 lv = out4[dst_u4];
+        const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        float2 a0 = __bfloat1622float2(l2[0]);
+        float2 a1 = __bfloat1622float2(l2[1]);
+        float2 a2 = __bfloat1622float2(l2[2]);
+        float2 a3 = __bfloat1622float2(l2[3]);
+
+        const size_t w_idx = static_cast<size_t>(b) * 6ULL + lane_w_off;
+        for (int p = 0; p < n_gpus; ++p) {
+            if (p == rank) continue;
+            const uint8_t* peer_base = args.peer_recv[rank][0]
+                + static_cast<size_t>(p) * args.peer_stride_bytes;
+            const uint32_t* peer_u32 = reinterpret_cast<const uint32_t*>(peer_base);
+            const uint32_t x0 = peer_u32[w_idx];
+            const uint32_t x1 = peer_u32[w_idx + 1];
+            const float sc = bf16_to_f32(
+                reinterpret_cast<const uint16_t*>(peer_base + sc_off_bytes)[b]);
+
+            const uint32_t p_lo = is_odd ? __funnelshift_r(x0, x1, 16) : x0;
+            const uint32_t p_hi = is_odd ? (x1 >> 8) : __funnelshift_r(x0, x1, 24);
+
+            a0.x = fmaf(static_cast<float>(static_cast<int>(p_lo & 0x3Fu) - 31), sc, a0.x);
+            a0.y = fmaf(static_cast<float>(static_cast<int>((p_lo >> 6) & 0x3Fu) - 31), sc, a0.y);
+            a1.x = fmaf(static_cast<float>(static_cast<int>((p_lo >> 12) & 0x3Fu) - 31), sc, a1.x);
+            a1.y = fmaf(static_cast<float>(static_cast<int>((p_lo >> 18) & 0x3Fu) - 31), sc, a1.y);
+            a2.x = fmaf(static_cast<float>(static_cast<int>(p_hi & 0x3Fu) - 31), sc, a2.x);
+            a2.y = fmaf(static_cast<float>(static_cast<int>((p_hi >> 6) & 0x3Fu) - 31), sc, a2.y);
+            a3.x = fmaf(static_cast<float>(static_cast<int>((p_hi >> 12) & 0x3Fu) - 31), sc, a3.x);
+            a3.y = fmaf(static_cast<float>(static_cast<int>((p_hi >> 18) & 0x3Fu) - 31), sc, a3.y);
+        }
+
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+        __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+        __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+        out4[dst_u4] = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&o0),
+            *reinterpret_cast<const uint32_t*>(&o1),
+            *reinterpret_cast<const uint32_t*>(&o2),
+            *reinterpret_cast<const uint32_t*>(&o3));
+
+        r += r_step;
+        cb += cb_step;
+        if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+    }
+}
+
+static int p2p_reducescatter_var_colslice_ce(
     int rank,
+    CeRsMode mode,
     uint16_t* work_bf16,
     float* src_f32,
     uint16_t* local_dst,
@@ -6308,29 +6803,81 @@ static int p2p_reducescatter_var_colslice_ce_q8(
     const int n_gpus = g_p2p.n_gpus;
     if (rank < 0 || rank >= n_gpus) return static_cast<int>(cudaErrorInvalidValue);
     const size_t slot_peer_stride = g_p2p.max_bytes_per_peer;
+    if (p2p_ce_rs_peer_bytes(mode, max_tok, col_len) > slot_peer_stride) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     DsP2pKernelArgs args = make_p2p_args(rank);
 
-    const int blks_per_row = col_len >> 5;
-    const int max_blks_p = max_tok * blks_per_row;
-    const int pack_blks = max(1, min(188, (max_blks_p + 63) / 64));
+    const int max_ctas = ce_rs_max_ctas();
     const bool has_work = (work_bf16 != nullptr);
 
-    // Step 1: Local-only BF16+F32 -> Q8 pack into recv_buf[rank][1][owner] (and own slice -> local_dst).
-    if (do_zero) {
-        if (has_work) {
-            p2p_ce_rs_pack_local_kernel<true, true><<<pack_blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+    // Step 0: Quiesce any preceding Ring collective BEFORE touching recv_buf[rank][1] or
+    // pushing remote DMA into recv_buf[peer][0] (no-op L2 check when preceded by Direct).
+    p2p_ce_direct_prep_kernel<<<1, 32, 0, st>>>(args);
+
+    // Step 1: Local-only pack into recv_buf[rank][1][owner] (and own slice -> local_dst),
+    // strictly capped to `max_ctas` (default 12 / 188 SMs = 6.4%) so W2 GEMMs never starve!
+    if (mode == CE_RS_BF16) {
+        const int col_n8 = col_len >> 3;
+        const int max_u4_p = max_tok * col_n8;
+        const int pack_blks = max(1, min(max_ctas, (max_u4_p + 255) / 256));
+        if (do_zero) {
+            if (has_work) {
+                p2p_ce_rs_pack_local_bf16_kernel<true, true><<<pack_blks, 256, 0, st>>>(
+                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+            } else {
+                p2p_ce_rs_pack_local_bf16_kernel<true, false><<<pack_blks, 256, 0, st>>>(
+                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+            }
         } else {
-            p2p_ce_rs_pack_local_kernel<true, false><<<pack_blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+            if (has_work) {
+                p2p_ce_rs_pack_local_bf16_kernel<false, true><<<pack_blks, 256, 0, st>>>(
+                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+            } else {
+                p2p_ce_rs_pack_local_bf16_kernel<false, false><<<pack_blks, 256, 0, st>>>(
+                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+            }
         }
     } else {
-        if (has_work) {
-            p2p_ce_rs_pack_local_kernel<false, true><<<pack_blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+        const int blks_per_row = col_len >> 5;
+        const int max_blks_p = max_tok * blks_per_row;
+        const int pack_blks = max(1, min(max_ctas, (max_blks_p + 63) / 64));
+        if (mode == CE_RS_INT6) {
+            if (do_zero) {
+                if (has_work) {
+                    p2p_ce_rs_pack_local_int6_kernel<true, true><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_ce_rs_pack_local_int6_kernel<true, false><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_ce_rs_pack_local_int6_kernel<false, true><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_ce_rs_pack_local_int6_kernel<false, false><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            }
         } else {
-            p2p_ce_rs_pack_local_kernel<false, false><<<pack_blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+            if (do_zero) {
+                if (has_work) {
+                    p2p_ce_rs_pack_local_kernel<true, true><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_ce_rs_pack_local_kernel<true, false><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_ce_rs_pack_local_kernel<false, true><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_ce_rs_pack_local_kernel<false, false><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            }
         }
     }
     cudaError_t err = cudaGetLastError();
@@ -6339,7 +6886,7 @@ static int p2p_reducescatter_var_colslice_ce_q8(
     // Step 2: Staggered 1-hop hardware DMA Copy Engine push to all N-1 peers (0 SMs, CUDA-Graph safe!).
     for (int offset = 1; offset < n_gpus; ++offset) {
         const int peer = (rank + offset) % n_gpus;
-        const size_t peer_bytes = p2p_ce_rs_q8_peer_bytes(tok_sl.lens[peer], col_len);
+        const size_t peer_bytes = p2p_ce_rs_peer_bytes(mode, tok_sl.lens[peer], col_len);
         if (peer_bytes > 0ULL) {
             err = cudaMemcpyAsync(
                 g_p2p.recv_buf[peer][0] + static_cast<size_t>(rank) * slot_peer_stride,
@@ -6354,15 +6901,28 @@ static int p2p_reducescatter_var_colslice_ce_q8(
     // Step 3: 1-warp system-scope arrival barrier across all peers.
     p2p_ce_direct_arrive_kernel<<<1, 32, 0, st>>>(args);
 
-    // Step 4: Local-only GDDR7 Q8 dequant + FP32 sum into own output slice + tail ACK barrier.
+    // Step 4: Low-CTA local-only GDDR7 dequant + FP32 sum into own output slice + tail ACK barrier.
     const int n_my_toks = tok_sl.lens[rank];
     if (n_my_toks > 0) {
-        const int n_blks_my = n_my_toks * blks_per_row;
-        const int acc_blks = max(1, min(188, (n_blks_my + 63) / 64));
         uint16_t* out_bf16 = (local_dst != nullptr) ? local_dst : work_bf16;
         const int dst_tok_base = (local_dst != nullptr) ? 0 : tok_sl.offsets[rank];
-        p2p_ce_rs_accum_local_kernel<<<acc_blks, 256, 0, st>>>(
-            out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+        if (mode == CE_RS_BF16) {
+            const int n_u4_my = n_my_toks * (col_len >> 3);
+            const int acc_blks = max(1, min(max_ctas, (n_u4_my + 255) / 256));
+            p2p_ce_rs_accum_local_bf16_kernel<<<acc_blks, 256, 0, st>>>(
+                out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+        } else {
+            const int blks_per_row = col_len >> 5;
+            const int n_blks_my = n_my_toks * blks_per_row;
+            const int acc_blks = max(1, min(max_ctas, (n_blks_my + 63) / 64));
+            if (mode == CE_RS_INT6) {
+                p2p_ce_rs_accum_local_int6_kernel<<<acc_blks, 256, 0, st>>>(
+                    out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+            } else {
+                p2p_ce_rs_accum_local_kernel<<<acc_blks, 256, 0, st>>>(
+                    out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+            }
+        }
     }
     p2p_ce_direct_ack_kernel<<<1, 32, 0, st>>>(args);
     return static_cast<int>(cudaGetLastError());
@@ -6983,13 +7543,16 @@ static inline int p2p_reducescatter_var_colslice_impl(
     DsP2pKernelArgs args = make_p2p_args(rank);
     const bool do_zero = (zero_src_f32 != 0 && src_f32 != nullptr);
     const bool has_work = (work_bf16 != nullptr);
-    if (use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0 && (col_len & 31) == 0) {
-        const size_t max_peer_q8_bytes = p2p_ce_rs_q8_peer_bytes(max_tok, col_len);
-        if (use_ce_reducescatter(cur_tok) && max_peer_q8_bytes <= g_p2p.max_bytes_per_peer) {
-            return p2p_reducescatter_var_colslice_ce_q8(
-                rank, work_bf16, src_f32, local_dst,
+    const CeRsMode ce_mode = p2p_ce_rs_select_mode(cur_tok, hidden_dim, col_len, true);
+    if (ce_mode != CE_RS_OFF) {
+        const size_t max_peer_bytes = p2p_ce_rs_peer_bytes(ce_mode, max_tok, col_len);
+        if (max_peer_bytes <= g_p2p.max_bytes_per_peer) {
+            return p2p_reducescatter_var_colslice_ce(
+                rank, ce_mode, work_bf16, src_f32, local_dst,
                 hidden_dim, col_off, col_len, tok_sl, max_tok, do_zero, st);
         }
+    }
+    if (use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0 && (col_len & 31) == 0) {
         int max_blks32 = max_tok * (col_len >> 5);
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
         const bool is_final_exposed = (col_off + col_len == hidden_dim);
@@ -7112,13 +7675,16 @@ static inline int p2p_reducescatter_var_full_impl(
     if (cur_tok <= 0) return 0;
     DsP2pKernelArgs args = make_p2p_args(rank);
     const bool has_work = (work_bf16 != nullptr);
-    if (allow_q8 && use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0) {
-        const size_t max_peer_q8_bytes = p2p_ce_rs_q8_peer_bytes(max_tok, hidden_dim);
-        if (use_ce_reducescatter(cur_tok) && max_peer_q8_bytes <= g_p2p.max_bytes_per_peer) {
-            return p2p_reducescatter_var_colslice_ce_q8(
-                rank, work_bf16, src_f32, local_dst,
+    const CeRsMode ce_mode = p2p_ce_rs_select_mode(cur_tok, hidden_dim, hidden_dim, allow_q8);
+    if (ce_mode != CE_RS_OFF) {
+        const size_t max_peer_bytes = p2p_ce_rs_peer_bytes(ce_mode, max_tok, hidden_dim);
+        if (max_peer_bytes <= g_p2p.max_bytes_per_peer) {
+            return p2p_reducescatter_var_colslice_ce(
+                rank, ce_mode, work_bf16, src_f32, local_dst,
                 hidden_dim, 0, hidden_dim, tok_sl, max_tok, do_zero, st);
         }
+    }
+    if (allow_q8 && use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0) {
         int max_blks32 = max_tok * (hidden_dim >> 5);
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
         int blks = max(1, min(q8_rs_max_blks(cur_tok, false), n_pkts));

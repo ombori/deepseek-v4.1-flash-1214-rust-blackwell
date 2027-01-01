@@ -1183,6 +1183,56 @@ impl Gb300ModelRunner {
                     count_i32(l0.wo_b.k),
                     s,
                 );
+                // Wave 61A: Pre-warm WHT-16 NVFP4 `wq_b` / `wo_b` + strided `idx.wq_b` cuBLASLt plans
+                // on idle `s` BEFORE `ep_barrier` so graph capture & P2P never hit lazy heuristic init!
+                if local_b >= super::dense_wht16_nvfp4_min_m() {
+                    if let Some(ref nv) = l0.wq_b.nvfp4_wht16 {
+                        let _ = ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                            self.scratch.qr.as_ptr(),
+                            qr_kv_stride,
+                            l0.q_norm.as_ptr(),
+                            nv.weight.as_ptr(),
+                            nv.scale_swizzled.as_ptr(),
+                            self.scratch.q.as_ptr().cast_mut(),
+                            b,
+                            count_i32(l0.wq_b.n),
+                            count_i32(l0.wq_b.k),
+                            ds41::RMS_NORM_EPS,
+                            nv.alpha,
+                            s,
+                        );
+                        if let Some(idx_l) = self.layers.iter().find(|l| l.indexer.is_some())
+                            && let Some(ref idx) = idx_l.indexer
+                        {
+                            let _ = ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                self.scratch.qr.as_ptr(),
+                                qr_kv_stride,
+                                idx_l.q_norm.as_ptr(),
+                                idx.wq_b.weight.as_ptr(),
+                                idx.wq_b.scale_swizzled.as_ptr(),
+                                self.scratch.idx_q_bf16.as_ptr().cast_mut(),
+                                b,
+                                count_i32(idx.wq_b.n),
+                                count_i32(idx.wq_b.k),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            );
+                        }
+                    }
+                    if let Some(ref nv) = l0.wo_b.nvfp4_wht16 {
+                        let _ = ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                            self.scratch.o_lora.as_ptr(),
+                            nv.weight.as_ptr(),
+                            nv.scale_swizzled.as_ptr(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            b,
+                            count_i32(l0.wo_b.n),
+                            count_i32(l0.wo_b.k),
+                            nv.alpha,
+                            s,
+                        );
+                    }
+                }
                 // Wave 38A / Wave 39B: Pre-warm TP-sliced `wq_b` (`N = my_h_count * 512`), `wo_a` (`o_groups = my_g_count`),
                 // and `wo_b_tp` / K-sliced `wo_b` on idle GPU before `ep_barrier` for Mirrored-KV Narrow `TP=2/4`!
                 if (self.ep_size == 2 || self.ep_size == 4)
@@ -1297,6 +1347,34 @@ impl Gb300ModelRunner {
                         count_i32(l0.shared_w2.k),
                         aux,
                     );
+                    if local_b >= super::dense_wht16_nvfp4_min_m() {
+                        if let Some(ref nv) = l0.shared_w13.nvfp4_wht16 {
+                            let _ = ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                self.scratch.h_norm.as_ptr(),
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                dp.ffn_gate.as_ptr().cast_mut(),
+                                b,
+                                count_i32(l0.shared_w13.n),
+                                count_i32(l0.shared_w13.k),
+                                nv.alpha,
+                                aux,
+                            );
+                        }
+                        if let Some(ref nv) = l0.shared_w2.nvfp4_wht16 {
+                            let _ = ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                dp.ffn_act.as_ptr(),
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                b,
+                                count_i32(l0.shared_w2.n),
+                                count_i32(l0.shared_w2.k),
+                                nv.alpha,
+                                aux,
+                            );
+                        }
+                    }
                 }
                 if let Some(eng_l) = self.layers.iter().find(|l| l.engram.is_some())
                     && let Some(ref eng) = eng_l.engram
@@ -1437,6 +1515,35 @@ impl Gb300ModelRunner {
                     count_i32(l0.shared_w2.k),
                     aux,
                 );
+                // Wave 61A: Pre-warm global-batch WHT-16 NVFP4 shared expert plans on idle `aux`.
+                if b_global >= super::dense_wht16_nvfp4_min_m() {
+                    if let Some(ref nv) = l0.shared_w13.nvfp4_wht16 {
+                        let _ = ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                            dp.h_norm_global.as_ptr(),
+                            nv.weight.as_ptr(),
+                            nv.scale_swizzled.as_ptr(),
+                            dp.ffn_gate.as_ptr().cast_mut(),
+                            bg,
+                            count_i32(l0.shared_w13.n),
+                            count_i32(l0.shared_w13.k),
+                            nv.alpha,
+                            aux,
+                        );
+                    }
+                    if let Some(ref nv) = l0.shared_w2.nvfp4_wht16 {
+                        let _ = ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                            dp.ffn_act.as_ptr(),
+                            nv.weight.as_ptr(),
+                            nv.scale_swizzled.as_ptr(),
+                            dp.sub_out.as_ptr().cast_mut(),
+                            bg,
+                            count_i32(l0.shared_w2.n),
+                            count_i32(l0.shared_w2.k),
+                            nv.alpha,
+                            aux,
+                        );
+                    }
+                }
                 // Wave 38A / Wave 39B: Pre-warm TP-sliced `shared_w13_tp` / `shared_w2_tp`
                 // and global router GEMM (`b_global <= narrow_tp_max_b_env()`) before `ep_barrier`!
                 if (self.ep_size == 2 || self.ep_size == 4)
@@ -1969,6 +2076,20 @@ impl Gb300ModelRunner {
                                         count_i32(layer.shared_w13.k),
                                         aux_stream.raw(),
                                     )
+                                } else if local_b >= super::dense_wht16_nvfp4_min_m()
+                                    && let Some(ref nv) = layer.shared_w13.nvfp4_wht16
+                                {
+                                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                        self.scratch.h_norm.as_ptr(),
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        dp.ffn_gate.as_ptr().cast_mut(),
+                                        count_i32(local_b),
+                                        count_i32(layer.shared_w13.n),
+                                        count_i32(layer.shared_w13.k),
+                                        nv.alpha,
+                                        aux_stream.raw(),
+                                    )
                                 } else {
                                     ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
                                         self.scratch.h_norm.as_ptr(),
@@ -1987,11 +2108,14 @@ impl Gb300ModelRunner {
                         check_cuda(
                             // SAFETY: live device buffers on `aux_stream`.
                             unsafe {
-                                if local_b == 1 {
+                                if local_b == 1
+                                    || (local_b >= super::dense_wht16_nvfp4_min_m()
+                                        && layer.shared_w2.nvfp4_wht16.is_some())
+                                {
                                     ffi::ds_swiglu_stacked_bf16(
                                         dp.ffn_gate.as_ptr(),
                                         dp.ffn_act.as_ptr().cast_mut(),
-                                        1,
+                                        count_i32(local_b),
                                         shared_inter,
                                         ds41::SWIGLU_LIMIT,
                                         aux_stream.raw(),
@@ -2021,6 +2145,20 @@ impl Gb300ModelRunner {
                                         1,
                                         count_i32(layer.shared_w2.n),
                                         count_i32(layer.shared_w2.k),
+                                        aux_stream.raw(),
+                                    )
+                                } else if local_b >= super::dense_wht16_nvfp4_min_m()
+                                    && let Some(ref nv) = layer.shared_w2.nvfp4_wht16
+                                {
+                                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                        dp.ffn_act.as_ptr(),
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        self.scratch.h_norm.as_ptr().cast_mut(),
+                                        count_i32(local_b),
+                                        count_i32(layer.shared_w2.n),
+                                        count_i32(layer.shared_w2.k),
+                                        nv.alpha,
                                         aux_stream.raw(),
                                     )
                                 } else {
@@ -2146,6 +2284,20 @@ impl Gb300ModelRunner {
                                             count_i32(layer.shared_w13.k),
                                             aux_stream.raw(),
                                         )
+                                    } else if sb >= super::dense_wht16_nvfp4_min_m()
+                                        && let Some(ref nv) = layer.shared_w13.nvfp4_wht16
+                                    {
+                                        ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                            h_ptr,
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            dp.ffn_gate.as_ptr().cast_mut(),
+                                            count_i32(sb),
+                                            count_i32(layer.shared_w13.n),
+                                            count_i32(layer.shared_w13.k),
+                                            nv.alpha,
+                                            aux_stream.raw(),
+                                        )
                                     } else {
                                         ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
                                             h_ptr,
@@ -2163,11 +2315,14 @@ impl Gb300ModelRunner {
                             )?;
                             check_cuda(
                                 unsafe {
-                                    if sb == 1 {
+                                    if sb == 1
+                                        || (sb >= super::dense_wht16_nvfp4_min_m()
+                                            && layer.shared_w2.nvfp4_wht16.is_some())
+                                    {
                                         ffi::ds_swiglu_stacked_bf16(
                                             dp.ffn_gate.as_ptr(),
                                             dp.ffn_act.as_ptr().cast_mut(),
-                                            1,
+                                            count_i32(sb),
                                             shared_inter,
                                             ds41::SWIGLU_LIMIT,
                                             aux_stream.raw(),
@@ -2195,6 +2350,20 @@ impl Gb300ModelRunner {
                                             1,
                                             count_i32(layer.shared_w2.n),
                                             count_i32(layer.shared_w2.k),
+                                            aux_stream.raw(),
+                                        )
+                                    } else if sb >= super::dense_wht16_nvfp4_min_m()
+                                        && let Some(ref nv) = layer.shared_w2.nvfp4_wht16
+                                    {
+                                        ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                            dp.ffn_act.as_ptr(),
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            h_ptr.cast_mut(),
+                                            count_i32(sb),
+                                            count_i32(layer.shared_w2.n),
+                                            count_i32(layer.shared_w2.k),
+                                            nv.alpha,
                                             aux_stream.raw(),
                                         )
                                     } else {
@@ -2252,28 +2421,57 @@ impl Gb300ModelRunner {
                     check_cuda(
                         // SAFETY: live device buffers on `aux_stream`.
                         unsafe {
-                            ffi::ds_swiglu_stacked_mxfp8_aux(
-                                dp.ffn_gate.as_ptr(),
-                                count_i32(b_global),
-                                shared_inter,
-                                ds41::SWIGLU_LIMIT,
-                                aux_stream.raw(),
-                            )
+                            if b_global >= super::dense_wht16_nvfp4_min_m()
+                                && layer.shared_w2.nvfp4_wht16.is_some()
+                            {
+                                ffi::ds_swiglu_stacked_bf16(
+                                    dp.ffn_gate.as_ptr(),
+                                    dp.ffn_act.as_ptr().cast_mut(),
+                                    count_i32(b_global),
+                                    shared_inter,
+                                    ds41::SWIGLU_LIMIT,
+                                    aux_stream.raw(),
+                                )
+                            } else {
+                                ffi::ds_swiglu_stacked_mxfp8_aux(
+                                    dp.ffn_gate.as_ptr(),
+                                    count_i32(b_global),
+                                    shared_inter,
+                                    ds41::SWIGLU_LIMIT,
+                                    aux_stream.raw(),
+                                )
+                            }
                         },
                         "dp_shared_swiglu_aux",
                     )?;
                     check_cuda(
                         // SAFETY: live device buffers on `aux_stream`.
                         unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                layer.shared_w2.weight.as_ptr(),
-                                layer.shared_w2.scale_swizzled.as_ptr(),
-                                dp.sub_out.as_ptr().cast_mut(),
-                                count_i32(b_global),
-                                count_i32(layer.shared_w2.n),
-                                count_i32(layer.shared_w2.k),
-                                aux_stream.raw(),
-                            )
+                            if b_global >= super::dense_wht16_nvfp4_min_m()
+                                && let Some(ref nv) = layer.shared_w2.nvfp4_wht16
+                            {
+                                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                    dp.ffn_act.as_ptr(),
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    dp.sub_out.as_ptr().cast_mut(),
+                                    count_i32(b_global),
+                                    count_i32(layer.shared_w2.n),
+                                    count_i32(layer.shared_w2.k),
+                                    nv.alpha,
+                                    aux_stream.raw(),
+                                )
+                            } else {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                    layer.shared_w2.weight.as_ptr(),
+                                    layer.shared_w2.scale_swizzled.as_ptr(),
+                                    dp.sub_out.as_ptr().cast_mut(),
+                                    count_i32(b_global),
+                                    count_i32(layer.shared_w2.n),
+                                    count_i32(layer.shared_w2.k),
+                                    aux_stream.raw(),
+                                )
+                            }
                         },
                         "dp_shared_w2_aux",
                     )?;
@@ -2644,6 +2842,20 @@ impl Gb300ModelRunner {
                                 count_i32(layer.shared_w13.k),
                                 self.aux_stream.raw(),
                             )
+                        } else if b_global >= super::dense_wht16_nvfp4_min_m()
+                            && let Some(ref nv) = layer.shared_w13.nvfp4_wht16
+                        {
+                            ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                dp.h_norm_global.as_ptr(),
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                dp.ffn_gate.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(layer.shared_w13.n),
+                                count_i32(layer.shared_w13.k),
+                                nv.alpha,
+                                self.aux_stream.raw(),
+                            )
                         } else {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
                                 dp.h_norm_global.as_ptr(),
@@ -2662,11 +2874,14 @@ impl Gb300ModelRunner {
                 check_cuda(
                     // SAFETY: live device buffers on `aux_stream`.
                     unsafe {
-                        if b_global == 1 {
+                        if b_global == 1
+                            || (b_global >= super::dense_wht16_nvfp4_min_m()
+                                && layer.shared_w2.nvfp4_wht16.is_some())
+                        {
                             ffi::ds_swiglu_stacked_bf16(
                                 dp.ffn_gate.as_ptr(),
                                 dp.ffn_act.as_ptr().cast_mut(),
-                                1,
+                                count_i32(b_global),
                                 shared_inter,
                                 ds41::SWIGLU_LIMIT,
                                 self.aux_stream.raw(),
@@ -2695,6 +2910,20 @@ impl Gb300ModelRunner {
                                 1,
                                 count_i32(layer.shared_w2.n),
                                 count_i32(layer.shared_w2.k),
+                                self.aux_stream.raw(),
+                            )
+                        } else if b_global >= super::dense_wht16_nvfp4_min_m()
+                            && let Some(ref nv) = layer.shared_w2.nvfp4_wht16
+                        {
+                            ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                dp.ffn_act.as_ptr(),
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                dp.sub_out.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(layer.shared_w2.n),
+                                count_i32(layer.shared_w2.k),
+                                nv.alpha,
                                 self.aux_stream.raw(),
                             )
                         } else {
@@ -5167,28 +5396,57 @@ impl Gb300ModelRunner {
             check_cuda(
                 // SAFETY: live device buffers on `aux`.
                 unsafe {
-                    ffi::ds_swiglu_stacked_mxfp8_aux(
-                        dp.ffn_gate.as_ptr(),
-                        count_i32(b_sub_global),
-                        shared_inter,
-                        ds41::SWIGLU_LIMIT,
-                        a,
-                    )
+                    if b_sub_global >= super::dense_wht16_nvfp4_min_m()
+                        && layer.shared_w2.nvfp4_wht16.is_some()
+                    {
+                        ffi::ds_swiglu_stacked_bf16(
+                            dp.ffn_gate.as_ptr(),
+                            dp.ffn_act.as_ptr().cast_mut(),
+                            count_i32(b_sub_global),
+                            shared_inter,
+                            ds41::SWIGLU_LIMIT,
+                            a,
+                        )
+                    } else {
+                        ffi::ds_swiglu_stacked_mxfp8_aux(
+                            dp.ffn_gate.as_ptr(),
+                            count_i32(b_sub_global),
+                            shared_inter,
+                            ds41::SWIGLU_LIMIT,
+                            a,
+                        )
+                    }
                 },
                 "dbo_shared_swiglu_aux",
             )?;
             check_cuda(
                 // SAFETY: writes disjoint `[b_sub_global, 5120]` BF16 slice into `sub_bf16_out`.
                 unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                        layer.shared_w2.weight.as_ptr(),
-                        layer.shared_w2.scale_swizzled.as_ptr(),
-                        sub_bf16_out,
-                        count_i32(b_sub_global),
-                        count_i32(layer.shared_w2.n),
-                        count_i32(layer.shared_w2.k),
-                        a,
-                    )
+                    if b_sub_global >= super::dense_wht16_nvfp4_min_m()
+                        && let Some(ref nv) = layer.shared_w2.nvfp4_wht16
+                    {
+                        ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                            dp.ffn_act.as_ptr(),
+                            nv.weight.as_ptr(),
+                            nv.scale_swizzled.as_ptr(),
+                            sub_bf16_out,
+                            count_i32(b_sub_global),
+                            count_i32(layer.shared_w2.n),
+                            count_i32(layer.shared_w2.k),
+                            nv.alpha,
+                            a,
+                        )
+                    } else {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                            layer.shared_w2.weight.as_ptr(),
+                            layer.shared_w2.scale_swizzled.as_ptr(),
+                            sub_bf16_out,
+                            count_i32(b_sub_global),
+                            count_i32(layer.shared_w2.n),
+                            count_i32(layer.shared_w2.k),
+                            a,
+                        )
+                    }
                 },
                 "dbo_shared_w2_aux",
             )?;

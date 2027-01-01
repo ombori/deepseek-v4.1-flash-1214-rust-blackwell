@@ -2671,6 +2671,8 @@ pub mod ffi {
         pub fn ds_fp8_swizzled_scale_bytes(n: i32, k: i32) -> usize;
         /// Reports the swizzled UE4M3 scale bytes needed for an `[n, k]` FP4 matrix.
         pub fn ds_fp4_ue4m3_swizzled_scale_bytes(n: i32, k: i32) -> usize;
+        /// Wave 61A alias: reports the Blackwell 128x4 swizzled `VEC16_UE4M3` scale bytes needed for `[n, k]`.
+        pub fn ds_nvfp4_swizzled_scale_bytes(n: i32, k: i32) -> usize;
         /// Wave 36A: Extracts a K-column slice `[n, k_len]` from an FP8 block-32 matrix and 128x4-swizzles its scales.
         pub fn ds_extract_fp8_kslice_and_swizzle(
             w_src: *const c_void,
@@ -2778,6 +2780,33 @@ pub mod ffi {
             m: i32,
             n: i32,
             k: i32,
+            alpha: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 61A: `aux_stream` twin of `ds_cublaslt_wht16_nvfp4_gemm_bf16` using dedicated `act_fp8_aux`/`act_sf_aux`/`workspace[2]` and separate plan cache key.
+        pub fn ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+            a_bf16: *const u16,
+            b_fp4_wht16: *const u8,
+            b_scale_ue4m3_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            alpha: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 61A: fused strided `RMSNorm(a_bf16[m, in_stride], norm_w)` + online WHT-16 NVFP4 quant + `cuBLASLt` NVFP4 GEMM.
+        pub fn ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+            a_bf16: *const u16,
+            in_stride: i32,
+            norm_w: *const u16,
+            b_fp4_wht16: *const u8,
+            b_scale_ue4m3_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
             alpha: f32,
             stream: DsStream,
         ) -> i32;

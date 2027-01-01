@@ -1134,6 +1134,132 @@ pub(crate) fn validate_forward_step_inputs(
 }
 
 #[derive(Debug)]
+/// Wave 61A (Moonshot B): WHT-16 rotated NVFP4 (`E2M1` + Blackwell 128x4 swizzled `VEC16_UE4M3`)
+/// dense weight materialized from an `MXFP8` checkpoint tensor at boot time.
+pub struct Nvfp4Wht16Weight {
+    /// `[N, K/2]` packed `E2M1` WHT-16 rotated weights.
+    pub weight: DeviceBuf<u8>,
+    /// Blackwell 128x4 swizzled `VEC16_UE4M3` scale factors (`ds_nvfp4_swizzled_scale_bytes(n, k)`).
+    pub scale_swizzled: DeviceBuf<u8>,
+    /// Post-GEMM scalar multiplier (`1.0 / scale_mult = 0.0625`) undoing the UE4M3 prescale.
+    pub alpha: f32,
+}
+
+/// Wave 61A (`SAGE_DENSE_WHT16_NVFP4`): selects which backbone dense projections are converted to
+/// WHT-16 rotated NVFP4 at boot time (default `Off` for safe A/B testing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenseWht16Nvfp4Mode {
+    /// Disabled (`0` / unset / `false`): 0 extra VRAM, 100% bit-identical MXFP8 baseline.
+    Off,
+    /// Convert only `shared_w13` + `shared_w2` on all 40 backbone layers (`shared`).
+    Shared,
+    /// Convert `shared_w13` + `shared_w2` + `wo_b` on all 40 backbone layers (`wo`).
+    Wo,
+    /// Convert `shared_w13` + `shared_w2` + `wo_b` + `wq_b` on all 40 backbone layers (`1` / `true` / `all`).
+    All,
+}
+
+impl DenseWht16Nvfp4Mode {
+    /// Parses `SAGE_DENSE_WHT16_NVFP4` value (`0`/`false`/`off`, `shared`, `wo`, `1`/`true`/`all`).
+    #[must_use]
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Self::Off;
+        };
+        if s == "0"
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("no")
+        {
+            Self::Off
+        } else if s.eq_ignore_ascii_case("shared") {
+            Self::Shared
+        } else if s.eq_ignore_ascii_case("wo") {
+            Self::Wo
+        } else if s == "1"
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("all")
+        {
+            Self::All
+        } else {
+            tracing::warn!(
+                raw = s,
+                "Unrecognized SAGE_DENSE_WHT16_NVFP4 value; defaulting to off"
+            );
+            Self::Off
+        }
+    }
+
+    /// Resolves `SAGE_DENSE_WHT16_NVFP4` from the process environment.
+    #[must_use]
+    fn from_env() -> Self {
+        let raw = std::env::var("SAGE_DENSE_WHT16_NVFP4").ok();
+        Self::parse(raw.as_deref())
+    }
+
+    #[must_use]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shared => "shared",
+            Self::Wo => "wo",
+            Self::All => "all",
+        }
+    }
+
+    #[must_use]
+    const fn convert_shared(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    const fn convert_wo(self) -> bool {
+        matches!(self, Self::Wo | Self::All)
+    }
+
+    #[must_use]
+    const fn convert_wq(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Conservative GDDR7 byte estimate across 40 backbone layers for routed-expert budgeting.
+    #[must_use]
+    const fn estimated_extra_vram_bytes(self, full_shared: bool, ep_size: usize) -> usize {
+        let shared_div = if full_shared || ep_size <= 1 { 1 } else { ep_size };
+        // Per-layer NVFP4 + swizzled UE4M3 scales (40 layers):
+        // shared_w13 (12.66 MiB) + shared_w2 (6.33 MiB) = ~760 MiB full
+        let shared_bytes = (760 * 1024 * 1024) / shared_div;
+        // wo_b [5120, 8192]: 22.5 MiB/layer * 40 = 900 MiB
+        let wo_bytes = 900 * 1024 * 1024;
+        // wq_b [32768, 1280]: 22.5 MiB/layer * 40 = 900 MiB
+        let wq_bytes = 900 * 1024 * 1024;
+        match self {
+            Self::Off => 0,
+            Self::Shared => shared_bytes,
+            Self::Wo => shared_bytes + wo_bytes,
+            Self::All => shared_bytes + wo_bytes + wq_bytes,
+        }
+    }
+}
+
+/// Wave 61A: Minimum GEMM row count `M` for dispatching to SM120 WHT-16 NVFP4 cuBLASLt.
+/// Below `64` rows (`C=1..8`), custom warp-specialized `smallm` MXFP8 / fused `wo_a->wo_b`
+/// kernels stay strictly faster; for `M >= 64` (`C >= 16..4096`), SM120 NVFP4 delivers
+/// 1.58x-1.91x e2e throughput (override via `SAGE_DENSE_WHT16_MIN_M`).
+#[must_use]
+pub(super) fn dense_wht16_nvfp4_min_m() -> usize {
+    static MIN_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_M.get_or_init(|| {
+        std::env::var("SAGE_DENSE_WHT16_MIN_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(2)
+    })
+}
+
+#[derive(Debug)]
 /// One FP8 (E4M3) block-scaled weight with its Blackwell-swizzled `UE8M0` scale view.
 pub struct Fp8Weight {
     /// `[N, K]` `F8_E4M3`
@@ -1142,6 +1268,8 @@ pub struct Fp8Weight {
     pub scale: DeviceBuf<u8>,
     /// Blackwell 128x4 swizzled `VEC32_UE8M0` for cuBLASLt tcgen05!
     pub scale_swizzled: DeviceBuf<u8>,
+    /// Wave 61A: Optional boot-converted WHT-16 rotated NVFP4 twin (`SAGE_DENSE_WHT16_NVFP4`).
+    pub nvfp4_wht16: Option<Nvfp4Wht16Weight>,
     /// `N` rows of the `[N, K]` `FP8` weight.
     pub n: usize,
     /// `K` cols of the `[N, K]` `FP8` weight.
@@ -4269,9 +4397,67 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
         weight,
         scale,
         scale_swizzled,
+        nvfp4_wht16: None,
         n,
         k,
     })
+}
+
+/// Wave 61A: Converts an already-loaded `MXFP8` [`Fp8Weight`] into a WHT-16 rotated `NVFP4` twin
+/// (`scale_mult = 16.0`, `alpha = 0.0625`) on `stream`.
+///
+/// Automatically detects DeepSeek-V4.1's 2D `[N/32, K/32]` block-32x32 scales (`row_blk32 = 1`) vs
+/// 1D `[N, K/32]` scales (`row_blk32 = 0`) from `w.scale.len()`. Keeps the original `MXFP8` buffers
+/// intact so prefill, prefix-cache, Narrow-TP, and `b = 1` GEMV paths remain 100% valid.
+fn populate_nvfp4_wht16(w: &mut Fp8Weight, stream: &CudaStream) -> Result<()> {
+    const SCALE_MULT: f32 = 16.0;
+    const ALPHA: f32 = 0.0625; // 1.0 / 16.0
+    ensure!(
+        w.n.is_multiple_of(32) && w.k.is_multiple_of(32),
+        "WHT-16 NVFP4 conversion requires 32-aligned (n, k), got ({}, {})",
+        w.n,
+        w.k
+    );
+    let k_blks32 = w.k / 32;
+    let row_blk32 = if w.scale.len() == (w.n / 32) * k_blks32 {
+        1i32
+    } else if w.scale.len() == w.n * k_blks32 {
+        0i32
+    } else {
+        bail!(
+            "unexpected FP8 scale buffer length {} for shape ({}, {})",
+            w.scale.len(),
+            w.n,
+            w.k
+        );
+    };
+    let mut nv_weight = DeviceBuf::<u8>::alloc(w.n * (w.k / 2))?;
+    // SAFETY: pure size calculation helper.
+    let sw_bytes = unsafe { ffi::ds_nvfp4_swizzled_scale_bytes(count_i32(w.n), count_i32(w.k)) };
+    let mut nv_scale = DeviceBuf::<u8>::alloc(sw_bytes)?;
+    check_cuda(
+        // SAFETY: live device buffers sized for `(w.n, w.k)` on `stream`.
+        unsafe {
+            ffi::ds_mxfp8_to_wht16_nvfp4_swizzled_sm120(
+                w.weight.as_ptr(),
+                w.scale.as_ptr(),
+                nv_weight.as_mut_ptr(),
+                nv_scale.as_mut_ptr(),
+                count_i32(w.n),
+                count_i32(w.k),
+                row_blk32,
+                SCALE_MULT,
+                stream.raw(),
+            )
+        },
+        "mxfp8_to_wht16_nvfp4_swizzled",
+    )?;
+    w.nvfp4_wht16 = Some(Nvfp4Wht16Weight {
+        weight: nv_weight,
+        scale_swizzled: nv_scale,
+        alpha: ALPHA,
+    });
+    Ok(())
 }
 
 pub(super) fn pack_expert_into_slot_with_layout(
@@ -4397,6 +4583,7 @@ fn load_stacked3_fp8_hbm(
         weight,
         scale,
         scale_swizzled,
+        nvfp4_wht16: None,
         n,
         k,
     })
@@ -4445,6 +4632,7 @@ fn load_stacked_fp8_w13_hbm(
         weight,
         scale,
         scale_swizzled,
+        nvfp4_wht16: None,
         n,
         k,
     })
@@ -4512,6 +4700,7 @@ fn load_fp8_hbm_k_sliced(
         weight,
         scale,
         scale_swizzled,
+        nvfp4_wht16: None,
         n,
         k: local_k,
     })
@@ -4574,6 +4763,7 @@ fn load_stacked_fp8_w13_hbm_sliced(
         weight,
         scale,
         scale_swizzled,
+        nvfp4_wht16: None,
         n: stacked_n,
         k,
     })
@@ -4610,6 +4800,7 @@ fn load_layer_slabs(
     layout: ExpertLayout,
     replicas_per_layer: usize,
     full_shared: bool,
+    dense_nvfp4_mode: DenseWht16Nvfp4Mode,
     seed_hits: Option<&[u64]>,
     staging: &mut UvaPinnedBuf<u8>,
     stream: &CudaStream,
@@ -4960,41 +5151,65 @@ fn load_layer_slabs(
             stream,
         )?,
         q_norm: load_u16_hbm(store, &format!("{p}.attn.q_norm.weight"), stream)?,
-        wq_b: load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?,
+        wq_b: {
+            let mut w = load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?;
+            if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_wq() {
+                populate_nvfp4_wht16(&mut w, stream)?;
+            }
+            w
+        },
         kv_norm: load_u16_hbm(store, &format!("{p}.attn.kv_norm.weight"), stream)?,
         attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
         wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
-        wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
+        wo_b: {
+            let mut w = load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?;
+            if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_wo() {
+                populate_nvfp4_wht16(&mut w, stream)?;
+            }
+            w
+        },
         wo_b_tp: None,
         gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
         gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
-        shared_w2: if full_shared {
-            load_fp8_hbm(store, &format!("{p}.ffn.shared_experts.w2"), stream)?
-        } else {
-            load_fp8_hbm_k_sliced(
-                store,
-                &format!("{p}.ffn.shared_experts.w2"),
-                ep_rank,
-                ep_size,
-                stream,
-            )?
+        shared_w2: {
+            let mut w = if full_shared {
+                load_fp8_hbm(store, &format!("{p}.ffn.shared_experts.w2"), stream)?
+            } else {
+                load_fp8_hbm_k_sliced(
+                    store,
+                    &format!("{p}.ffn.shared_experts.w2"),
+                    ep_rank,
+                    ep_size,
+                    stream,
+                )?
+            };
+            if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_shared() {
+                populate_nvfp4_wht16(&mut w, stream)?;
+            }
+            w
         },
-        shared_w13: if full_shared {
-            load_stacked_fp8_w13_hbm(
-                store,
-                &format!("{p}.ffn.shared_experts.w1"),
-                &format!("{p}.ffn.shared_experts.w3"),
-                stream,
-            )?
-        } else {
-            load_stacked_fp8_w13_hbm_sliced(
-                store,
-                &format!("{p}.ffn.shared_experts.w1"),
-                &format!("{p}.ffn.shared_experts.w3"),
-                ep_rank,
-                ep_size,
-                stream,
-            )?
+        shared_w13: {
+            let mut w = if full_shared {
+                load_stacked_fp8_w13_hbm(
+                    store,
+                    &format!("{p}.ffn.shared_experts.w1"),
+                    &format!("{p}.ffn.shared_experts.w3"),
+                    stream,
+                )?
+            } else {
+                load_stacked_fp8_w13_hbm_sliced(
+                    store,
+                    &format!("{p}.ffn.shared_experts.w1"),
+                    &format!("{p}.ffn.shared_experts.w3"),
+                    ep_rank,
+                    ep_size,
+                    stream,
+                )?
+            };
+            if max_experts == ds41::N_ROUTED_EXPERTS && dense_nvfp4_mode.convert_shared() {
+                populate_nvfp4_wht16(&mut w, stream)?;
+            }
+            w
         },
         shared_w2_tp: if full_shared && (ep_size == 2 || ep_size == 4) {
             Some(load_fp8_hbm_k_sliced(
@@ -5510,6 +5725,7 @@ impl Gb300ModelRunner {
             ExpertLayout::full(),
             0,
             false,
+            DenseWht16Nvfp4Mode::Off,
             None,
             &mut staging,
             &stream,
@@ -6076,9 +6292,13 @@ impl Gb300ModelRunner {
                         } else {
                             15 * 1024 * 1024 * 1024usize + extra_high_batch_reserve
                         };
+                        let dense_nvfp4_mode = DenseWht16Nvfp4Mode::from_env();
+                        let dense_nvfp4_extra_bytes =
+                            dense_nvfp4_mode.estimated_extra_vram_bytes(dp_shared_full, ep_size);
                         let avail_for_experts = free_after_head_b.saturating_sub(
                             HBM_BACKBONE_DENSE_ESTIMATE_BYTES
                                 + full_shared_extra_bytes
+                                + dense_nvfp4_extra_bytes
                                 + post_reserve,
                         );
                         let raw_hbm_slots = avail_for_experts / expert_layout.stride;
@@ -6174,6 +6394,7 @@ impl Gb300ModelRunner {
                                 expert_layout,
                                 replicas_per_layer,
                                 dp_shared_full,
+                                dense_nvfp4_mode,
                                 seed_ref.map(|c| c[lid].as_slice()),
                                 &mut staging,
                                 &stream,
@@ -6712,6 +6933,7 @@ impl Gb300ModelRunner {
                                     .as_ref()
                                     .map_or(0, |d| d.dp_prob_max_streams),
                                 dp_shared_full,
+                                dense_wht16_nvfp4 = dense_nvfp4_mode.as_str(),
                                 prefill_max_m = prefill_scratch.as_ref().map_or(16, |p| p.max_m),
                                 "GDDR7_AFTER_LOAD"
                             );

@@ -1937,6 +1937,7 @@ int ds_cublaslt_init(void);
 void ds_cublaslt_set_allow_autotune(int allow);
 size_t ds_fp8_swizzled_scale_bytes(int n, int k);
 size_t ds_fp4_ue4m3_swizzled_scale_bytes(int n, int k);
+size_t ds_nvfp4_swizzled_scale_bytes(int n, int k);
 int ds_extract_fp8_kslice_and_swizzle(
     const void* w_src,
     const void* s_src,
@@ -2141,6 +2142,29 @@ int ds_cublaslt_wht16_nvfp4_gemm_bf16(
     int m,
     int n,
     int k,
+    float alpha,
+    ds_stream_t stream);
+int ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+    const uint16_t* a_bf16,
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
+    ds_stream_t stream);
+int ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+    const uint16_t* a_bf16,
+    int in_stride,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
     float alpha,
     ds_stream_t stream);
 int ds_cublaslt_moe_nvfp4_forward(
