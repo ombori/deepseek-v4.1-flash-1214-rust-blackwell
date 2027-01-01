@@ -311,6 +311,14 @@ struct TurnResult {
 }
 
 fn main() -> Result<()> {
+    if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        // SAFETY: called at the very start of `main()` before any threads or CUDA driver init,
+        // preventing CUDA 13.x `LAZY` module loading (`cuLaunchKernelEx` -> `pthread_rwlock_wrlock`
+        // + context sync) from AB-BA deadlocking against sibling P2P threads in `cuMemcpyDtoDAsync_v2`.
+        unsafe {
+            std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+        }
+    }
     match Cli::parse().command {
         comand @ Command::Serve { .. } => dispatch_serve(comand),
         comand @ Command::Status { .. } => dispatch_status(comand),

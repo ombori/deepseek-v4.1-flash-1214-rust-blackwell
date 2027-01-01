@@ -2780,6 +2780,24 @@ int ds_p2p_init_mesh(const int* dev_ids, int n_gpus, size_t max_bytes_per_peer) 
         ds_moe_prealloc_current_dev();
     }
 
+    // Eagerly warm every directed cross-GPU Copy-Engine DMA channel (`cuMemcpyDtoDAsync_v2`)
+    // while all GPUs are idle so first-time Direct CE-AG / CE-RS never triggers lazy CUDA driver
+    // peer-DMA init (`pthread_rwlock_wrlock` + context sync) mid-P2P step!
+    for (int r = 0; r < n_gpus; ++r) {
+        if (cudaSetDevice(dev_ids[r]) == cudaSuccess) {
+            for (int p = 0; p < n_gpus; ++p) {
+                if (p == r) continue;
+                (void)cudaMemcpyAsync(
+                    g_p2p.recv_buf[p][0] + static_cast<size_t>(r) * max_bytes_per_peer,
+                    g_p2p.recv_buf[r][1],
+                    16,
+                    cudaMemcpyDeviceToDevice,
+                    0);
+            }
+            (void)cudaDeviceSynchronize();
+        }
+    }
+
     cudaSetDevice(prev_dev);
     return 0;
 }

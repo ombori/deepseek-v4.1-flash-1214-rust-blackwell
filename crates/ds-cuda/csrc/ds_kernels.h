@@ -1679,6 +1679,19 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
 int ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
     const DsMxfp4ExpertPtrs* experts,
     uint16_t* moe_act_f16_ws,

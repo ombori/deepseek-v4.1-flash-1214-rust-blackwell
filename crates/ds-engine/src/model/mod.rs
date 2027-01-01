@@ -6945,6 +6945,7 @@ impl Gb300ModelRunner {
                                 dp_shared_full,
                                 dense_wht16_nvfp4 = dense_nvfp4_mode.as_str(),
                                 moe_outlier16_w4a4 = dp_attn::moe_outlier16_w4a4_enabled(),
+                                moe_outlier16_hybrid_w2 = dp_attn::moe_outlier16_hybrid_w2_enabled(),
                                 prefill_max_m = prefill_scratch.as_ref().map_or(16, |p| p.max_m),
                                 "GDDR7_AFTER_LOAD"
                             );

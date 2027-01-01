@@ -622,6 +622,19 @@ pub(super) fn moe_outlier16_min_b() -> usize {
     })
 }
 
+/// Wave 63A: Opt-in (`SAGE_MOE_OUTLIER16_HYBRID_W2=1`, default OFF for clean A/B comparison
+/// against pure W4A4) for Hybrid `Outlier-16 W4A4 W13 -> Exact MXFP8 SwiGLU -> W4A8 W2`:
+/// keeps the `2,992 B/tok` Outlier-16 PCIe All-Gather and `M_TILE=128` Outlier-16 W13 while
+/// preserving full 8-bit `MXFP8` precision through quadratic SwiGLU spikes into `W4A8` W2.
+#[inline]
+pub(super) fn moe_outlier16_hybrid_w2_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_MOE_OUTLIER16_HYBRID_W2")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Wave 62B: Global-across-chunks 2-pass rejected-row-only sharded stochastic verify
 /// (`SAGE_VERIFY_2PASS`, default ON; set `=0` or `=false` to fall back to 1-pass per-chunk recompute).
 #[inline]
@@ -1985,11 +1998,12 @@ impl Gb300ModelRunner {
         )
     }
 
-    /// Wave 62A: Single shared predicate gating Outlier-16 Exact-MX W4A4 (`2,992 B/tok` AG +
-    /// `M_TILE=128` W13/W2) across BOTH single-wave and 2-wave `use_attn_ag` strip-attention.
+    /// Wave 62A / 63A: Single shared predicate gating Outlier-16 Exact-MX (`2,992 B/tok` AG +
+    /// `M_TILE=128` W13, with pure W4A4 W2 or Wave 63A Hybrid MXFP8 W2) across BOTH single-wave
+    /// and 2-wave `use_attn_ag` strip-attention.
     #[inline]
     fn dp_use_outlier16_w4a4(&self, b_global: usize, has_cold_uva: bool) -> bool {
-        moe_outlier16_w4a4_enabled()
+        (moe_outlier16_w4a4_enabled() || moe_outlier16_hybrid_w2_enabled())
             && self.ep_size > 1
             && b_global >= 16
             && b_global >= moe_outlier16_min_b()
@@ -2037,6 +2051,7 @@ impl Gb300ModelRunner {
             && ds41::NUM_EXPERTS_PER_TOK == 6
             && self.ep_size > 1;
         let use_outlier16 = self.dp_use_outlier16_w4a4(b_global, self.loaded_uva_experts > 0);
+        let use_outlier16_hybrid_w2 = use_outlier16 && moe_outlier16_hybrid_w2_enabled();
         let mut local_shared_overlap_ran = false;
 
         if use_packed_mxfp8 {
@@ -2778,7 +2793,22 @@ impl Gb300ModelRunner {
                 check_cuda(
                     // SAFETY: live device buffers on `stream`; prequant scratch populated by unpack.
                     unsafe {
-                        if use_outlier16 {
+                        if use_outlier16_hybrid_w2 {
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_indices.as_ptr(),
+                                dp.moe_weights.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        } else if use_outlier16 {
                             ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant(
                                 layer.expert_ptr_table.as_ptr(),
                                 dp.moe_indices.as_ptr(),
@@ -2810,7 +2840,9 @@ impl Gb300ModelRunner {
                             )
                         }
                     },
-                    if use_outlier16 {
+                    if use_outlier16_hybrid_w2 {
+                        "dp_moe_prefill_outlier16_w13_mxfp8_prequant"
+                    } else if use_outlier16 {
                         "dp_moe_prefill_outlier16_w13_prequant"
                     } else {
                         "dp_moe_prefill_w13_prequant"
@@ -2877,7 +2909,7 @@ impl Gb300ModelRunner {
                     let cols_slice = n_blks * 128;
                     check_cuda(
                         unsafe {
-                            if use_outlier16 {
+                            if use_outlier16 && !use_outlier16_hybrid_w2 {
                                 ffi::ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
                                     layer.expert_ptr_table.as_ptr(),
                                     dp.moe_act.as_ptr().cast_mut(),
@@ -2907,7 +2939,9 @@ impl Gb300ModelRunner {
                                 )
                             }
                         },
-                        if use_outlier16 {
+                        if use_outlier16_hybrid_w2 {
+                            "dp_moe_prefill_outlier16_hybrid_w2_slice"
+                        } else if use_outlier16 {
                             "dp_moe_prefill_outlier16_w2_slice"
                         } else {
                             "dp_moe_prefill_w2_slice"
@@ -2965,41 +2999,82 @@ impl Gb300ModelRunner {
                 check_cuda(
                     // SAFETY: live device buffers on `stream`; Outlier-16 prequant populated by unpack.
                     unsafe {
-                        ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant(
-                            layer.expert_ptr_table.as_ptr(),
-                            dp.moe_indices.as_ptr(),
-                            dp.moe_weights.as_ptr(),
-                            dp.moe_act.as_ptr().cast_mut(),
-                            dp.sub_out_f32.as_ptr().cast_mut(),
-                            count_i32(b_global),
-                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                            n_loaded,
-                            d,
-                            count_i32(self.expert_layout.local_inter),
-                            ds41::SWIGLU_LIMIT,
-                            s,
-                        )
+                        if use_outlier16_hybrid_w2 {
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_indices.as_ptr(),
+                                dp.moe_weights.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_indices.as_ptr(),
+                                dp.moe_weights.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        }
                     },
-                    "dp_moe_prefill_outlier16_w13_small",
+                    if use_outlier16_hybrid_w2 {
+                        "dp_moe_prefill_outlier16_w13_mxfp8_small"
+                    } else {
+                        "dp_moe_prefill_outlier16_w13_small"
+                    },
                 )?;
                 check_cuda(
                     // SAFETY: single full-width W2 slice `(0, 40)` for `D=5120`.
                     unsafe {
-                        ffi::ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
-                            layer.expert_ptr_table.as_ptr(),
-                            dp.moe_act.as_ptr().cast_mut(),
-                            dp.sub_out_f32.as_ptr().cast_mut(),
-                            count_i32(b_global),
-                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                            n_loaded,
-                            d,
-                            count_i32(self.expert_layout.local_inter),
-                            0,
-                            count_i32(ds41::HIDDEN_SIZE / 128),
-                            s,
-                        )
+                        if use_outlier16_hybrid_w2 {
+                            ffi::ds_moe_prefill_mxfp4_w2_colslice_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                0,
+                                count_i32(ds41::HIDDEN_SIZE / 128),
+                                s,
+                            )
+                        } else {
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(
+                                layer.expert_ptr_table.as_ptr(),
+                                dp.moe_act.as_ptr().cast_mut(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b_global),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                n_loaded,
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                0,
+                                count_i32(ds41::HIDDEN_SIZE / 128),
+                                s,
+                            )
+                        }
                     },
-                    "dp_moe_prefill_outlier16_w2_small",
+                    if use_outlier16_hybrid_w2 {
+                        "dp_moe_prefill_outlier16_hybrid_w2_small"
+                    } else {
+                        "dp_moe_prefill_outlier16_w2_small"
+                    },
                 )?;
                 self.ev_join_ffn.wait_on(stream)?;
                 if let Some(ev) = moe_prof {

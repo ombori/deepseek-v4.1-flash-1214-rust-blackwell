@@ -9609,14 +9609,19 @@ struct alignas(128) Sm120PrefillOutlier16W13Smem128 {
             uint16_t s_uniq_col[256];    //    512 B (chunked-64 cache up to 256 unique cols)
             int32_t  s_num_uniq;         //      4 B
             uint32_t _pad[3];            //     12 B
-            float    s_w_cache[64][128]; // 32,768 B (chunked-64 FP32 cache, reused for W1 then W3)
+            union {
+                float s_w_cache[64][128];              // 32,768 B (chunked-64 FP32 cache, reused for W1 then W3)
+                alignas(16) uint8_t s_out_fp8[128][128]; // 16,384 B (Wave 63A MXFP8 SwiGLU epilogue, 0 extra SMEM)
+            };
         } epi;                           // 51,728 B <= 53,248 B
     };
     int32_t s_tok[128];                  //    512 B (outside union!)
     int32_t s_slot[128];                 //    512 B
     float   s_wt[128];                   //    512 B
 };                                       // Total: 54,784 B (53.50 KiB)
+static_assert(sizeof(Sm120PrefillOutlier16W13Smem128) == 54784, "Sm120PrefillOutlier16W13Smem128 size");
 
+template <bool OUT_MXFP8 = false>
 __global__ void __launch_bounds__(256, 1) moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel(
     const uint8_t* __restrict__ a_fp4,
     const uint8_t* __restrict__ a_sf_u43,
@@ -9722,7 +9727,11 @@ static inline void ensure_sm120_m128_smem_attr() {
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Sm120PrefillSmem64W2P64)));
         cudaFuncSetAttribute(
-            moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel,
+            moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(Sm120PrefillOutlier16W13Smem128)));
+        cudaFuncSetAttribute(
+            moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel<true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Sm120PrefillOutlier16W13Smem128)));
         g_sm120_m128_smem_inited[dev] = true;
@@ -16234,13 +16243,17 @@ struct alignas(128) Sm120PrefillOutlier16W13Smem {
             uint16_t s_uniq_col[64];    //    128 B
             int32_t  s_num_uniq;        //      4 B
             uint32_t _pad[3];           //     12 B
-            float    s_w_cache[64][128];// 32,768 B (exact FP32 cache, reused for W1 then W3)
+            union {
+                float s_w_cache[64][128];             // 32,768 B (exact FP32 cache, reused for W1 then W3)
+                alignas(16) uint8_t s_out_fp8[64][128]; // 8,192 B (Wave 63A MXFP8 SwiGLU epilogue, 0 extra SMEM)
+            };
         } epi;                          // 43,152 B <= 44,032 B
     };
     int32_t s_tok[64];                  //    256 B (outside union!)
     int32_t s_slot[64];                 //    256 B
     float   s_wt[64];                   //    256 B
 };                                      // Total: 44,800 B (43.75 KiB <= 48 KiB -> 2 CTAs/SM!)
+static_assert(sizeof(Sm120PrefillOutlier16W13Smem) == 44800, "Sm120PrefillOutlier16W13Smem size");
 
 struct alignas(128) Sm120PrefillExactW2Smem {
     union {
@@ -16258,6 +16271,7 @@ struct alignas(128) Sm120PrefillExactW2Smem {
     int32_t s_slot[64];                 //    256 B
 };                                      // Total: 34,304 B (33.5 KiB <= 48 KiB -> 2 CTAs/SM!)
 
+template <bool OUT_MXFP8 = false>
 __global__ void __launch_bounds__(256, 2) moe_prefill_w13_nvf4_outlier16_sm120_kernel(
     const uint8_t* __restrict__ a_fp4,
     const uint8_t* __restrict__ a_sf_u43,
@@ -16656,9 +16670,10 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_nvf4_outlier16_sm120_k
         __syncthreads();
     }
 
-    // Clamped SwiGLU + MSE-optimal block-16 NVFP4 quantization (no WHT — W2 stays exact MXFP4!).
+    // Clamped SwiGLU -> exact MXFP8 (Wave 63A, OUT_MXFP8=true) or MSE-optimal block-16 NVFP4 (OUT_MXFP8=false).
     const int inter_blks16 = inter_dim >> 4;
-    auto quant_store_row_nvf4_opt = [&](int r, const float gv[4][2], const float uv[4][2]) {
+    const int inter_blks32 = inter_dim >> 5;
+    auto quant_store_row = [&](int r, const float gv[4][2], const float uv[4][2]) {
         const bool valid = (r < count && warp_n < inter_dim);
         float w = valid ? sm.s_wt[r] : 0.0f;
         float v[8];
@@ -16678,34 +16693,67 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_nvf4_outlier16_sm120_k
             v[nt * 2 + 1] = valid ? ((g1 * __frcp_rn(1.0f + __expf(-g1))) * u1 * w) : 0.0f;
         }
 
-        float amax0 = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1));
-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 2));
-        uint8_t sf0 = sm120_select_4lane_ue4m3_opt(v[0], v[1], v[2], v[3], amax0);
-        float sf0_v = ds_fp8_e4m3_to_f32(sf0);
-        float inv0 = (sf0_v > 0.0f) ? (1.0f / sf0_v) : 0.0f;
+        if constexpr (OUT_MXFP8) {
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, 1e-4f);
 
-        float amax1 = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2));
-        uint8_t sf1 = sm120_select_4lane_ue4m3_opt(v[4], v[5], v[6], v[7], amax1);
-        float sf1_v = ds_fp8_e4m3_to_f32(sf1);
-        float inv1 = (sf1_v > 0.0f) ? (1.0f / sf1_v) : 0.0f;
+            float scaled = amax * (1.0f / 448.0f);
+            uint32_t bits = __float_as_uint(scaled);
+            int exp_u = static_cast<int>((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0);
+            uint32_t u8 = min(254u, max(1u, static_cast<uint32_t>(exp_u)));
+            float inv_s = __uint_as_float((254u - u8) << 23);
 
-        if (valid) {
-            // Barrier prevents CUDA 13.2 ptxas SM120 from strength-reducing r*64 as r*60 + stale(r*4)
-            // across the outlier if/else epilogue!
-            int r_out = r;
-            asm("" : "+r"(r_out));
-            int b_base = (n_base >> 1) + c_in_r;
-            sm.epi.s_out_fp4[r_out][b_base + 0] = ds_f32x2_to_fp4x2(v[0] * inv0, v[1] * inv0);
-            sm.epi.s_out_fp4[r_out][b_base + 4] = ds_f32x2_to_fp4x2(v[2] * inv0, v[3] * inv0);
-            sm.epi.s_out_fp4[r_out][b_base + 8] = ds_f32x2_to_fp4x2(v[4] * inv1, v[5] * inv1);
-            sm.epi.s_out_fp4[r_out][b_base + 12] = ds_f32x2_to_fp4x2(v[6] * inv1, v[7] * inv1);
-            if (c_in_r == 0) {
-                size_t row_out = static_cast<size_t>(offset + r_out);
-                out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 0] = sf0;
-                out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 1] = sf1;
+            if (valid) {
+                // Barrier prevents CUDA 13.2 ptxas SM120 from strength-reducing r*128 across outlier if/else!
+                int r_out = r;
+                asm("" : "+r"(r_out));
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    uint16_t q2 = __nv_cvt_float2_to_fp8x2(
+                        make_float2(v[nt * 2 + 0] * inv_s, v[nt * 2 + 1] * inv_s),
+                        __NV_SATFINITE, __NV_E4M3);
+                    int col = n_base + nt * 8 + c_in_r * 2;
+                    *reinterpret_cast<uint16_t*>(&sm.epi.s_out_fp8[r_out][col]) = q2;
+                }
+                if (c_in_r == 0) {
+                    size_t row_out = static_cast<size_t>(offset + r_out);
+                    out_act_sf_u43[row_out * inter_blks32 + (warp_n >> 5)] = static_cast<uint8_t>(u8);
+                }
+            }
+        } else {
+            float amax0 = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 2));
+            uint8_t sf0 = sm120_select_4lane_ue4m3_opt(v[0], v[1], v[2], v[3], amax0);
+            float sf0_v = ds_fp8_e4m3_to_f32(sf0);
+            float inv0 = (sf0_v > 0.0f) ? (1.0f / sf0_v) : 0.0f;
+
+            float amax1 = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2));
+            uint8_t sf1 = sm120_select_4lane_ue4m3_opt(v[4], v[5], v[6], v[7], amax1);
+            float sf1_v = ds_fp8_e4m3_to_f32(sf1);
+            float inv1 = (sf1_v > 0.0f) ? (1.0f / sf1_v) : 0.0f;
+
+            if (valid) {
+                // Barrier prevents CUDA 13.2 ptxas SM120 from strength-reducing r*64 as r*60 + stale(r*4)
+                // across the outlier if/else epilogue!
+                int r_out = r;
+                asm("" : "+r"(r_out));
+                int b_base = (n_base >> 1) + c_in_r;
+                sm.epi.s_out_fp4[r_out][b_base + 0] = ds_f32x2_to_fp4x2(v[0] * inv0, v[1] * inv0);
+                sm.epi.s_out_fp4[r_out][b_base + 4] = ds_f32x2_to_fp4x2(v[2] * inv0, v[3] * inv0);
+                sm.epi.s_out_fp4[r_out][b_base + 8] = ds_f32x2_to_fp4x2(v[4] * inv1, v[5] * inv1);
+                sm.epi.s_out_fp4[r_out][b_base + 12] = ds_f32x2_to_fp4x2(v[6] * inv1, v[7] * inv1);
+                if (c_in_r == 0) {
+                    size_t row_out = static_cast<size_t>(offset + r_out);
+                    out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 0] = sf0;
+                    out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 1] = sf1;
+                }
             }
         }
     };
@@ -16719,8 +16767,8 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_nvf4_outlier16_sm120_k
             gv1[nt][0] = g_lo[nt][2]; gv1[nt][1] = g_lo[nt][3];
             uv1[nt][0] = u_lo[nt][2]; uv1[nt][1] = u_lo[nt][3];
         }
-        quant_store_row_nvf4_opt(m_base + r_in_w, gv0, uv0);
-        quant_store_row_nvf4_opt(m_base + r_in_w + 8, gv1, uv1);
+        quant_store_row(m_base + r_in_w, gv0, uv0);
+        quant_store_row(m_base + r_in_w + 8, gv1, uv1);
     }
     if (has_m1) {
         float gv2[4][2], uv2[4][2], gv3[4][2], uv3[4][2];
@@ -16731,18 +16779,31 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_nvf4_outlier16_sm120_k
             gv3[nt][0] = g_hi[nt][2]; gv3[nt][1] = g_hi[nt][3];
             uv3[nt][0] = u_hi[nt][2]; uv3[nt][1] = u_hi[nt][3];
         }
-        quant_store_row_nvf4_opt(m_base + 16 + r_in_w, gv2, uv2);
-        quant_store_row_nvf4_opt(m_base + 24 + r_in_w, gv3, uv3);
+        quant_store_row(m_base + 16 + r_in_w, gv2, uv2);
+        quant_store_row(m_base + 24 + r_in_w, gv3, uv3);
     }
     __syncthreads();
-    const int n_u4 = count << 2;
-    for (int idx = tid; idx < n_u4; idx += 256) {
-        int r = idx >> 2;
-        int b_col = (idx & 3) << 4;
-        if ((block_n >> 1) + b_col + 16 <= (inter_dim >> 1)) {
-            *reinterpret_cast<uint4*>(
-                out_act_fp4 + static_cast<size_t>(offset + r) * (inter_dim >> 1) + (block_n >> 1) + b_col) =
-                *reinterpret_cast<const uint4*>(&sm.epi.s_out_fp4[r][b_col]);
+    if constexpr (OUT_MXFP8) {
+        const int n_u4 = count << 3;
+        for (int idx = tid; idx < n_u4; idx += 256) {
+            int r = idx >> 3;
+            int col = (idx & 7) << 4;
+            if (block_n + col + 16 <= inter_dim) {
+                *reinterpret_cast<uint4*>(
+                    out_act_fp4 + static_cast<size_t>(offset + r) * inter_dim + block_n + col) =
+                    *reinterpret_cast<const uint4*>(&sm.epi.s_out_fp8[r][col]);
+            }
+        }
+    } else {
+        const int n_u4 = count << 2;
+        for (int idx = tid; idx < n_u4; idx += 256) {
+            int r = idx >> 2;
+            int b_col = (idx & 3) << 4;
+            if ((block_n >> 1) + b_col + 16 <= (inter_dim >> 1)) {
+                *reinterpret_cast<uint4*>(
+                    out_act_fp4 + static_cast<size_t>(offset + r) * (inter_dim >> 1) + (block_n >> 1) + b_col) =
+                    *reinterpret_cast<const uint4*>(&sm.epi.s_out_fp4[r][b_col]);
+            }
         }
     }
 }
@@ -17040,7 +17101,7 @@ int ds_moe_prefill_nvfp4_outlier16_w13_sm120(
 #else
     auto st = static_cast<cudaStream_t>(stream);
     dim3 g1((inter_dim + 127) / 128, max_tiles);
-    moe_prefill_w13_nvf4_outlier16_sm120_kernel<<<g1, 256, 0, st>>>(
+    moe_prefill_w13_nvf4_outlier16_sm120_kernel<false><<<g1, 256, 0, st>>>(
         a_fp4, a_sf_u43, a_outliers, experts, moe_weights, group_ws,
         out_act_fp4, out_act_sf_u43, 0, 0, topk, inter_dim, k, swiglu_limit);
     return static_cast<int>(cudaGetLastError());
@@ -17127,7 +17188,7 @@ int ds_moe_prefill_nvfp4_outlier16_forward(
     uint8_t* act_fp4 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
     uint8_t* act_sf_u43 = act_fp4 + static_cast<size_t>(m) * topk * (inter_dim >> 1);
     dim3 g1((inter_dim + 127) / 128, max_tiles);
-    moe_prefill_w13_nvf4_outlier16_sm120_kernel<<<g1, 256, 0, st>>>(
+    moe_prefill_w13_nvf4_outlier16_sm120_kernel<false><<<g1, 256, 0, st>>>(
         a_fp4, a_sf_u43, a_outliers, experts, moe_weights, group_ws,
         act_fp4, act_sf_u43, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
@@ -17409,10 +17470,12 @@ __global__ void __launch_bounds__(256, 4) moe_unpack_nvfp4_outlier16_routes_kern
 
 #ifndef DS_ENABLE_TCGEN05
 
-// Wave 62A: M_TILE=128 Outlier-16 Exact-MX W13 + SwiGLU -> block-16 NVFP4 (`53.50 KiB` dynamic SMEM).
+// Wave 62A / 63A: M_TILE=128 Outlier-16 Exact-MX W13 + SwiGLU -> block-16 NVFP4 (OUT_MXFP8=false)
+// or exact MXFP8 E4M3+UE8M0 (OUT_MXFP8=true) (`53.50 KiB` dynamic SMEM, 0 extra SMEM).
 // 8 warps = 2M x 4N (64x32/warp = 4 mt x 4 nt -> 4x B-reuse, 0 register spills).
 // Epilogue uses chunked-64 unique-column SMEM cache (`s_uniq_col[256]`, `s_w_cache[64][128]`)
 // so up to 256 unique outlier columns per 128-token tile NEVER fall back to uncached `__ldg`.
+template <bool OUT_MXFP8>
 __global__ void __launch_bounds__(256, 1) moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel(
     const uint8_t* __restrict__ a_fp4,
     const uint8_t* __restrict__ a_sf_u43,
@@ -17841,9 +17904,10 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_nvf4_outlier16_sm120_m
         __syncthreads();
     }
 
-    // Clamped SwiGLU + MSE-optimal block-16 NVFP4 quantization (no WHT — W2 stays exact MXFP4!).
+    // Clamped SwiGLU -> exact MXFP8 (Wave 63A, OUT_MXFP8=true) or MSE-optimal block-16 NVFP4 (OUT_MXFP8=false).
     const int inter_blks16 = inter_dim >> 4;
-    auto quant_store_row_nvf4_opt = [&](int r, const float gv[4][2], const float uv[4][2]) {
+    const int inter_blks32 = inter_dim >> 5;
+    auto quant_store_row = [&](int r, const float gv[4][2], const float uv[4][2]) {
         const bool valid = (r < count && warp_n < inter_dim);
         float w = valid ? sm.s_wt[r] : 0.0f;
         float v[8];
@@ -17863,33 +17927,66 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_nvf4_outlier16_sm120_m
             v[nt * 2 + 1] = valid ? ((g1 * __frcp_rn(1.0f + __expf(-g1))) * u1 * w) : 0.0f;
         }
 
-        float amax0 = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1));
-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 2));
-        uint8_t sf0 = sm120_select_4lane_ue4m3_opt(v[0], v[1], v[2], v[3], amax0);
-        float sf0_v = ds_fp8_e4m3_to_f32(sf0);
-        float inv0 = (sf0_v > 0.0f) ? (1.0f / sf0_v) : 0.0f;
+        if constexpr (OUT_MXFP8) {
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, 1e-4f);
 
-        float amax1 = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2));
-        uint8_t sf1 = sm120_select_4lane_ue4m3_opt(v[4], v[5], v[6], v[7], amax1);
-        float sf1_v = ds_fp8_e4m3_to_f32(sf1);
-        float inv1 = (sf1_v > 0.0f) ? (1.0f / sf1_v) : 0.0f;
+            float scaled = amax * (1.0f / 448.0f);
+            uint32_t bits = __float_as_uint(scaled);
+            int exp_u = static_cast<int>((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0);
+            uint32_t u8 = min(254u, max(1u, static_cast<uint32_t>(exp_u)));
+            float inv_s = __uint_as_float((254u - u8) << 23);
 
-        if (valid) {
-            // Barrier prevents CUDA 13.2 ptxas SM120 from strength-reducing r*64 across outlier if/else!
-            int r_out = r;
-            asm("" : "+r"(r_out));
-            int b_base = (n_base >> 1) + c_in_r;
-            sm.epi.s_out_fp4[r_out][b_base + 0] = ds_f32x2_to_fp4x2(v[0] * inv0, v[1] * inv0);
-            sm.epi.s_out_fp4[r_out][b_base + 4] = ds_f32x2_to_fp4x2(v[2] * inv0, v[3] * inv0);
-            sm.epi.s_out_fp4[r_out][b_base + 8] = ds_f32x2_to_fp4x2(v[4] * inv1, v[5] * inv1);
-            sm.epi.s_out_fp4[r_out][b_base + 12] = ds_f32x2_to_fp4x2(v[6] * inv1, v[7] * inv1);
-            if (c_in_r == 0) {
-                size_t row_out = static_cast<size_t>(offset + r_out);
-                out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 0] = sf0;
-                out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 1] = sf1;
+            if (valid) {
+                // Barrier prevents CUDA 13.2 ptxas SM120 from strength-reducing r*128 across outlier if/else!
+                int r_out = r;
+                asm("" : "+r"(r_out));
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    uint16_t q2 = __nv_cvt_float2_to_fp8x2(
+                        make_float2(v[nt * 2 + 0] * inv_s, v[nt * 2 + 1] * inv_s),
+                        __NV_SATFINITE, __NV_E4M3);
+                    int col = n_base + nt * 8 + c_in_r * 2;
+                    *reinterpret_cast<uint16_t*>(&sm.epi.s_out_fp8[r_out][col]) = q2;
+                }
+                if (c_in_r == 0) {
+                    size_t row_out = static_cast<size_t>(offset + r_out);
+                    out_act_sf_u43[row_out * inter_blks32 + (warp_n >> 5)] = static_cast<uint8_t>(u8);
+                }
+            }
+        } else {
+            float amax0 = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 2));
+            uint8_t sf0 = sm120_select_4lane_ue4m3_opt(v[0], v[1], v[2], v[3], amax0);
+            float sf0_v = ds_fp8_e4m3_to_f32(sf0);
+            float inv0 = (sf0_v > 0.0f) ? (1.0f / sf0_v) : 0.0f;
+
+            float amax1 = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7])));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2));
+            uint8_t sf1 = sm120_select_4lane_ue4m3_opt(v[4], v[5], v[6], v[7], amax1);
+            float sf1_v = ds_fp8_e4m3_to_f32(sf1);
+            float inv1 = (sf1_v > 0.0f) ? (1.0f / sf1_v) : 0.0f;
+
+            if (valid) {
+                // Barrier prevents CUDA 13.2 ptxas SM120 from strength-reducing r*64 across outlier if/else!
+                int r_out = r;
+                asm("" : "+r"(r_out));
+                int b_base = (n_base >> 1) + c_in_r;
+                sm.epi.s_out_fp4[r_out][b_base + 0] = ds_f32x2_to_fp4x2(v[0] * inv0, v[1] * inv0);
+                sm.epi.s_out_fp4[r_out][b_base + 4] = ds_f32x2_to_fp4x2(v[2] * inv0, v[3] * inv0);
+                sm.epi.s_out_fp4[r_out][b_base + 8] = ds_f32x2_to_fp4x2(v[4] * inv1, v[5] * inv1);
+                sm.epi.s_out_fp4[r_out][b_base + 12] = ds_f32x2_to_fp4x2(v[6] * inv1, v[7] * inv1);
+                if (c_in_r == 0) {
+                    size_t row_out = static_cast<size_t>(offset + r_out);
+                    out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 0] = sf0;
+                    out_act_sf_u43[row_out * inter_blks16 + (warp_n >> 4) + 1] = sf1;
+                }
             }
         }
     };
@@ -17905,19 +18002,32 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_nvf4_outlier16_sm120_m
                 gv1[nt][0] = g[mt][nt][2]; gv1[nt][1] = g[mt][nt][3];
                 uv1[nt][0] = u[mt][nt][2]; uv1[nt][1] = u[mt][nt][3];
             }
-            quant_store_row_nvf4_opt(m_base + mt * 16 + r_in_w, gv0, uv0);
-            quant_store_row_nvf4_opt(m_base + mt * 16 + r_in_w + 8, gv1, uv1);
+            quant_store_row(m_base + mt * 16 + r_in_w, gv0, uv0);
+            quant_store_row(m_base + mt * 16 + r_in_w + 8, gv1, uv1);
         }
     }
     __syncthreads();
-    const int n_u4 = count << 2;
-    for (int idx = tid; idx < n_u4; idx += 256) {
-        int r = idx >> 2;
-        int b_col = (idx & 3) << 4;
-        if ((block_n >> 1) + b_col + 16 <= (inter_dim >> 1)) {
-            *reinterpret_cast<uint4*>(
-                out_act_fp4 + static_cast<size_t>(offset + r) * (inter_dim >> 1) + (block_n >> 1) + b_col) =
-                *reinterpret_cast<const uint4*>(&sm.epi.s_out_fp4[r][b_col]);
+    if constexpr (OUT_MXFP8) {
+        const int n_u4 = count << 3;
+        for (int idx = tid; idx < n_u4; idx += 256) {
+            int r = idx >> 3;
+            int col = (idx & 7) << 4;
+            if (block_n + col + 16 <= inter_dim) {
+                *reinterpret_cast<uint4*>(
+                    out_act_fp4 + static_cast<size_t>(offset + r) * inter_dim + block_n + col) =
+                    *reinterpret_cast<const uint4*>(&sm.epi.s_out_fp8[r][col]);
+            }
+        }
+    } else {
+        const int n_u4 = count << 2;
+        for (int idx = tid; idx < n_u4; idx += 256) {
+            int r = idx >> 2;
+            int b_col = (idx & 3) << 4;
+            if ((block_n >> 1) + b_col + 16 <= (inter_dim >> 1)) {
+                *reinterpret_cast<uint4*>(
+                    out_act_fp4 + static_cast<size_t>(offset + r) * (inter_dim >> 1) + (block_n >> 1) + b_col) =
+                    *reinterpret_cast<const uint4*>(&sm.epi.s_out_fp4[r][b_col]);
+            }
         }
     }
 }
@@ -18320,14 +18430,86 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     uint8_t* act_sf_u43 = act_fp4 + static_cast<size_t>(m) * topk * (inter_dim >> 1);
     dim3 g1((inter_dim + 127) / 128, max_tiles);
     if (use_m128) {
-        moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel<<<
+        moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel<false><<<
             g1, 256, sizeof(Sm120PrefillOutlier16W13Smem128), st>>>(
             a_fp4, a_sf_u43, a_outliers, experts, moe_weights, group_ws,
             act_fp4, act_sf_u43, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
     } else {
-        moe_prefill_w13_nvf4_outlier16_sm120_kernel<<<g1, 256, 0, st>>>(
+        moe_prefill_w13_nvf4_outlier16_sm120_kernel<false><<<g1, 256, 0, st>>>(
             a_fp4, a_sf_u43, a_outliers, experts, moe_weights, group_ws,
             act_fp4, act_sf_u43, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+    }
+    return static_cast<int>(cudaGetLastError());
+#endif
+}
+
+// Wave 63A: Hybrid Outlier-16 Exact-MX W4A4 W13 -> Exact MXFP8 (E4M3 + UE8M0) SwiGLU
+// into `moe_act_f16_ws` (identical layout AND identical `use_swap_ab`/`use_m128`/`tile_max`
+// grouping as `ds_moe_prefill_mxfp4_w2_colslice_prequant` so W2 consumes `group_ws` +
+// `(act_fp8, act_sf)` directly with 100% agreement across every `(m, topk, E)`!).
+int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream) {
+    if (m <= 0 || topk <= 0) return 0;
+    if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
+        hidden_dim <= 0 || (hidden_dim & 127) != 0 || hidden_dim > 16384 ||
+        inter_dim <= 0 || (inter_dim & 127) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+#ifdef DS_ENABLE_TCGEN05
+    (void)experts; (void)moe_indices; (void)moe_weights; (void)moe_act_f16_ws;
+    (void)sub_out_f32; (void)swiglu_limit; (void)stream;
+    return static_cast<int>(cudaErrorNotSupported);
+#else
+    const int nvf4_mode = ((inter_dim & 127) != 0) ? 0 : sm120_moe_nvfp4_act_mode();
+    if (nvf4_mode == 2) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    uint8_t* a_fp4 = nullptr;
+    uint8_t* a_sf_u43 = nullptr;
+    DsOutlier16Row* a_outliers = nullptr;
+    sm120_outlier16_prequant_ptrs(m, hidden_dim, a_fp4, a_sf_u43, a_outliers);
+
+    int32_t* group_ws = get_moe_b64_group_ws();
+    int32_t* d_cur = get_route_cur_buf();
+    // Exact same tile_max / use_m128 / use_swap_ab predicate as `ds_moe_prefill_mxfp4_w2_colslice_prequant`!
+    const bool use_swap_ab = (nvf4_mode == 0) && sm120_use_swap_ab(m, topk, n_loaded_experts, hidden_dim, inter_dim);
+    const bool use_m128 = (nvf4_mode == 0) && (!use_swap_ab) && (m >= 3072);
+    const int tile_max = use_swap_ab
+        ? sm120_swap_ab_tile_max(m)
+        : (use_m128 ? SM120_TILE_MAX_LARGE : SM120_TILE_MAX);
+    if (use_m128) ensure_sm120_m128_smem_attr();
+
+    // Zero sub_out_f32 BEFORE W13 so W13's act_fp8 stays hot in 96 MiB L2 directly into W2!
+    cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    sm120_launch_group_routes(
+        moe_indices, experts, nullptr, group_ws, nullptr, d_cur,
+        m, topk, n_loaded_experts, tile_max, false, st);
+
+    const int max_tiles = max(1, sm120_ep_max_tiles(m, topk, n_loaded_experts, tile_max));
+    uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
+    uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
+    dim3 g1((inter_dim + 127) / 128, max_tiles);
+    if (use_m128) {
+        moe_prefill_w13_nvf4_outlier16_sm120_m128_kernel<true><<<
+            g1, 256, sizeof(Sm120PrefillOutlier16W13Smem128), st>>>(
+            a_fp4, a_sf_u43, a_outliers, experts, moe_weights, group_ws,
+            act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+    } else {
+        moe_prefill_w13_nvf4_outlier16_sm120_kernel<true><<<g1, 256, 0, st>>>(
+            a_fp4, a_sf_u43, a_outliers, experts, moe_weights, group_ws,
+            act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
     }
     return static_cast<int>(cudaGetLastError());
 #endif
