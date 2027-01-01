@@ -42,7 +42,7 @@ fn l1_compute_block_hashes(tokens: &[u32]) -> Vec<u64> {
 struct DpL1Entry {
     rank: usize,
     salt: Option<String>,
-    len: usize,
+    slot: usize,
     block_hashes: Vec<u64>,
 }
 
@@ -62,44 +62,32 @@ impl DpL1PrefixIndex {
         }
     }
 
-    pub(crate) fn register(&self, rank: usize, tokens: &[u32], salt: Option<&str>) {
-        if rank >= 16 || tokens.len() < L1_HASH_BLK {
+    pub(crate) fn register(&self, rank: usize, slot: usize, tokens: &[u32], salt: Option<&str>) {
+        if rank >= 16 {
             return;
         }
-        let block_hashes = l1_compute_block_hashes(tokens);
-        let Some(&last_h) = block_hashes.last() else {
-            return;
-        };
-        let mut entries = self.entries.write();
-        if entries.iter().any(|e| {
-            e.rank == rank
-                && e.len == tokens.len()
-                && e.salt.as_deref() == salt
-                && e.block_hashes.last() == Some(&last_h)
-        }) {
-            return;
-        }
-        entries.push(DpL1Entry {
+        // Keep one entry per live snapshot. Different tails or images can
+        // produce the same complete token blocks.
+        let entry = DpL1Entry {
             rank,
             salt: salt.map(str::to_owned),
-            len: tokens.len(),
-            block_hashes,
-        });
+            slot,
+            block_hashes: l1_compute_block_hashes(tokens),
+        };
+        self.entries.write().push(entry);
     }
 
-    pub(crate) fn unregister(&self, rank: usize, tokens: &[u32], salt: Option<&str>) {
-        if rank >= 16 || tokens.len() < L1_HASH_BLK {
-            return;
-        }
-        let first_h = l1_hash_block(L1_FNV_OFFSET, &tokens[..L1_HASH_BLK]);
+    pub(crate) fn unregister(&self, rank: usize, victim: usize, last: usize) {
         let mut entries = self.entries.write();
-        if let Some(pos) = entries.iter().position(|e| {
-            e.rank == rank
-                && e.len == tokens.len()
-                && e.salt.as_deref() == salt
-                && e.block_hashes.first() == Some(&first_h)
-        }) {
+        if let Some(pos) = entries.iter().position(|e| e.rank == rank && e.slot == victim) {
             entries.swap_remove(pos);
+        }
+        // Mirror the rank-local swap_remove, independently of the global
+        // index's own storage order. Both changes share the write lock.
+        if victim != last
+            && let Some(moved) = entries.iter_mut().find(|e| e.rank == rank && e.slot == last)
+        {
+            moved.slot = victim;
         }
     }
 
@@ -996,7 +984,12 @@ impl Gb300ModelRunner {
                 }
             }
             if let Some(ref idx) = self.dp_l1_index {
-                idx.register(self.ep_rank, &p.prefix_tokens, p.cache_salt.as_deref());
+                idx.register(
+                    self.ep_rank,
+                    self.prefix_cache.len(),
+                    &p.prefix_tokens,
+                    p.cache_salt.as_deref(),
+                );
             }
             self.prefix_cache.push(PrefixSnapshot {
                 prefix_tokens: p.prefix_tokens,
@@ -1069,11 +1062,7 @@ impl Gb300ModelRunner {
         };
         let evicted = self.prefix_cache.swap_remove(victim_idx);
         if let Some(ref idx) = self.dp_l1_index {
-            idx.unregister(
-                self.ep_rank,
-                &evicted.prefix_tokens,
-                evicted.cache_salt.as_deref(),
-            );
+            idx.unregister(self.ep_rank, victim_idx, self.prefix_cache.len());
         }
         if let Some(ref mut pool) = self.win_bounce {
             pool.recycle_blocks(evicted.window_blocks);
@@ -2369,6 +2358,7 @@ impl Gb300ModelRunner {
                                 if let Some(ref idx) = self.dp_l1_index {
                                     idx.register(
                                         self.ep_rank,
+                                        self.prefix_cache.len(),
                                         &payload.prefix_tokens,
                                         payload.cache_salt.as_deref(),
                                     );
@@ -4263,6 +4253,42 @@ mod tests {
     use crate::alined::alined_slice_mut;
     use crate::model::paged_kv::{KvPageTableCore, PageEnsureResult};
     use crate::prefix_policy::PrefixSnapshotKind;
+
+    #[test]
+    fn l1_owners_follow_the_evicted_slot_and_its_replacement() {
+        let index = super::DpL1PrefixIndex::new();
+        let a = [1; 193];
+        let mut b = a;
+        b[64] = 2;
+        let mut c = a;
+        c[128] = 3;
+        for (slot, branch) in [&a, &b, &c].into_iter().enumerate() {
+            index.register(1, slot, branch, None);
+        }
+        index.unregister(1, 1, 2);
+        assert_eq!(index.query_owners(&a, None)[1], 192);
+        assert_eq!(index.query_owners(&b, None)[1], 64);
+        assert_eq!(index.query_owners(&c, None)[1], 192);
+        // C moved into B's slot.
+        index.unregister(1, 1, 1);
+        assert_eq!(index.query_owners(&c, None)[1], 128);
+        assert_eq!(index.query_owners(&a, None)[1], 192);
+    }
+
+    #[test]
+    fn l1_owners_keep_a_live_sibling_with_identical_complete_blocks() {
+        let index = super::DpL1PrefixIndex::new();
+        let a = [1; 129];
+        let mut b = a;
+        b[128] = 2;
+        index.register(0, 0, &a, Some("tenant"));
+        index.register(0, 1, &b, Some("tenant"));
+        index.unregister(0, 0, 1);
+        assert_eq!(index.query_owners(&b, Some("tenant"))[0], 128);
+        assert_eq!(index.query_owners(&b, None)[0], 0);
+        index.unregister(0, 0, 0);
+        assert_eq!(index.query_owners(&b, Some("tenant"))[0], 0);
+    }
 
     fn text_snapshot(len: usize) -> PrefixSnapshot {
         PrefixSnapshot {
