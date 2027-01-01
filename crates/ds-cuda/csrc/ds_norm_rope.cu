@@ -13677,6 +13677,59 @@ extern "C" int ds_gather_rows_bf16(
         src_bf16, row_indices, dst_bf16, n_rows, dim));
 }
 
+// Wave 66A: Compact first `dst_stride` rows per stream from `[n_streams, src_stride, hidden_dim]`
+// into `[n_streams, dst_stride, hidden_dim]` via coalesced uint4 copies (PDL & CUDA-Graph safe).
+__global__ void __launch_bounds__(256, 4) compact_strided_rows_bf16_kernel(
+    const uint16_t* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int src_stride,
+    int dst_stride,
+    int hidden_dim) {
+    const int out_row = static_cast<int>(blockIdx.x);
+    const int s = out_row / dst_stride;
+    const int j = out_row - s * dst_stride;
+    const int in_row = s * src_stride + j;
+    const int tid = static_cast<int>(threadIdx.x);
+    ds_pdl_wait();
+
+    const uint16_t* src_p = src + static_cast<size_t>(in_row) * hidden_dim;
+    uint16_t* dst_p = dst + static_cast<size_t>(out_row) * hidden_dim;
+    const bool aligned_u4 = ((hidden_dim & 7) == 0)
+        && ((reinterpret_cast<uintptr_t>(src_p) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(dst_p) & 15u) == 0u);
+    if (aligned_u4) {
+        const int n8 = hidden_dim >> 3;
+        const uint4* src4 = reinterpret_cast<const uint4*>(src_p);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_p);
+        for (int i = tid; i < n8; i += 256) {
+            dst4[i] = __ldg(src4 + i);
+        }
+    } else {
+        for (int i = tid; i < hidden_dim; i += 256) {
+            dst_p[i] = __ldg(src_p + i);
+        }
+    }
+    ds_pdl_trigger();
+}
+
+extern "C" int ds_compact_strided_rows_bf16(
+    const uint16_t* src,
+    uint16_t* dst,
+    int n_streams,
+    int src_stride,
+    int dst_stride,
+    int hidden_dim,
+    ds_stream_t stream) {
+    if (n_streams <= 0 || dst_stride <= 0 || hidden_dim <= 0) return 0;
+    if (src == nullptr || dst == nullptr || src_stride < dst_stride) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int total_out_rows = n_streams * dst_stride;
+    return static_cast<int>(ds_launch_pdl(
+        compact_strided_rows_bf16_kernel, total_out_rows, 256, 0, static_cast<cudaStream_t>(stream),
+        src, dst, src_stride, dst_stride, hidden_dim));
+}
+
 extern "C" void ds_norm_rope_prealloc_current_dev() {
     (void)get_hc_partials();
     ensure_dspark_am_ws();

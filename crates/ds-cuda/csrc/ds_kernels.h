@@ -1666,6 +1666,11 @@ int ds_moe_unpack_nvfp4_outlier16_routes(
     int hidden_dim,
     int topk,
     ds_stream_t stream);
+int ds_moe_outlier16_prequant_to_bf16(
+    uint16_t* dst_bf16,
+    int m,
+    int hidden_dim,
+    ds_stream_t stream);
 int ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
     const DsMxfp4ExpertPtrs* experts,
     const int32_t* moe_indices,
@@ -2524,6 +2529,14 @@ int ds_gather_rows_bf16(
     int n_rows,
     int n_pad_rows,
     int dim,
+    ds_stream_t stream);
+int ds_compact_strided_rows_bf16(
+    const uint16_t* src,
+    uint16_t* dst,
+    int n_streams,
+    int src_stride,
+    int dst_stride,
+    int hidden_dim,
     ds_stream_t stream);
 
 // Certified-exact SM103 progressive Q8_0 coarse + exact BF16 refine LM head readout.

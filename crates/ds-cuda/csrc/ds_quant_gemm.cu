@@ -17512,6 +17512,52 @@ __global__ void __launch_bounds__(256, 4) moe_unpack_nvfp4_outlier16_routes_kern
     }
 }
 
+// Wave 66A: Reconstructs `[m, hidden_dim]` BF16 from unpacked internal Outlier-16
+// `(a_fp4, a_sf_u43, a_outliers)` so TP-sliced shared experts (`DSpark` `shared_w13`)
+// can run concurrently on `aux_stream` with zero extra VRAM.
+__global__ void __launch_bounds__(256, 4) moe_outlier16_prequant_to_bf16_kernel(
+    const uint8_t* __restrict__ a_fp4,
+    const uint8_t* __restrict__ a_sf_u43,
+    const DsOutlier16Row* __restrict__ a_outliers,
+    uint16_t* __restrict__ dst_bf16,
+    int m,
+    int hidden_dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= m) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int k_half = hidden_dim >> 1;
+    const int k_blks16 = hidden_dim >> 4;
+    const uint8_t* fp4_row = a_fp4 + static_cast<size_t>(row) * k_half;
+    const uint8_t* sf_row = a_sf_u43 + static_cast<size_t>(row) * k_blks16;
+    uint16_t* dst_row = dst_bf16 + static_cast<size_t>(row) * hidden_dim;
+
+    for (int blk = tid; blk < k_blks16; blk += 256) {
+        const float sf = ds_fp8_e4m3_to_f32(__ldg(sf_row + blk));
+        const uint2 q = __ldg(reinterpret_cast<const uint2*>(fp4_row) + blk);
+        uint4 out0, out1;
+        __nv_bfloat162* b0 = reinterpret_cast<__nv_bfloat162*>(&out0);
+        __nv_bfloat162* b1 = reinterpret_cast<__nv_bfloat162*>(&out1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 d0 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((q.x >> (j * 8)) & 0xFFu));
+            float2 d1 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((q.y >> (j * 8)) & 0xFFu));
+            b0[j] = __float22bfloat162_rn(make_float2(d0.x * sf, d0.y * sf));
+            b1[j] = __float22bfloat162_rn(make_float2(d1.x * sf, d1.y * sf));
+        }
+        *reinterpret_cast<uint4*>(dst_row + (blk << 4)) = out0;
+        *reinterpret_cast<uint4*>(dst_row + (blk << 4) + 8) = out1;
+    }
+    __syncthreads();
+    if (tid < 16) {
+        const DsOutlier16Row* orow = a_outliers + row;
+        const uint16_t val = __ldg(&orow->bf16_val[tid]);
+        const uint16_t col = __ldg(&orow->col_idx[tid]);
+        if ((val & 0x7FFFu) != 0u && static_cast<int>(col) < hidden_dim) {
+            dst_row[col] = val;
+        }
+    }
+}
+
 #ifndef DS_ENABLE_TCGEN05
 
 // Wave 62A / 63A: M_TILE=128 Outlier-16 Exact-MX W13 + SwiGLU -> block-16 NVFP4 (OUT_MXFP8=false)
@@ -18424,6 +18470,25 @@ int ds_moe_unpack_nvfp4_outlier16_routes(
     sm120_outlier16_prequant_ptrs(m, hidden_dim, a_fp4, a_sf_u43, a_outliers);
     moe_unpack_nvfp4_outlier16_routes_kernel<<<m, 256, 0, st>>>(
         packed_src, a_fp4, a_sf_u43, a_outliers, moe_indices_dst, moe_weights_dst, m, hidden_dim, topk);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_moe_outlier16_prequant_to_bf16(
+    uint16_t* dst_bf16,
+    int m,
+    int hidden_dim,
+    ds_stream_t stream) {
+    if (m <= 0) return 0;
+    if (dst_bf16 == nullptr || m > MAX_PREFILL_M || hidden_dim <= 0 || (hidden_dim & 127) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    uint8_t* a_fp4 = nullptr;
+    uint8_t* a_sf_u43 = nullptr;
+    DsOutlier16Row* a_outliers = nullptr;
+    sm120_outlier16_prequant_ptrs(m, hidden_dim, a_fp4, a_sf_u43, a_outliers);
+    moe_outlier16_prequant_to_bf16_kernel<<<m, 256, 0, st>>>(
+        a_fp4, a_sf_u43, a_outliers, dst_bf16, m, hidden_dim);
     return static_cast<int>(cudaGetLastError());
 }
 

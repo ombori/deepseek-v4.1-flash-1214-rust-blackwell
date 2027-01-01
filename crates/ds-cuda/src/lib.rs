@@ -2449,6 +2449,13 @@ pub mod ffi {
             topk: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 66A: reconstructs `[m, hidden_dim]` BF16 from internal unpacked Outlier-16 `(a_fp4, a_sf_u43, a_outliers)`.
+        pub fn ds_moe_outlier16_prequant_to_bf16(
+            dst_bf16: *mut u16,
+            m: i32,
+            hidden_dim: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 65A: Phase 1 with explicit `zero_out_f32` toggle (skips per-layer `cudaMemsetAsync` when RS zeroes `sub_out_f32` on read).
         pub fn ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
             experts: *const DsMxfp4ExpertPtrs,
@@ -3319,6 +3326,16 @@ pub mod ffi {
             n_rows: i32,
             n_pad_rows: i32,
             dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 66A: Vectorized `uint4` BF16 strided row compaction (`[n_streams, src_stride, hidden_dim]` -> `[n_streams, dst_stride, hidden_dim]`).
+        pub fn ds_compact_strided_rows_bf16(
+            src: *const u16,
+            dst: *mut u16,
+            n_streams: i32,
+            src_stride: i32,
+            dst_stride: i32,
+            hidden_dim: i32,
             stream: DsStream,
         ) -> i32;
         /// Pack native BF16 `lm_head` weights into certified-exact SM103 E2M1 coarse planes +

@@ -63,6 +63,17 @@ fn rs_zero_src_f32_enabled() -> bool {
     })
 }
 
+/// Wave 66B: Opt-in target backbone MXFP8 `lm_head` (`SAGE_TARGET_LM_HEAD_MXFP8=1|true`, default OFF,
+/// `0 MiB` extra VRAM — reuses the already-packed `ProgressiveLmHeadMxfp8` weight plane & workspace).
+#[inline]
+fn target_lm_head_mxfp8_env() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_TARGET_LM_HEAD_MXFP8")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 const DP_MAX_CACHED_GRAPHS: usize = 256;
 
 /// Sentinel flag in `DpGatherVocabChunk.row_off`: compute only the large-strip sharded `lm_head`
@@ -1940,6 +1951,30 @@ impl Gb300ModelRunner {
                                 d,
                                 s,
                             );
+                        }
+                    }
+                    if target_lm_head_mxfp8_env()
+                        && self.head_local_vocab.is_multiple_of(32)
+                        && let Some(ref prog) = self.progressive_lm_head
+                        && prog.w_mxfp8.len() >= self.head_local_vocab * ds41::HIDDEN_SIZE
+                    {
+                        for cur in [full_c, rem_c, gather_c] {
+                            if cur >= 32
+                                && cur <= dp.max_global_b
+                                && cur <= super::PROGRESSIVE_LM_HEAD_MAX_M
+                                && prog.ws_coarse_bf16.len() >= cur * self.head_local_vocab
+                            {
+                                let _ = ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    dp.h_norm_global.as_ptr(),
+                                    prog.w_mxfp8.as_ptr(),
+                                    prog.w_scale_swizzled.as_ptr(),
+                                    prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                                    count_i32(cur),
+                                    count_i32(self.head_local_vocab),
+                                    d,
+                                    s,
+                                );
+                            }
                         }
                     }
                 }
@@ -5561,6 +5596,89 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Wave 66B: Sharded target backbone `lm_head` GEMM (`[rows, HIDDEN_SIZE] -> [rows, lv]` f32).
+    ///
+    /// When `SAGE_TARGET_LM_HEAD_MXFP8=1` and the already-packed `ProgressiveLmHeadMxfp8` weight
+    /// plane & workspace fit (`32 <= rows <= PROGRESSIVE_LM_HEAD_MAX_M`, `lv == self.head_local_vocab`,
+    /// `(lv & 31) == 0`), executes `ds_cublaslt_mxfp8_gemm_bf16` into `prog.ws_coarse_bf16` followed
+    /// by `ds_bf16_to_f32` into `out_f32` (`0 MiB` extra VRAM). Otherwise falls back to exact BF16
+    /// `ds_cublaslt_bf16_gemm_f32`.
+    fn record_target_lm_head_gemm_f32(
+        &self,
+        h_bf16: *const u16,
+        out_f32: *mut f32,
+        rows: usize,
+        lv: usize,
+        stream: &CudaStream,
+        label: &str,
+    ) -> Result<()> {
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let s = stream.raw();
+        if target_lm_head_mxfp8_env()
+            && rows >= 32
+            && rows <= super::PROGRESSIVE_LM_HEAD_MAX_M
+            && lv == self.head_local_vocab
+            && lv.is_multiple_of(32)
+            && let Some(ref prog) = self.progressive_lm_head
+            && prog.ws_coarse_bf16.len() >= rows * lv
+            && prog.w_mxfp8.len() >= lv * ds41::HIDDEN_SIZE
+        {
+            check_cuda(
+                // SAFETY: `prog.w_mxfp8` & `prog.w_scale_swizzled` are packed in exact SM120/cuBLASLt
+                // MXFP8 layout for `[head_local_vocab, HIDDEN_SIZE]`, and `prog.ws_coarse_bf16` holds
+                // `>= rows * lv` BF16 elements (never live across target `lm_head` call sites, which
+                // execute sequentially on `stream` without overlapping DSpark draft).
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        h_bf16,
+                        prog.w_mxfp8.as_ptr(),
+                        prog.w_scale_swizzled.as_ptr(),
+                        prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                        count_i32(rows),
+                        count_i32(lv),
+                        d,
+                        s,
+                    )
+                },
+                label,
+            )?;
+            check_cuda(
+                // SAFETY: casts `[rows, lv]` BF16 logits from `prog.ws_coarse_bf16` into `out_f32`
+                // on `stream` immediately after the MXFP8 GEMM completes.
+                unsafe {
+                    ffi::ds_bf16_to_f32(
+                        prog.ws_coarse_bf16.as_ptr(),
+                        out_f32,
+                        count_i32(rows * lv),
+                        s,
+                    )
+                },
+                label,
+            )?;
+            return Ok(());
+        }
+        let head = self
+            .head_weight
+            .as_ref()
+            .with_context(|| format!("head_weight not loaded for {label}"))?;
+        check_cuda(
+            // SAFETY: caller guarantees `h_bf16` holds `>= rows * HIDDEN_SIZE` BF16 elements and
+            // `out_f32` holds `>= rows * lv` f32 elements on `stream`.
+            unsafe {
+                ffi::ds_cublaslt_bf16_gemm_f32(
+                    h_bf16,
+                    head.as_ptr(),
+                    out_f32,
+                    count_i32(rows),
+                    count_i32(lv),
+                    d,
+                    s,
+                )
+            },
+            label,
+        )
+    }
+
     /// Records the sharded Layer-39 `lm_head` + P2P winner selection on `stream` (100% CUDA-Graph safe!).
     ///
     /// - `LmHeadMode::ProgressiveMxfp8Greedy`: certified-exact SM120 MXFP8 coarse GEMM + 4 B/row BAR1
@@ -5631,19 +5749,14 @@ impl Gb300ModelRunner {
             let mut row_off = 0usize;
             while row_off < b_global {
                 let cur = (b_global - row_off).min(DP_LM_HEAD_CHUNK);
-                check_cuda(
-                    // SAFETY: `row_off + cur <= b_global <= dp.max_global_b`; `dp.local_logits` holds `>= cur` rows.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            dp.h_norm_global.as_ptr().add(row_off * ds41::HIDDEN_SIZE),
-                            head.as_ptr(),
-                            dp.local_logits.as_ptr().cast_mut(),
-                            count_i32(cur),
-                            count_i32(self.head_local_vocab),
-                            d,
-                            s,
-                        )
-                    },
+                // SAFETY: `row_off + cur <= b_global <= dp.max_global_b`.
+                let h_ptr = unsafe { dp.h_norm_global.as_ptr().add(row_off * ds41::HIDDEN_SIZE) };
+                self.record_target_lm_head_gemm_f32(
+                    h_ptr,
+                    dp.local_logits.as_ptr().cast_mut(),
+                    cur,
+                    self.head_local_vocab,
+                    stream,
                     "dp_lm_head_sharded",
                 )?;
                 if has_top_p {
@@ -8782,10 +8895,6 @@ impl Gb300ModelRunner {
             .dp_scratch
             .as_ref()
             .context("dp_scratch not allocated for sharded reject verify")?;
-        let head = self
-            .head_weight
-            .as_ref()
-            .context("head_weight not loaded for sharded reject verify")?;
         let d = ds41::HIDDEN_SIZE;
         let lv = self.head_local_vocab;
         let s = self.stream.raw();
@@ -8818,19 +8927,12 @@ impl Gb300ModelRunner {
         };
 
         // 2. Sharded target `lm_head` -> `dp.local_logits[0..n_target_rows, lv]`.
-        check_cuda(
-            // SAFETY: `dp.local_logits` holds `>= n_target_rows` rows of `[lv]` f32.
-            unsafe {
-                ffi::ds_cublaslt_bf16_gemm_f32(
-                    h_norm_ptr,
-                    head.as_ptr(),
-                    dp.local_logits.as_ptr().cast_mut(),
-                    count_i32(n_target_rows),
-                    count_i32(lv),
-                    count_i32(d),
-                    s,
-                )
-            },
+        self.record_target_lm_head_gemm_f32(
+            h_norm_ptr,
+            dp.local_logits.as_ptr().cast_mut(),
+            n_target_rows,
+            lv,
+            &self.stream,
             "dp_sharded_verify_lm_head",
         )?;
         // First time any verify GEMM shape hits cuBLASLt (target `lm_head`, recompute draft `lm_head`,
@@ -9150,10 +9252,6 @@ impl Gb300ModelRunner {
             .dp_scratch
             .as_ref()
             .context("dp_scratch not allocated for sharded reject verify pass1")?;
-        let head = self
-            .head_weight
-            .as_ref()
-            .context("head_weight not loaded for sharded reject verify pass1")?;
         let d = ds41::HIDDEN_SIZE;
         let lv = self.head_local_vocab;
         let s = self.stream.raw();
@@ -9186,19 +9284,12 @@ impl Gb300ModelRunner {
         };
 
         // 2. Sharded target `lm_head` -> `dp.local_logits[0..n_target_rows, lv]`.
-        check_cuda(
-            // SAFETY: `dp.local_logits` holds `>= n_target_rows` rows of `[lv]` f32.
-            unsafe {
-                ffi::ds_cublaslt_bf16_gemm_f32(
-                    h_norm_ptr,
-                    head.as_ptr(),
-                    dp.local_logits.as_ptr().cast_mut(),
-                    count_i32(n_target_rows),
-                    count_i32(lv),
-                    count_i32(d),
-                    s,
-                )
-            },
+        self.record_target_lm_head_gemm_f32(
+            h_norm_ptr,
+            dp.local_logits.as_ptr().cast_mut(),
+            n_target_rows,
+            lv,
+            &self.stream,
             "dp_sharded_verify_pass1_lm_head",
         )?;
 
@@ -9636,10 +9727,6 @@ impl Gb300ModelRunner {
             .dp_scratch
             .as_ref()
             .context("dp_scratch not allocated for dp_sample_emit_rows")?;
-        let head = self
-            .head_weight
-            .as_ref()
-            .context("head_weight not loaded for dp_sample_emit_rows")?;
         let d = ds41::HIDDEN_SIZE;
         let lv = self.head_local_vocab;
         let s = self.stream.raw();
@@ -9672,19 +9759,12 @@ impl Gb300ModelRunner {
         };
 
         // 2. Sharded `lm_head` ONLY on `n_rows` into `dp.local_logits[0..n_rows, lv]`.
-        check_cuda(
-            // SAFETY: `dp.local_logits` holds `>= n_rows` rows of `[lv]` f32.
-            unsafe {
-                ffi::ds_cublaslt_bf16_gemm_f32(
-                    h_norm_ptr,
-                    head.as_ptr(),
-                    dp.local_logits.as_ptr().cast_mut(),
-                    count_i32(n_rows),
-                    count_i32(lv),
-                    count_i32(d),
-                    s,
-                )
-            },
+        self.record_target_lm_head_gemm_f32(
+            h_norm_ptr,
+            dp.local_logits.as_ptr().cast_mut(),
+            n_rows,
+            lv,
+            &self.stream,
             "dp_sample_emit_lm_head",
         )?;
 
