@@ -6386,7 +6386,14 @@ impl Gb300ModelRunner {
                         .map(|&c| self.dspark_controller.calibrate_confidences(c))
                         .collect();
                     let d_us = total_u64(t0.elapsed().as_micros());
-                    let vl_base: Vec<usize> = max_extra.iter().map(|&me| 1 + me.min(k)).collect();
+                    let vl_raw: Vec<usize> = max_extra.iter().map(|&me| 1 + me.min(k)).collect();
+                    let vl_base = self.maybe_prune_dspark_vl_by_cum_q(
+                        items,
+                        &vl_raw,
+                        per_rank_cap,
+                        dp_ctx_b,
+                        d_us,
+                    );
 
                     let dp_sharded_prob_ready = self.ep_size > 1
                         && self.head_weight.is_some()
@@ -6504,6 +6511,7 @@ impl Gb300ModelRunner {
         let total_toks: usize = verify_lens.iter().sum();
 
         flight.set_subop(FlightSubop::DsparkVerify);
+        let dp_graphs_before = self.dp_scratch.as_ref().map_or(0, |d| d.graphs.len());
         let t1 = Instant::now();
         let pad_cid = self
             .engram_hasher
@@ -6812,7 +6820,9 @@ impl Gb300ModelRunner {
                     crate::nums::wide_f64(draft_us),
                 );
             }
-            if verify_us > 0 {
+            let captured_verify_graph =
+                self.dp_scratch.as_ref().map_or(0, |d| d.graphs.len()) > dp_graphs_before;
+            if verify_us > 0 && !captured_verify_graph {
                 let max_local_v = (0..self.ep_size.min(16))
                     .map(|owner| {
                         items

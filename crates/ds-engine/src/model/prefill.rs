@@ -6626,6 +6626,101 @@ impl Gb300ModelRunner {
         self.forward_real_dspark_decode_batch_with_chain(items, dspark_sync, |_, _, _, _| None)
     }
 
+    /// Wave 63B: Optionally prunes the lowest-`cum_q` draft tail tokens per DP rank to step down
+    /// one (or two) [`crate::dspark_control::DP_GRAPH_BUCKETS`] tiers when `SAGE_CUMQ_PRUNE=1`
+    /// and exact per-step draft probabilities `dsp.dp_prob_last_q_probs` are live from the
+    /// just-completed draft pass.
+    pub(super) fn maybe_prune_dspark_vl_by_cum_q(
+        &self,
+        items: &[DsparkBatchItem],
+        vl_base: &[usize],
+        per_rank_cap: usize,
+        dp_ctx_b: usize,
+        draft_us: u64,
+    ) -> Vec<usize> {
+        let nb = items.len();
+        if !crate::dspark_control::cumq_prune_env_enabled() || !self.dp_attn_enabled || nb < 2 {
+            return vl_base.to_vec();
+        }
+        let Some(dsp) = self.dspark.as_ref() else {
+            return vl_base.to_vec();
+        };
+        if !dsp.dp_prob_last_valid || dsp.dp_prob_last_q_probs.len() != nb {
+            return vl_base.to_vec();
+        }
+
+        let ep_n = self.ep_size.max(1);
+        let mut owners = Vec::with_capacity(nb);
+        let mut rank_sums = [0usize; 16];
+        let mut rank_cnts = [0usize; 16];
+        for (s, it) in items.iter().enumerate() {
+            let (owner, _) = self.dp_slot_owner(idx_usize(it.seq_slot));
+            owners.push(owner);
+            if owner < 16 {
+                rank_sums[owner] += vl_base[s];
+                rank_cnts[owner] += 1;
+            }
+        }
+        let max_rank_sum = rank_sums[..ep_n.min(16)].iter().copied().max().unwrap_or(0);
+        let max_rank_cnt = rank_cnts[..ep_n.min(16)].iter().copied().max().unwrap_or(0);
+        let cur_bucket = crate::dspark_control::dp_pad_local_b_shared(max_rank_sum, per_rank_cap);
+        let target_buckets = self.dspark_controller.cumq_candidate_lower_buckets(
+            cur_bucket,
+            max_rank_cnt,
+            dp_ctx_b,
+            ep_n,
+            crate::nums::wide_f64(draft_us),
+            2,
+        );
+        if target_buckets.is_empty() {
+            return vl_base.to_vec();
+        }
+
+        let base_params = crate::dspark_control::CumQPruneParams {
+            min_gain_ratio: crate::dspark_control::cumq_min_gain_env(),
+            max_drop_prob: crate::dspark_control::cumq_max_drop_prob_env(),
+            min_vl: 1,
+        };
+        let pruned = crate::dspark_control::prune_dspark_lens_by_cum_q(
+            &owners,
+            vl_base,
+            &dsp.dp_prob_last_q_probs,
+            ep_n,
+            cur_bucket,
+            &target_buckets,
+            base_params,
+        );
+        if pruned != vl_base {
+            return pruned;
+        }
+
+        // Optional one-shot timing probe on `SAGE_CUMQ_PROBE_STEP` so the 1-tier-down bucket gets
+        // an empirical GPU step-time measurement when unmeasured (still respecting `max_drop_prob`).
+        let probe_step = crate::dspark_control::cumq_probe_step_env();
+        if probe_step > 0
+            && self.dspark_controller.dp_cb_steps(dp_ctx_b) == probe_step
+            && target_buckets
+                .first()
+                .is_some_and(|&(b, _)| !self.dspark_controller.has_dp_step_bucket_sample(b, dp_ctx_b))
+        {
+            let probe_params = crate::dspark_control::CumQPruneParams {
+                min_gain_ratio: 0.96,
+                max_drop_prob: base_params.max_drop_prob,
+                min_vl: base_params.min_vl,
+            };
+            return crate::dspark_control::prune_dspark_lens_by_cum_q(
+                &owners,
+                vl_base,
+                &dsp.dp_prob_last_q_probs,
+                ep_n,
+                cur_bucket,
+                &target_buckets[..1],
+                probe_params,
+            );
+        }
+        pruned
+    }
+
     /// Track 40C batched multi-stream speculative decode (`B in 2..=1024` greedy, `2..=256`
     /// zero-gather sharded stochastic) with chained `DSpark-5 + SA-16 / FleetCorpusSa` continuations
     /// (`vlen <= 16`) and `ECHO` per-lane CUDA-Graph-bucket waterfill depth allocation.
@@ -6875,11 +6970,18 @@ impl Gb300ModelRunner {
                         .map(|&c| self.dspark_controller.calibrate_confidences(c))
                         .collect();
                     let d_us = total_u64(t0.elapsed().as_micros());
-                    let vl_base: Vec<usize> = if let Some(chosen_k) = dp_k_opt {
+                    let vl_raw: Vec<usize> = if let Some(chosen_k) = dp_k_opt {
                         max_extra.iter().map(|&me| 1 + me.min(chosen_k)).collect()
                     } else {
                         schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra)
                     };
+                    let vl_base = self.maybe_prune_dspark_vl_by_cum_q(
+                        items,
+                        &vl_raw,
+                        per_rank_cap,
+                        dp_ctx_b,
+                        d_us,
+                    );
 
                     // Track 40C: Chained `DSpark + SA-16 / FleetCorpusSa` continuation probe +
                     // `ECHO` per-lane CUDA-Graph-bucket waterfill (`allow_bucket_step_up = false`).
@@ -7023,6 +7125,7 @@ impl Gb300ModelRunner {
         let total_toks: usize = verify_lens.iter().sum();
 
         flight.set_subop(FlightSubop::DsparkVerify);
+        let dp_graphs_before = self.dp_scratch.as_ref().map_or(0, |d| d.graphs.len());
         let t1 = Instant::now();
         let pad_cid = self
             .engram_hasher
@@ -7337,7 +7440,9 @@ impl Gb300ModelRunner {
                     crate::nums::wide_f64(draft_us),
                 );
             }
-            if verify_us > 0 {
+            let captured_verify_graph =
+                self.dp_scratch.as_ref().map_or(0, |d| d.graphs.len()) > dp_graphs_before;
+            if verify_us > 0 && !captured_verify_graph {
                 let max_local_v = (0..self.ep_size.min(16))
                     .map(|owner| {
                         items

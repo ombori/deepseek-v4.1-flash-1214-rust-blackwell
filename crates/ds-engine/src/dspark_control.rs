@@ -203,6 +203,60 @@ pub fn copy_draft_max_k_env() -> usize {
     })
 }
 
+/// Reads the `SAGE_CUMQ_PRUNE` environment toggle once (Wave 63B bucket-aware exact `cum_q`
+/// speculative pruning; opt-in default `false` for clean A/B benchmarking, `1`/`true` enables).
+#[must_use]
+pub fn cumq_prune_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_CUMQ_PRUNE").is_ok_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// Reads the `SAGE_CUMQ_MIN_GAIN` environment override once (default `1.01`, requiring at least
+/// `+1%` expected TPS improvement to step down a [`DP_GRAPH_BUCKETS`] tier, clamped to `[1.0, 2.0]`).
+#[must_use]
+pub fn cumq_min_gain_env() -> f32 {
+    static MIN_GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MIN_GAIN.get_or_init(|| {
+        std::env::var("SAGE_CUMQ_MIN_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(1.01, |v| v.clamp(1.0, 2.0))
+    })
+}
+
+/// Reads the `SAGE_CUMQ_MAX_DROP_PROB` environment override once (default `0.65`, hard-capping
+/// the cumulative draft probability `cum_q[s][j]` of any trimmed draft token to `[0.0, 1.0]`).
+#[must_use]
+pub fn cumq_max_drop_prob_env() -> f32 {
+    static MAX_DROP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MAX_DROP.get_or_init(|| {
+        std::env::var("SAGE_CUMQ_MAX_DROP_PROB")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.65, |v| v.clamp(0.0, 1.0))
+    })
+}
+
+/// Reads the `SAGE_CUMQ_PROBE_STEP` environment override once (default `2`; `0` disables the
+/// one-shot lower-bucket timing probe when the 1-tier-down bucket has not been measured yet).
+#[must_use]
+pub fn cumq_probe_step_env() -> u64 {
+    static PROBE_STEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PROBE_STEP.get_or_init(|| {
+        std::env::var("SAGE_CUMQ_PROBE_STEP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+    })
+}
+
 /// Equal confidence bins across `[0.0, 1.0]`.
 const CONF_BINS: usize = 8;
 
@@ -1205,12 +1259,13 @@ impl DsparkController {
             let b = size_f64(local_b.max(1));
             let bw_floor = if ep_n <= 1 { 8_200.0 } else { 9_000.0 };
             let low_slope = 120.0 * b.min(16.0);
-            // Wave 44A + 56A: Calibrated against live 4x RTX PRO 6000 Max-Q measurements
+            // Wave 44A + 56A + 63B: Calibrated against live 4x RTX PRO 6000 Max-Q measurements
             // (`51.5 ms -> 57.8 ms` for `local_b 96 -> 128`, ~195 us/tok) for `b <= 128`, and
-            // compute-saturated MXFP4 TC slope (~100 us/tok) above `128` where expert weights are
-            // fully amortized so `C = 512..1024` cold-start does not wrongly lock to `K = 0`.
+            // compute-saturated W4A4/MXFP4 TC slope (`55 + 30 = 85 us/tok`, matching `48 ms @ 256`
+            // -> `110 ms @ 1024` = `81 us/tok` real slope) above `128` where expert weights are
+            // fully amortized.
             let high_slope =
-                200.0 * (b - 16.0).clamp(0.0, 112.0) + 100.0 * (b - 128.0).max(0.0);
+                200.0 * (b - 16.0).clamp(0.0, 112.0) + 55.0 * (b - 128.0).max(0.0);
             let ctx_per_tok = match cb {
                 0 => 30.0,
                 1 => 120.0,
@@ -1225,7 +1280,16 @@ impl DsparkController {
             } else {
                 0.0
             };
-            bw_floor + low_slope + high_slope + ctx_per_tok * b + wide_cliff
+            // Wave 63B: Multi-GPU DP super-batch crosses the 1-wave -> 2-wave strip-attention
+            // cliff at `local_b > 1024` (`attn_strip_cap.min(1024)`), adding an extra strip
+            // attention + AG wave (~16 ms measured on 4x RTX PRO 6000: 110 ms at 1024 vs 165 ms
+            // at 1536). Pricing the cliff prevents K=5 (1536) from starving K=3 (1024, 1-wave).
+            let two_wave_cliff = if ep_n >= 2 && local_b > 1024 {
+                16_000.0
+            } else {
+                0.0
+            };
+            bw_floor + low_slope + high_slope + ctx_per_tok * b + wide_cliff + two_wave_cliff
         };
         let raw_est = analytic(padded_local_b);
         // Wave 44A / Wave 46C: Anchor unmeasured buckets to the nearest measured bucket in the
@@ -1252,6 +1316,78 @@ impl DsparkController {
             return (raw_est * scale).max(1.0);
         }
         raw_est
+    }
+
+    /// Returns `true` when `(padded_local_b, ctx_bucket)` already has at least one empirical
+    /// DP-Attention verify step duration sample.
+    #[must_use]
+    pub fn has_dp_step_bucket_sample(&self, padded_local_b: usize, ctx_bucket: usize) -> bool {
+        let cb = ctx_bucket.min(2);
+        let b_idx = dp_bucket_idx(padded_local_b);
+        self.dp_step_bucket_us[cb][b_idx].median().is_some()
+    }
+
+    /// Returns the number of DP adaptive decision steps observed in `ctx_bucket` (`0..=2`).
+    #[inline]
+    #[must_use]
+    pub const fn dp_cb_steps(&self, ctx_bucket: usize) -> u64 {
+        let cb = if ctx_bucket > 2 { 2 } else { ctx_bucket };
+        self.dp_cb_steps[cb]
+    }
+
+    /// Builds up to `max_tiers` lower [`DP_GRAPH_BUCKETS`] candidate targets
+    /// `(bucket_b, step_time_ratio)` sorted descending below `cur_bucket` for Wave 63B `cum_q`
+    /// speculative pruning, where `step_time_ratio = (target_verify_us + draft_us) / (cur_verify_us + draft_us)`.
+    ///
+    /// Uses live measured `dp_step_bucket_us` medians when available and calibrated analytical
+    /// ratios from [`Self::estimated_dp_step_us`] otherwise.
+    #[must_use]
+    pub fn cumq_candidate_lower_buckets(
+        &self,
+        cur_bucket: usize,
+        min_rank_tokens: usize,
+        ctx_bucket: usize,
+        ep_n: usize,
+        draft_us: f64,
+        max_tiers: usize,
+    ) -> Vec<(usize, f32)> {
+        if cur_bucket <= 1 || max_tiers == 0 {
+            return Vec::new();
+        }
+        let cb = ctx_bucket.min(2);
+        let cur_idx = dp_bucket_idx(cur_bucket);
+        let cur_verify_us = self.estimated_dp_step_us(cur_bucket, cb, ep_n);
+        let d_us = if draft_us.is_finite() && draft_us > 0.0 {
+            draft_us
+        } else {
+            0.0
+        };
+        let cur_total_us = (cur_verify_us + d_us).max(1.0);
+
+        let mut out = Vec::with_capacity(max_tiers);
+        for step in 1..=max_tiers {
+            if cur_idx < step {
+                break;
+            }
+            let cand_b = DP_GRAPH_BUCKETS[cur_idx - step];
+            if cand_b >= cur_bucket {
+                continue;
+            }
+            if cand_b < min_rank_tokens {
+                break;
+            }
+            let mut cand_verify_us = self.estimated_dp_step_us(cand_b, cb, ep_n);
+            if !self.has_dp_step_bucket_sample(cand_b, cb) {
+                // Conservative unmeasured heterogeneous `by_k` LM-head split margin (~400 us);
+                // once `cand_b` is timed, the measured median already includes real `by_k` cost.
+                cand_verify_us += 400.0;
+            }
+            let ratio_f64 = ((cand_verify_us + d_us) / cur_total_us).clamp(0.05, 1.0);
+            if ratio_f64 < 0.999 {
+                out.push((cand_b, prob_f32(ratio_f64)));
+            }
+        }
+        out
     }
 
     /// Estimated DP-Attention batched `DSpark` draft duration (microseconds) for
@@ -1511,6 +1647,41 @@ impl DsparkController {
                     .is_none()
                 {
                     return k_narrow;
+                }
+            }
+        }
+        // Wave 63B: Whenever a high-concurrency DP batch (`max_rank_cnt * (max_legal_k + 1) > 1024`)
+        // has already measured its current choice (`chosen_pad`) but has NEVER measured the
+        // single-wave strip-attention ceiling `k_1w` (`local_b <= 1024`, e.g., C=1024 K=3 -> `1024`),
+        // probe `k_1w` ONCE immediately (works even when C=64/256 ran earlier in the same `cb`!).
+        if ep_n >= 2 && chosen_k > 0 {
+            let max_pad =
+                dp_pad_local_b_shared(max_rank_cnt.saturating_mul(max_legal_k + 1), local_cap);
+            let chosen_pad =
+                dp_pad_local_b_shared(max_rank_cnt.saturating_mul(chosen_k + 1), local_cap);
+            if max_pad > 1024
+                && self.dp_step_bucket_us[cb][dp_bucket_idx(chosen_pad)]
+                    .median()
+                    .is_some()
+                && let Some(k_1w) = CANDIDATES.iter().copied().rev().find(|&c| {
+                    c >= 1
+                        && is_legal(c)
+                        && dp_pad_local_b_shared(
+                            max_rank_cnt.saturating_mul(c + 1),
+                            local_cap,
+                        ) <= 1024
+                })
+            {
+                let b_pad_1w = dp_pad_local_b_shared(
+                    max_rank_cnt.saturating_mul(k_1w + 1),
+                    local_cap,
+                );
+                if k_1w != chosen_k
+                    && self.dp_step_bucket_us[cb][dp_bucket_idx(b_pad_1w)]
+                        .median()
+                        .is_none()
+                {
+                    return k_1w;
                 }
             }
         }
@@ -2728,6 +2899,195 @@ pub fn allocate_echo_waterfill_lens(
     }
 
     vlens
+}
+
+/// Tuning parameters for Wave 63B bucket-aware exact `cum_q` speculative pruning
+/// ([`prune_dspark_lens_by_cum_q`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CumQPruneParams {
+    /// Minimum relative expected-TPS improvement (`rem_expected_toks / step_time_ratio` vs
+    /// `base_expected_toks`) required to step down to a lower [`DP_GRAPH_BUCKETS`] tier
+    /// (default `1.01`, i.e., `+1%`).
+    pub min_gain_ratio: f32,
+    /// Hard upper bound on the cumulative draft probability `cum_q[s][j]` of any pruned draft
+    /// token (default `0.65`), preventing high-confidence draft tokens from ever being trimmed.
+    pub max_drop_prob: f32,
+    /// Minimum verify length preserved per stream (`1` allows trimming to `k_s = 0` plain verify;
+    /// `2` retains at least one draft token per stream).
+    pub min_vl: usize,
+}
+
+impl Default for CumQPruneParams {
+    fn default() -> Self {
+        Self {
+            min_gain_ratio: 1.01,
+            max_drop_prob: 0.65,
+            min_vl: 1,
+        }
+    }
+}
+
+/// Evaluates one candidate lower bucket `target_b` against `rank_sums` and pre-sorted per-rank
+/// `(cum_q, stream_idx, draft_depth)` candidate lists. Returns `Some(lost_expected_toks)` when
+/// every over-budget rank can reach `<= target_b` without dropping any token above `max_drop_prob`
+/// and at least one rank is trimmed, else `None`.
+fn eval_cumq_target_bucket(
+    rank_sums: &[usize],
+    rank_candidates: &[Vec<(f64, usize, usize)>],
+    target_b: usize,
+    max_drop_prob: f64,
+) -> Option<f64> {
+    let mut any_trimmed = false;
+    let mut lost_toks = 0.0f64;
+
+    for (r, &r_sum) in rank_sums.iter().enumerate() {
+        if r_sum <= target_b {
+            continue;
+        }
+        let need_trim = r_sum - target_b;
+        let cands = &rank_candidates[r];
+        if need_trim > cands.len() || cands[need_trim - 1].0 > max_drop_prob + 1e-9 {
+            return None;
+        }
+        for &(cq, _, _) in &cands[..need_trim] {
+            lost_toks += cq;
+        }
+        any_trimmed = true;
+    }
+
+    any_trimmed.then_some(lost_toks)
+}
+
+/// Wave 63B: Bucket-aware exact `cum_q` speculative pruning (`100%` mathematically lossless).
+///
+/// For each stream `s` owned by DP rank `owners[s]` with base verify length `base_vl[s] = 1 + dk_s`
+/// and exact per-step draft probabilities `q_probs[s][0..dk_s]`, computes the monotonically
+/// non-increasing cumulative draft survival probabilities `cum_q[s][j] = prod_{i <= j} q_probs[s][i]`.
+/// Because `cum_q[s][j]` is non-increasing in `j`, sorting each rank's trimmable tokens ascending
+/// by `(cum_q, reverse depth, stream_idx)` yields the mathematically exact minimum-expected-token-loss
+/// tail trim for every candidate lower bucket `(target_b, step_time_ratio)` in `O(C * K log(C * K))`.
+///
+/// Picks the candidate bucket maximizing `expected_committed_tokens / step_time_ratio` subject to
+/// `params.min_gain_ratio`, `params.max_drop_prob`, and `params.min_vl`, or returns `base_vl`
+/// unchanged if keeping `cur_bucket` wins.
+#[must_use]
+pub fn prune_dspark_lens_by_cum_q(
+    owners: &[usize],
+    base_vl: &[usize],
+    q_probs: &[[f32; DSPARK_MAX_K]],
+    ep_size: usize,
+    cur_bucket: usize,
+    target_buckets: &[(usize, f32)],
+    params: CumQPruneParams,
+) -> Vec<usize> {
+    let nb = base_vl.len();
+    if nb == 0
+        || owners.len() != nb
+        || q_probs.len() != nb
+        || target_buckets.is_empty()
+        || cur_bucket == 0
+    {
+        return base_vl.to_vec();
+    }
+
+    let eff_ep = ep_size.max(1);
+    let max_owner = owners.iter().copied().max().unwrap_or(0);
+    let num_ranks = eff_ep.max(max_owner.saturating_add(1));
+    let min_vl = params.min_vl.max(1);
+    let min_gain = f64::from(if params.min_gain_ratio.is_finite() {
+        params.min_gain_ratio
+    } else {
+        1.01
+    })
+    .clamp(0.5, 2.0);
+    let max_drop_prob = f64::from(if params.max_drop_prob.is_finite() {
+        params.max_drop_prob
+    } else {
+        0.65
+    })
+    .clamp(0.0, 1.0);
+
+    let mut rank_sums = vec![0usize; num_ranks];
+    let mut rank_candidates: Vec<Vec<(f64, usize, usize)>> = vec![Vec::new(); num_ranks];
+    let mut base_expected_toks = 0.0f64;
+
+    for s in 0..nb {
+        let r = owners[s];
+        let vl_s = base_vl[s].max(1);
+        rank_sums[r] += vl_s;
+        let dk_s = vl_s.saturating_sub(1).min(DSPARK_MAX_K);
+        base_expected_toks += 1.0;
+
+        let mut cum = 1.0f64;
+        for (j, &q_raw) in q_probs[s].iter().enumerate().take(dk_s) {
+            let q_j = if q_raw.is_finite() {
+                f64::from(q_raw).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            cum *= q_j;
+            base_expected_toks += cum;
+            // Dropping depth `j` (and all `j' > j`) leaves `1 + j` verify tokens for stream `s`.
+            if j + 1 >= min_vl {
+                rank_candidates[r].push((cum, s, j));
+            }
+        }
+    }
+
+    for cands in &mut rank_candidates {
+        // Ascending by `cum_q`, tie-breaking deeper draft positions first so any prefix `0..need_trim`
+        // strictly drops contiguous tails per stream.
+        cands.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+    }
+
+    let base_score = base_expected_toks;
+    let mut best_target: Option<(usize, f64)> = None;
+
+    for &(target_b, ratio_f32) in target_buckets {
+        if target_b == 0 || target_b >= cur_bucket {
+            continue;
+        }
+        let ratio = f64::from(ratio_f32);
+        if !ratio.is_finite() || ratio <= 0.0 || ratio >= 1.0 {
+            continue;
+        }
+        let Some(lost_toks) =
+            eval_cumq_target_bucket(&rank_sums, &rank_candidates, target_b, max_drop_prob)
+        else {
+            continue;
+        };
+
+        let rem_expected_toks = (base_expected_toks - lost_toks).max(0.0);
+        let cand_score = rem_expected_toks / ratio;
+        let beats_base = if (min_gain - 1.0).abs() <= 1e-9 {
+            cand_score > base_score + 1e-12
+        } else {
+            cand_score >= base_score * min_gain
+        };
+        if beats_base && best_target.is_none_or(|(_, best_s)| cand_score > best_s + 1e-12) {
+            best_target = Some((target_b, cand_score));
+        }
+    }
+
+    let Some((chosen_target_b, _)) = best_target else {
+        return base_vl.to_vec();
+    };
+
+    let mut out = base_vl.to_vec();
+    for (r, &r_sum) in rank_sums.iter().enumerate() {
+        if r_sum <= chosen_target_b {
+            continue;
+        }
+        let need_trim = r_sum - chosen_target_b;
+        for &(_, s_idx, _) in &rank_candidates[r][..need_trim] {
+            out[s_idx] = out[s_idx].saturating_sub(1).max(1);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4301,6 +4661,315 @@ mod tests {
         assert_eq!(
             k_4096_meas, 1,
             "Wave 60A measured C=4096 with single-pass block=1 draft must lock K=1, got {k_4096_meas}"
+        );
+    }
+
+    #[test]
+    fn wave63b_cumq_prune_c1024_bimodal_steps_down_and_skips_high_conf() {
+        let ep_size = 4usize;
+        let per_rank = 256usize;
+        let nb = ep_size * per_rank;
+        let owners: Vec<usize> = (0..nb).map(|i| i / per_rank).collect();
+        let base_vl = vec![6usize; nb]; // K=5 -> local_b = 1536
+        let targets = [(1280usize, 0.85f32), (1024usize, 0.69f32)];
+        let params = CumQPruneParams::default();
+
+        // 1. Bimodal coding: 176 high-conf streams/rank (q=0.95) + 80 low-conf streams/rank.
+        let mut q_bimodal = vec![[0.95f32; DSPARK_MAX_K]; nb];
+        for r in 0..ep_size {
+            for i in 176..per_rank {
+                let s = r * per_rank + i;
+                q_bimodal[s] = [
+                    0.40, 0.35, 0.30, 0.25, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ];
+            }
+        }
+        let pruned = prune_dspark_lens_by_cum_q(
+            &owners, &base_vl, &q_bimodal, ep_size, 1536, &targets, params,
+        );
+        for r in 0..ep_size {
+            let r_sum: usize = (0..per_rank).map(|i| pruned[r * per_rank + i]).sum();
+            assert_eq!(
+                r_sum, 1280,
+                "C=1024 bimodal coding rank {r} should step down 1536 -> 1280, got {r_sum}"
+            );
+            for i in 0..176 {
+                assert_eq!(
+                    pruned[r * per_rank + i], 6,
+                    "high-confidence stream {i} on rank {r} must stay untouched at vl=6"
+                );
+            }
+            let low_trimmed = (176..per_rank)
+                .filter(|&i| pruned[r * per_rank + i] < 6)
+                .count();
+            assert!(
+                low_trimmed > 0,
+                "low-confidence streams on rank {r} must absorb the 256-token trim"
+            );
+        }
+
+        // 2. Uniform high-confidence coding (all q = 0.95 -> cum_q[4] = 0.774 > max_drop_prob 0.65):
+        //    pruning MUST be skipped completely.
+        let q_high = vec![[0.95f32; DSPARK_MAX_K]; nb];
+        let unpruned = prune_dspark_lens_by_cum_q(
+            &owners, &base_vl, &q_high, ep_size, 1536, &targets, params,
+        );
+        assert_eq!(
+            unpruned, base_vl,
+            "all-high-confidence C=1024 batch must skip pruning and keep 1536"
+        );
+    }
+
+    #[test]
+    fn wave63b_cumq_prune_c256_and_c64_k7_step_down() {
+        let params = CumQPruneParams::default();
+
+        // C=256, K=7 -> local_b = 64 * 8 = 512 -> steps down to 384.
+        let ep_size = 4usize;
+        let per_rank_256 = 64usize;
+        let nb_256 = ep_size * per_rank_256;
+        let owners_256: Vec<usize> = (0..nb_256).map(|i| i % ep_size).collect();
+        let base_256 = vec![8usize; nb_256];
+        let mut q_256 = vec![[0.93f32; DSPARK_MAX_K]; nb_256];
+        for (s, qp) in q_256.iter_mut().enumerate() {
+            if (s / ep_size) >= 36 {
+                *qp = [
+                    0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.15, 0.0, 0.0, 0.0, 0.0,
+                ];
+            }
+        }
+        let pruned_256 = prune_dspark_lens_by_cum_q(
+            &owners_256,
+            &base_256,
+            &q_256,
+            ep_size,
+            512,
+            &[(384, 0.82), (256, 0.66)],
+            params,
+        );
+        for r in 0..ep_size {
+            let r_sum: usize = (0..nb_256)
+                .filter(|&s| owners_256[s] == r)
+                .map(|s| pruned_256[s])
+                .sum();
+            assert_eq!(
+                r_sum, 384,
+                "C=256 K=7 rank {r} should step down 512 -> 384, got {r_sum}"
+            );
+        }
+
+        // C=64, K=7 -> local_b = 16 * 8 = 128 -> steps down 1 tier to 96 (11 high-conf streams
+        // protected at vl=8, 5 branching streams absorb the 32-token trim).
+        let per_rank_64 = 16usize;
+        let nb_64 = ep_size * per_rank_64;
+        let owners_64: Vec<usize> = (0..nb_64).map(|i| i / per_rank_64).collect();
+        let base_64 = vec![8usize; nb_64];
+        let mut q_64 = vec![[0.96f32; DSPARK_MAX_K]; nb_64];
+        for r in 0..ep_size {
+            for i in 11..per_rank_64 {
+                q_64[r * per_rank_64 + i] = [
+                    0.42, 0.38, 0.32, 0.28, 0.22, 0.18, 0.15, 0.0, 0.0, 0.0, 0.0,
+                ];
+            }
+        }
+        let pruned_64 = prune_dspark_lens_by_cum_q(
+            &owners_64,
+            &base_64,
+            &q_64,
+            ep_size,
+            128,
+            &[(96, 0.81), (64, 0.65)],
+            params,
+        );
+        for r in 0..ep_size {
+            let r_sum: usize = (0..per_rank_64).map(|i| pruned_64[r * per_rank_64 + i]).sum();
+            assert_eq!(
+                r_sum, 96,
+                "C=64 K=7 rank {r} should step down 128 -> 96, got {r_sum}"
+            );
+        }
+
+        // 2-tier step-down: when a large low-confidence tail makes 2 tiers down (`64`, ratio 0.60)
+        // strictly beat 1 tier down (`96`, ratio 0.81), the optimizer selects `64`.
+        let mut q_64_low = vec![[0.96f32; DSPARK_MAX_K]; nb_64];
+        for r in 0..ep_size {
+            for i in 6..per_rank_64 {
+                q_64_low[r * per_rank_64 + i] = [
+                    0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.0, 0.0, 0.0, 0.0,
+                ];
+            }
+        }
+        let pruned_64_2tier = prune_dspark_lens_by_cum_q(
+            &owners_64,
+            &base_64,
+            &q_64_low,
+            ep_size,
+            128,
+            &[(96, 0.81), (64, 0.60)],
+            params,
+        );
+        for r in 0..ep_size {
+            let r_sum: usize = (0..per_rank_64)
+                .map(|i| pruned_64_2tier[r * per_rank_64 + i])
+                .sum();
+            assert_eq!(
+                r_sum, 64,
+                "C=64 K=7 with 10/16 low-conf streams should step down 2 tiers 128 -> 64, got {r_sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave63b_cumq_prune_monotonicity_guards_and_candidate_ratios() {
+        // 1. Strict monotonicity, asymmetric ranks, and min_vl=2 / max_drop_prob guards.
+        // Rank 0: 4 streams, base_vl = [6, 6, 6, 1] -> sum = 19, cur_bucket = 24, target = 16 (need 3).
+        // Rank 1: 2 streams, base_vl = [6, 6] -> sum = 12 (already <= 16, must stay untouched!).
+        let owners = [0, 0, 0, 0, 1, 1];
+        let base_vl = [6, 6, 6, 1, 6, 6];
+        let q_probs = [
+            [0.95, 0.95, 0.95, 0.95, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // s0: highest conf
+            [0.50, 0.50, 0.50, 0.50, 0.50, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // s1: medium conf
+            [0.30, 0.30, 0.30, 0.30, 0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // s2: lowest conf
+            [0.10, 0.10, 0.10, 0.10, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // s3: vl=1 (no drafts)
+            [0.10, 0.10, 0.10, 0.10, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // s4 (rank 1)
+            [0.10, 0.10, 0.10, 0.10, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // s5 (rank 1)
+        ];
+        let pruned_min2 = prune_dspark_lens_by_cum_q(
+            &owners,
+            &base_vl,
+            &q_probs,
+            2,
+            24,
+            &[(16, 0.80)],
+            CumQPruneParams {
+                min_gain_ratio: 1.01,
+                max_drop_prob: 0.65,
+                min_vl: 2,
+            },
+        );
+        // Rank 0 smallest cum_q tokens (with min_vl=2, so j>=1):
+        // s2: j=4 (0.00243), j=3 (0.0081), j=2 (0.027), j=1 (0.09);
+        // s1: j=4 (0.03125), j=3 (0.0625)...
+        // Top 3 smallest are s2[4], s2[3], s2[2] -> s2 drops from 6 to 3!
+        assert_eq!(
+            pruned_min2,
+            vec![6, 6, 3, 1, 6, 6],
+            "must trim strictly lowest cum_q tokens on rank 0, keep vl=1 untouched, and leave under-budget rank 1 untouched"
+        );
+        assert!(
+            pruned_min2[0] >= pruned_min2[1] && pruned_min2[1] >= pruned_min2[2],
+            "pruned lengths must be monotonic in stream confidence"
+        );
+
+        // Tight max_drop_prob = 0.01 blocks the 3rd trim (s2[2] has cum_q = 0.027 > 0.01).
+        let blocked = prune_dspark_lens_by_cum_q(
+            &owners,
+            &base_vl,
+            &q_probs,
+            2,
+            24,
+            &[(16, 0.80)],
+            CumQPruneParams {
+                min_gain_ratio: 1.01,
+                max_drop_prob: 0.01,
+                min_vl: 2,
+            },
+        );
+        assert_eq!(
+            blocked, base_vl,
+            "max_drop_prob guard must block trimming when the need_trim-th token exceeds threshold"
+        );
+
+        // min_vl = 2 feasibility guard: requesting target_b = 4 on rank 0 (min possible = 2+2+2+1 = 7)
+        // must fail cleanly and return base_vl.
+        let infeasible = prune_dspark_lens_by_cum_q(
+            &owners,
+            &base_vl,
+            &q_probs,
+            2,
+            24,
+            &[(4, 0.40)],
+            CumQPruneParams {
+                min_gain_ratio: 1.01,
+                max_drop_prob: 1.0,
+                min_vl: 2,
+            },
+        );
+        assert_eq!(
+            infeasible, base_vl,
+            "infeasible target below min_vl sum must leave base_vl unchanged"
+        );
+
+        // 2. Controller candidate lower-bucket pricing (analytic fallback + live measured medians).
+        let mut ctrl = DsparkController::new();
+        let analytic_cands = ctrl.cumq_candidate_lower_buckets(1536, 256, 0, 4, 6_000.0, 2);
+        assert_eq!(
+            analytic_cands.len(), 2,
+            "1536 with min_rank_tokens=256 should propose 1280 and 1024"
+        );
+        assert_eq!(analytic_cands[0].0, 1280, "1 tier below 1536 must be 1280");
+        assert_eq!(analytic_cands[1].0, 1024, "2 tiers below 1536 must be 1024");
+        assert!(
+            analytic_cands[1].1 < analytic_cands[0].1 && analytic_cands[0].1 < 1.0,
+            "lower bucket step time ratios must be strictly decreasing and < 1.0"
+        );
+
+        for _ in 0..3 {
+            ctrl.observe_dp_step_bucket(1536, 0, 154_000.0);
+            ctrl.observe_dp_step_bucket(1280, 0, 124_000.0);
+            ctrl.observe_dp_step_bucket(1024, 0, 94_000.0);
+        }
+        let meas_cands = ctrl.cumq_candidate_lower_buckets(1536, 256, 0, 4, 6_000.0, 2);
+        // (124_000 + 6_000) / (154_000 + 6_000) = 130 / 160 = 0.8125
+        // (94_000 + 6_000) / (154_000 + 6_000) = 100 / 160 = 0.625
+        assert!(
+            (meas_cands[0].1 - 0.8125).abs() < 1e-4,
+            "measured 1280 ratio should be 0.8125, got {}",
+            meas_cands[0].1
+        );
+        assert!(
+            (meas_cands[1].1 - 0.625).abs() < 1e-4,
+            "measured 1024 ratio should be 0.625, got {}",
+            meas_cands[1].1
+        );
+    }
+
+    #[test]
+    fn wave63b_single_wave_cliff_probe_selects_k3_at_c1024() {
+        let mut ctrl = DsparkController::new();
+        // Step 1: cold start probes K=5 (local_b=1536, 2-wave).
+        let k1 = ctrl.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(k1, 5, "step 1 cold start at C=1024 must probe K=5, got {k1}");
+        // Observe real 4x RTX PRO 6000 Max-Q silicon measurements for K=5 (1536 -> 165 ms)
+        // and realistic coding acceptance (avg_tok ~3.8 at K=5, ~3.0 at K=3).
+        ctrl.observe_dp_step_bucket(1536, 0, 165_000.0);
+        ctrl.observe_dp_draft_bucket(1280, 16_000.0);
+        for _ in 0..4 {
+            ctrl.observe_dp_batch_acceptance(5, &[0, 2, 3, 4, 5, 5], true);
+        }
+        // Step 2: `early_single_wave_probe` probes K=3 (local_b=1024, 1-wave) because 1024 is unmeasured!
+        let k2 = ctrl.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k2, 3,
+            "step 2 must probe single-wave boundary K=3 (local_b=1024), got {k2}"
+        );
+        // Observe real silicon 1-wave times (768 -> 95 ms, 1024 -> 110 ms) vs 2-wave (1536 -> 165 ms).
+        for _ in 0..3 {
+            ctrl.observe_dp_step_bucket(768, 0, 95_000.0);
+            ctrl.observe_dp_step_bucket(1024, 0, 110_000.0);
+            ctrl.observe_dp_step_bucket(1536, 0, 165_000.0);
+        }
+        // Step 3+: controller must automatically lock single-wave K=3 over 2-wave K=5!
+        let k3 = ctrl.choose_dp_adaptive_dspark_k_capped(
+            1024, 256, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k3, 3,
+            "with real 110ms (1-wave) vs 165ms (2-wave) cliff, C=1024 must auto-select K=3, got {k3}"
         );
     }
 }
