@@ -156,6 +156,46 @@ impl PrefixSnapshot {
     }
 }
 
+/// Selected L1 prefix snapshot metadata kept across L2/L3 promotion checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct L1PrefixSelection {
+    idx: Option<usize>,
+    len: usize,
+    exact: bool,
+    enc_replay: bool,
+}
+
+impl L1PrefixSelection {
+    const fn clear(&mut self) {
+        self.idx = None;
+        self.len = 0;
+        self.exact = false;
+        self.enc_replay = false;
+    }
+}
+
+/// Evicts L1 snapshots until every paged KV source has `need_pages[src]` free pages.
+///
+/// Clears `selection` on the first successful eviction because `evict_one_prefix_snapshot`
+/// mutates `prefix_cache` with `swap_remove`, which can remove or relocate the saved index.
+fn make_promotion_room<C>(
+    ctx: &mut C,
+    need_pages: &[usize],
+    selection: &mut L1PrefixSelection,
+    free_pages: impl Fn(&C, usize) -> usize,
+    mut evict_one: impl FnMut(&mut C) -> bool,
+) -> bool {
+    for (src, &need) in need_pages.iter().enumerate() {
+        while free_pages(ctx, src) < need {
+            if !evict_one(ctx) {
+                return false;
+            }
+            selection.clear();
+        }
+    }
+    true
+}
+
 /// Return the original L1 slot, restore length, exact hit and encoder replay flags.
 fn select_l1_prefix(
     snapshots: &[PrefixSnapshot],
@@ -2272,18 +2312,27 @@ impl Gb300ModelRunner {
                             bctx.restored_snaps.clear();
                         }
                         // Ensure every paged KV source has enough free pages (evicting L1/L2 snapshots in lockstep).
-                        let mut has_room = true;
-                        for src in 0..self.scratch.paged_kv.len().min(4) {
-                            while self.scratch.paged_kv[src].core.free_pages() < need_pages[src] {
-                                if !self.evict_one_prefix_snapshot() {
-                                    has_room = false;
-                                    break;
-                                }
-                            }
-                            if !has_room {
-                                break;
-                            }
-                        }
+                        // Any eviction uses `swap_remove` and may remove or relocate `best_idx`, so
+                        // invalidate the saved L1 selection immediately; successful promotion overwrites
+                        // it below, while a failed promotion misses cleanly instead of reading a stale slot.
+                        let mut l1_sel = L1PrefixSelection {
+                            idx: best_idx,
+                            len: best_len,
+                            exact: best_exact,
+                            enc_replay: best_enc_replay,
+                        };
+                        let n_kv = self.scratch.paged_kv.len().min(4);
+                        let has_room = make_promotion_room(
+                            self,
+                            &need_pages[..n_kv],
+                            &mut l1_sel,
+                            |runner, src| runner.scratch.paged_kv[src].core.free_pages(),
+                            Self::evict_one_prefix_snapshot,
+                        );
+                        best_idx = l1_sel.idx;
+                        best_len = l1_sel.len;
+                        best_exact = l1_sel.exact;
+                        best_enc_replay = l1_sel.enc_replay;
                         if has_room {
                             let mut kv_pages: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
                             let mut comp_ptrs = [0usize; 4];
@@ -4247,8 +4296,8 @@ impl Gb300ModelRunner {
 #[cfg(test)]
 mod tests {
     use super::{
-        PrefixSnapshot, PrefixView, UnpackedPrefixBounce, select_l1_prefix,
-        unpack_prefix_bounce_snapshot,
+        L1PrefixSelection, PrefixSnapshot, PrefixView, UnpackedPrefixBounce, make_promotion_room,
+        select_l1_prefix, unpack_prefix_bounce_snapshot,
     };
     use crate::alined::alined_slice_mut;
     use crate::model::paged_kv::{KvPageTableCore, PageEnsureResult};
@@ -4288,6 +4337,146 @@ mod tests {
         assert_eq!(index.query_owners(&b, None)[0], 0);
         index.unregister(0, 0, 0);
         assert_eq!(index.query_owners(&b, Some("tenant"))[0], 0);
+    }
+
+    #[test]
+    fn promotion_eviction_invalidates_stale_l1_selection_across_tenants_and_oob() {
+        struct MockState {
+            snaps: Vec<PrefixSnapshot>,
+            free: [usize; 4],
+            victim_queue: Vec<usize>,
+        }
+
+        let prompt = PrefixView {
+            tokens: &[1; 193],
+            images: &[],
+            salt: Some("tenant-a"),
+        };
+
+        // Case 1: evicting the matched slot swaps a different tenant's snapshot into `best_idx`.
+        // Case 2: evicting slot 0 moves the last-slot match, leaving `best_idx` out of bounds.
+        for (match_slot, victim_slot) in [(0usize, 0usize), (2usize, 0usize)] {
+            let mut snaps = Vec::from([128, 128, 128].map(text_snapshot));
+            for (i, snap) in snaps.iter_mut().enumerate() {
+                snap.cache_salt = Some(if i == match_slot {
+                    "tenant-a".into()
+                } else {
+                    "tenant-b".into()
+                });
+            }
+            let (idx, len, exact, enc_replay) = select_l1_prefix(&snaps, prompt);
+            assert_eq!(idx, Some(match_slot));
+            let mut sel = L1PrefixSelection {
+                idx,
+                len,
+                exact,
+                enc_replay,
+            };
+            let mut state = MockState {
+                snaps,
+                free: [1, 4, 4, 4],
+                victim_queue: vec![victim_slot],
+            };
+            let has_room = make_promotion_room(
+                &mut state,
+                &[2, 2, 2, 2],
+                &mut sel,
+                |s, src| s.free[src],
+                |s| {
+                    let Some(v) = s.victim_queue.pop() else {
+                        return false;
+                    };
+                    let _ = s.snaps.swap_remove(v);
+                    s.free[0] += 1;
+                    true
+                },
+            );
+            assert!(has_room);
+            assert_eq!(
+                sel,
+                L1PrefixSelection {
+                    idx: None,
+                    len: 0,
+                    exact: false,
+                    enc_replay: false,
+                },
+                "eviction must clear saved L1 selection so failed promotion cannot restore a wrong-salt or OOB slot"
+            );
+        }
+    }
+
+    #[test]
+    fn promotion_room_clears_selection_on_partial_eviction_and_keeps_when_unmutated() {
+        struct MockState {
+            snaps: Vec<PrefixSnapshot>,
+            free: [usize; 4],
+            victim_queue: Vec<usize>,
+        }
+
+        let prompt = PrefixView {
+            tokens: &[1; 193],
+            images: &[],
+            salt: Some("tenant-a"),
+        };
+
+        // Failed room acquisition after an eviction must still leave selection cleared.
+        let mut snaps = Vec::from([128, 128].map(text_snapshot));
+        snaps[0].cache_salt = Some("tenant-a".into());
+        snaps[1].cache_salt = Some("tenant-b".into());
+        let (idx, len, exact, enc_replay) = select_l1_prefix(&snaps, prompt);
+        let mut sel = L1PrefixSelection {
+            idx,
+            len,
+            exact,
+            enc_replay,
+        };
+        let mut state = MockState {
+            snaps,
+            free: [0, 4, 4, 4],
+            victim_queue: vec![0],
+        };
+        let has_room = make_promotion_room(
+            &mut state,
+            &[4, 2, 2, 2],
+            &mut sel,
+            |s, src| s.free[src],
+            |s| {
+                let Some(v) = s.victim_queue.pop() else {
+                    return false;
+                };
+                let _ = s.snaps.swap_remove(v);
+                s.free[0] += 1;
+                true
+            },
+        );
+        assert!(!has_room);
+        assert_eq!(sel.idx, None);
+
+        // No eviction needed -> original L1 hit stays intact if upload later fails.
+        let mut snaps = Vec::from([128, 128].map(text_snapshot));
+        snaps[1].cache_salt = Some("tenant-a".into());
+        let (idx, len, exact, enc_replay) = select_l1_prefix(&snaps, prompt);
+        let original = L1PrefixSelection {
+            idx,
+            len,
+            exact,
+            enc_replay,
+        };
+        let mut sel = original;
+        let mut state = MockState {
+            snaps,
+            free: [4, 4, 4, 4],
+            victim_queue: vec![],
+        };
+        let has_room = make_promotion_room(
+            &mut state,
+            &[2, 2, 2, 2],
+            &mut sel,
+            |s, src| s.free[src],
+            |_| unreachable!("no eviction needed when free >= need"),
+        );
+        assert!(has_room);
+        assert_eq!(sel, original);
     }
 
     fn text_snapshot(len: usize) -> PrefixSnapshot {
