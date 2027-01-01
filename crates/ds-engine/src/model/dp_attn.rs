@@ -234,6 +234,9 @@ pub(crate) struct DpDsparkDraftBatchCmd {
     pub has_top_p: bool,
     /// Wave 34.5/56A: Starting stream offset inside `dp_prob_draft_h_final` for multi-chunk drafts.
     pub draft_stream_off: usize,
+    /// Wave 60A: Row stride per stream persisted into `dp_prob_draft_h_final` (`== block_size`
+    /// whenever `total_slots * block_size <= h_final_cap_rows`, else `k_steps`).
+    pub saved_k_stride: usize,
     /// Wave 34.5: Per-stream temperatures `[nb_global]` when `is_prob` (empty for greedy).
     pub temperatures: Vec<f32>,
     /// Wave 36B: Per-stream `top_p` cutoffs `[nb_global]` when `is_prob && has_top_p` (empty otherwise).
@@ -265,8 +268,11 @@ pub(super) struct DpProbVerifyStream {
 pub(crate) struct DpShardedRejectVerifyCmd {
     pub n_streams: usize,
     pub k_steps: usize,
-    /// Draft block stride (`5` or `7`) inside `dp_prob_draft_h_final` / `dp_prob_draft_local_logits`.
+    /// Draft block stride (`1`, `3`, `5`, `7`, `9`, or `11`) inside `dp_prob_draft_local_logits`.
     pub draft_block_size: usize,
+    /// Wave 60A: Row stride per stream persisted inside `dp_prob_draft_h_final`
+    /// (`== draft_block_size` whenever `total_slots * draft_block_size <= h_final_cap_rows`, else `k_steps`).
+    pub draft_saved_k_stride: usize,
     /// Track 40C/Wave 56A: Row stride per stream in `draft_local_logits` (`draft_block_size` on the
     /// direct `C <= 64` fast path, `max_dk` on the Wave 56A recompute path, or `0` for pure `SA-16`).
     pub draft_k_stride: usize,
@@ -7300,6 +7306,13 @@ impl Gb300ModelRunner {
             .as_ref()
             .and_then(|d| d.dp_prob_draft_local_logits.as_ref())
             .map_or(0, |buf| buf.len() / self.head_local_vocab.max(1));
+        let draft_saved_k_stride = if draft_block_size == 0 {
+            0
+        } else {
+            self.dspark.as_ref().map_or(draft_block_size, |d| {
+                d.dp_prob_last_saved_k_stride.clamp(1, draft_block_size)
+            })
+        };
 
         // Track 40C: Single `by_k[0..=15]` partition handles pure `DSpark`, chained `DSpark + SA-16`,
         // pure point-mass `SA-16` (`dspark_k_limit == 0`), and `vlen == 1` peers via per-stream `dspark_k_limits`.
@@ -7486,7 +7499,7 @@ impl Gb300ModelRunner {
                         if dk == 0 {
                             out.extend(std::iter::repeat_n(u32::MAX, draft_k_stride));
                         } else {
-                            let base = st.draft_slot * draft_block_size;
+                            let base = st.draft_slot * draft_saved_k_stride;
                             for step in 0..draft_k_stride {
                                 let tok = if step < dk {
                                     all_prev.get(base + step).copied().unwrap_or(u32::MAX)
@@ -7549,6 +7562,7 @@ impl Gb300ModelRunner {
                     n_streams: chunk_s,
                     k_steps,
                     draft_block_size,
+                    draft_saved_k_stride,
                     draft_k_stride,
                     recompute_draft_logits,
                     target_contig_base,
@@ -7600,6 +7614,7 @@ impl Gb300ModelRunner {
         let n_streams = cmd.n_streams;
         let k_steps = cmd.k_steps;
         let draft_block = cmd.draft_block_size.max(1);
+        let draft_saved_stride = cmd.draft_saved_k_stride.max(1);
         let draft_k_stride = cmd.draft_k_stride;
         let stride_t = k_steps + 1;
         let n_target_rows = n_streams * stride_t;
@@ -7730,11 +7745,11 @@ impl Gb300ModelRunner {
                     .context("dp_prob_draft_local_logits not allocated")?;
 
                 let draft_h_ptr = if let Some(base_slot) = cmd.draft_contig_slot
-                    && draft_k_stride == draft_block
+                    && draft_k_stride == draft_saved_stride
                 {
-                    // Zero-copy directly from `dp_prob_draft_h_final` when contiguous at full block stride!
-                    // SAFETY: `(base_slot + n_streams) * draft_block <= dp_prob_max_streams * DSPARK_MAX_DP_BATCH_K`.
-                    unsafe { h_final_buf.as_ptr().add(base_slot * draft_block * d) }
+                    // Zero-copy directly from `dp_prob_draft_h_final` when contiguous at saved stride!
+                    // SAFETY: `(base_slot + n_streams) * draft_saved_stride <= h_final_buf.len() / d`.
+                    unsafe { h_final_buf.as_ptr().add(base_slot * draft_saved_stride * d) }
                 } else {
                     let stream_h_bytes = draft_k_stride * d * std::mem::size_of::<u16>();
                     for i in 0..n_streams {
@@ -7748,8 +7763,8 @@ impl Gb300ModelRunner {
                         }
                         // SAFETY: `(i + 1) * draft_k_stride <= n_draft_rows <= dp.max_global_b`.
                         let dst_p = unsafe { dp.sub_out.as_ptr().cast_mut().add(i * draft_k_stride * d) };
-                        // SAFETY: `dslot * draft_block + draft_k_stride <= dp_prob_max_streams * DSPARK_MAX_DP_BATCH_K`.
-                        let src_p = unsafe { h_final_buf.as_ptr().add(dslot * draft_block * d) };
+                        // SAFETY: `dslot * draft_saved_stride + draft_k_stride <= h_final_buf.len() / d`.
+                        let src_p = unsafe { h_final_buf.as_ptr().add(dslot * draft_saved_stride * d) };
                         check_cuda(
                             // SAFETY: disjoint GDDR7 `dp_prob_draft_h_final` -> `dp.sub_out` D2D copy
                             // (stream `s` already finished reading `dp.sub_out` in step 2 target `lm_head`).

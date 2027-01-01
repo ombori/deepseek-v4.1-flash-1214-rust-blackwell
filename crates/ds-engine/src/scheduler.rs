@@ -502,10 +502,25 @@ fn can_defer_plain_decode_seq(seq: &ActiveSeq, tok: u32) -> bool {
         && !seq.tx.is_disconnected()
 }
 
-/// Choose the DP-Attention batched `DSpark` draft depth `k` (`7` for low-C `nb <= 32`, `5` up to
-/// `C=1024` under Wave 58A `dp_max_global_b = 8192 / local_step_cap = 2048`, stepping down to `3`
-/// on tight legacy `4096 / 1024` scratch budgets so `C * (k + 1) <= scratch_max_batch` and
-/// per-rank tokens `<= local_step_cap`).
+/// Maximum batched `DSpark` stream count enabled by the scheduler (`SAGE_DSPARK_MAX_STREAMS`,
+/// default `1024` so `C = 2,048..4,096` stays on the zero-overhead SSE-overlapped plain decode
+/// path at `24k+ DEC` on prose; set `=2048` or `=4096` to opt into `K=3 / K=1` superbatch
+/// speculation on high-acceptance coding swarms, clamped to `DSPARK_MAX_BATCH_STREAMS = 4096`).
+#[inline]
+fn dspark_max_streams_env() -> usize {
+    static MAX_S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_S.get_or_init(|| {
+        std::env::var("SAGE_DSPARK_MAX_STREAMS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(1024, |v| v.clamp(1, crate::model::DSPARK_MAX_BATCH_STREAMS))
+    })
+}
+
+/// Choose the DP-Attention batched `DSpark` draft depth `k` (`7` up to `C=512`, `5` up to
+/// `C=1024`, `3` up to `C=2048`, and `1` up to `C=4096` under Wave 58A/60A `dp_max_global_b = 8192 /
+/// local_step_cap = 2048`, stepping down cleanly on tight legacy `4096 / 1024` scratch budgets so
+/// `C * (k + 1) <= scratch_max_batch` and per-rank tokens `<= local_step_cap`).
 #[inline]
 fn choose_dp_batched_dspark_k(
     nb: usize,
@@ -522,7 +537,7 @@ fn choose_dp_batched_dspark_k(
     if max_rank_cnt > rank_stream_cap {
         return None;
     }
-    if nb <= 32
+    if nb <= 512
         && crate::dspark_control::dspark_max_k_env() >= 7
         && nb.saturating_mul(8) <= scratch_max_batch
         && max_rank_cnt <= local_step_cap / 8
@@ -532,6 +547,8 @@ fn choose_dp_batched_dspark_k(
         Some(5)
     } else if nb.saturating_mul(4) <= scratch_max_batch && max_rank_cnt <= local_step_cap / 4 {
         Some(3)
+    } else if nb.saturating_mul(2) <= scratch_max_batch && max_rank_cnt <= local_step_cap / 2 {
+        Some(1)
     } else {
         None
     }
@@ -3940,7 +3957,7 @@ impl EngineHandle {
                                             ep_n,
                                             r.local_step_cap(),
                                             r.scratch_max_batch(),
-                                            crate::model::DSPARK_MAX_BATCH_STREAMS,
+                                            dspark_max_streams_env(),
                                         )
                                     } else if spec.len()
                                         <= crate::model::DSPARK_MAX_PROB_BATCH_STREAMS
@@ -8136,15 +8153,17 @@ mod tests {
     #[test]
     fn dp_batched_dspark_k_scales_to_1024_streams_with_k5_to_k3_stepdown() {
         // Legacy 4-GPU DP=4 (`local_step_cap = 1024`, `scratch_max_batch = 4096`, `max_streams = 1024`).
+        // Wave 60A unlocks `K = 7` up to `C = 512` whenever `nb * 8 <= scratch_max_batch` and
+        // `max_rank_cnt <= local_step_cap / 8`.
         assert_eq!(
             choose_dp_batched_dspark_k(256, 64, 4, 1024, 4096, 1024),
-            Some(5),
-            "C=256 uses full k=5"
+            Some(7),
+            "Wave 60A: C=256 unlocks k=7 (256 * 8 = 2048 <= 4096, 64 <= 128)"
         );
         assert_eq!(
             choose_dp_batched_dspark_k(512, 128, 4, 1024, 4096, 1024),
-            Some(5),
-            "C=512 uses full k=5 (512 * 6 = 3072 <= 4096)"
+            Some(7),
+            "Wave 60A: C=512 unlocks k=7 (512 * 8 = 4096 <= 4096, 128 <= 128)"
         );
         assert_eq!(
             choose_dp_batched_dspark_k(682, 170, 4, 1024, 4096, 1024),
@@ -8172,13 +8191,65 @@ mod tests {
             Some(3),
             "rank imbalance between local/6 and local/4 steps down to k=3"
         );
-        // Wave 58A Super-Batch 4-GPU DP=4 (`local_step_cap = 2048`, `scratch_max_batch = 8192`):
-        // C=1024 unlocks full K=5 (`1024 * 6 = 6144 <= 8192`, `256 <= 2048 / 6 = 341`)!
+        // Wave 58A/60A Super-Batch 4-GPU DP=4 (`local_step_cap = 2048`, `scratch_max_batch = 8192`,
+        // `max_streams = 4096`): C=512 -> K=7, C=1024 -> K=5, C=2048 -> K=3, C=4096 -> K=1!
         assert_eq!(
-            choose_dp_batched_dspark_k(1024, 256, 4, 2048, 8192, 1024),
+            choose_dp_batched_dspark_k(512, 128, 4, 2048, 8192, 4096),
+            Some(7),
+            "Wave 60A: C=512 with Super-Batch 2048/8192 unlocks K=7"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(1024, 256, 4, 2048, 8192, 4096),
             Some(5),
             "Wave 58A: C=1024 with scratch_max_batch=8192 and local_step_cap=2048 must select Some(5)"
         );
+        assert_eq!(
+            choose_dp_batched_dspark_k(2048, 512, 4, 2048, 8192, 4096),
+            Some(3),
+            "Wave 60A: C=2048 with scratch_max_batch=8192 and local_step_cap=2048 must select Some(3)"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(4096, 1024, 4, 2048, 8192, 4096),
+            Some(1),
+            "Wave 60A: C=4096 with scratch_max_batch=8192 and local_step_cap=2048 must select Some(1)"
+        );
+        assert_eq!(
+            choose_dp_batched_dspark_k(4097, 1025, 4, 2048, 8192, 4096),
+            None,
+            "C=4097 exceeds 4096 stream cap"
+        );
+        // Verify `plan_decode_batch_with_prob_cap` keeps C=2048 and C=4096 stochastic+top_p in Batched DSpark!
+        for (c, state) in [
+            (2048usize, PldDecodeState::NonGreedy),
+            (2048, PldDecodeState::NonGreedyTopP),
+            (4096, PldDecodeState::NonGreedy),
+            (4096, PldDecodeState::NonGreedyTopP),
+        ] {
+            let cands: Vec<DecodeCandidate> = (0..c)
+                .map(|i| DecodeCandidate {
+                    active_idx: i,
+                    seq_slot: i,
+                    constraint_mode: DecodeConstraintMode::Unconstrained,
+                    bounds_ok: true,
+                    can_ride_vlen1: false,
+                    dspark_sync: DsparkAvailability::Ready,
+                    pld_state: state,
+                })
+                .collect();
+            let plan = plan_decode_batch_with_prob_cap(
+                &cands,
+                8192,
+                DsparkAvailability::Ready,
+                crate::model::DSPARK_MAX_DP_PROB_BATCH_STREAMS,
+            );
+            assert_eq!(
+                plan.speculative_mode,
+                Some(UnconstrainedSpecMode::Batched),
+                "Wave 60A: C={c} {state:?} must enter Batched DSpark"
+            );
+            assert_eq!(plan.speculative_indices.len(), c);
+            assert!(plan.plain_slots.is_empty());
+        }
     }
 
     #[test]

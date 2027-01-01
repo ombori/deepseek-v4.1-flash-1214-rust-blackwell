@@ -7331,7 +7331,7 @@ impl Gb300ModelRunner {
                 );
             }
             if draft_us > 0 && chosen_k > 0 {
-                let draft_block = super::dspark::dspark_block_for_k(chosen_k);
+                let draft_block = crate::dspark_control::dspark_dp_block_for_k(nb, chosen_k);
                 self.dspark_controller.observe_dp_draft_bucket(
                     max_rank_cnt.saturating_mul(draft_block),
                     crate::nums::wide_f64(draft_us),

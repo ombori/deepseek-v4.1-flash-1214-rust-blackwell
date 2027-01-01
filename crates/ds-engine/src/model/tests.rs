@@ -1449,7 +1449,7 @@
 
     #[test]
     fn wave56a_dp_prob_dspark_1024_streams_saves_vram_over_legacy_256() {
-        assert_eq!(DSPARK_MAX_DP_PROB_BATCH_STREAMS, 1024);
+        assert_eq!(DSPARK_MAX_DP_PROB_BATCH_STREAMS, 4096);
         assert_eq!(DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS, 128);
         assert_eq!(DSPARK_DP_CHUNK_MAX_STREAMS, 256);
 
@@ -1458,9 +1458,9 @@
         assert_eq!(max_local_vocab, 32_384);
 
         let k = crate::dspark_control::DSPARK_MAX_DP_BATCH_K;
+        assert_eq!(DSPARK_DP_PROB_H_FINAL_MAX_ROWS, 1024 * k);
         let legacy_256_bytes = 256 * k * max_local_vocab * std::mem::size_of::<f32>();
-        let new_h_final_bytes = DSPARK_MAX_DP_PROB_BATCH_STREAMS
-            * k
+        let new_h_final_bytes = DSPARK_DP_PROB_H_FINAL_MAX_ROWS
             * ds41::HIDDEN_SIZE
             * std::mem::size_of::<u16>();
         let new_logits_scratch_bytes = DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS
@@ -1469,12 +1469,12 @@
             * std::mem::size_of::<f32>();
         let new_total_bytes = new_h_final_bytes + new_logits_scratch_bytes;
 
-        assert_eq!(new_h_final_bytes, 73_400_320, "1024 * 7 * 5120 BF16 = 70.00 MiB");
+        assert_eq!(new_h_final_bytes, 73_400_320, "7,168 * 5120 BF16 = 70.00 MiB (0 extra VRAM at 4096 streams!)");
         assert_eq!(new_logits_scratch_bytes, 116_064_256, "128 * 7 * 32384 F32 = 110.69 MiB");
         assert_eq!(legacy_256_bytes, 232_128_512, "legacy 256 * 7 * 32384 F32 = 221.38 MiB");
         assert!(
             legacy_256_bytes - new_total_bytes >= 40 * 1024 * 1024,
-            "Wave 57B must still save >= 40 MiB/GPU vs legacy 256-stream while raising stochastic concurrency 4x (saved {} bytes)",
+            "Wave 57B/60A must still save >= 40 MiB/GPU vs legacy 256-stream while scaling stochastic concurrency 16x (saved {} bytes)",
             legacy_256_bytes - new_total_bytes
         );
         // Single-stream C=1 with max K=11 fits inside both the 128-stream logits scratch and h_final.
@@ -1482,6 +1482,77 @@
             DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS * k >= crate::dspark_control::DSPARK_MAX_K,
             "128 * 7 = 896 rows comfortably holds C=1 K=11"
         );
+    }
+
+    #[test]
+    fn wave60a_4096_dspark_h_final_slab_zero_extra_vram_and_block_tag_collision_free() {
+        // 1. Fixed 7,168-row `dp_prob_draft_h_final` slab (70.00 MiB/GPU, 0 B extra VRAM) fits EVERY
+        //    legal Super-Batch `(C, K)` regime up to C = 4,096 (`C * (K + 1) <= 8,192`)!
+        assert_eq!(DSPARK_MAX_BATCH_STREAMS, 4096);
+        assert_eq!(DSPARK_MAX_DP_PROB_BATCH_STREAMS, 4096);
+        assert_eq!(DSPARK_DP_PROB_H_FINAL_MAX_ROWS, 7_168);
+        for (c, k, expected_rows) in [
+            (512usize, 7usize, 3_584usize),
+            (1024, 7, 7_168),
+            (1024, 5, 5_120),
+            (1365, 5, 6_825),
+            (2048, 3, 6_144),
+            (2730, 2, 5_460),
+            (4096, 1, 4_096),
+        ] {
+            assert_eq!(c * k, expected_rows);
+            assert!(
+                c * k <= DSPARK_DP_PROB_H_FINAL_MAX_ROWS,
+                "C={c}, K={k} ({} rows) must fit inside fixed 7,168-row h_final slab",
+                c * k
+            );
+        }
+
+        // 2. `dspark_markov_topk_pairs` stays bounded to 1,024 rows (2.0 MiB/GPU, 1 lm_head chunk),
+        //    NEVER scaling with `DSPARK_MAX_BATCH_TOKENS = 45,056`!
+        let topk_rows = DSPARK_MAX_LOCAL_BATCH_TOKENS.max(1024);
+        assert_eq!(topk_rows, 1024);
+        assert_eq!(
+            topk_rows * DSPARK_MARKOV_TOPK * std::mem::size_of::<u64>(),
+            2 * 1024 * 1024,
+            "dspark_markov_topk_pairs must stay fixed at 2.0 MiB/GPU"
+        );
+
+        // 3. Exhaustive collision-freedom check for `dspark_block_tag_bits(block)` across ALL legal
+        //    `(ks, block, has_top_p, is_prob)` combinations (including truncated blocks 1 and 3!).
+        let legal_ks_blocks: &[(usize, usize)] = &[
+            (1, 1),
+            (1, 3),
+            (1, 5),
+            (2, 3),
+            (2, 5),
+            (3, 3),
+            (3, 5),
+            (4, 5),
+            (5, 5),
+            (6, 7),
+            (7, 7),
+            (8, 9),
+            (9, 9),
+            (10, 11),
+            (11, 11),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for &(ks, block) in legal_ks_blocks {
+            for has_top_p in [false, true] {
+                for is_prob in [false, true] {
+                    let tag = u8::try_from(ks & 0x0F).unwrap()
+                        | dspark::dspark_block_tag_bits(block)
+                        | if has_top_p { 0x40 } else { 0 }
+                        | if is_prob { 0x80 } else { 0 };
+                    assert!(
+                        seen.insert(tag),
+                        "gkey_tag collision (0x{tag:02x}) for ks={ks} block={block} has_top_p={has_top_p} is_prob={is_prob}"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen.len(), legal_ks_blocks.len() * 4);
     }
 
     #[test]

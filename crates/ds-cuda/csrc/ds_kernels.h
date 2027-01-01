@@ -1586,6 +1586,62 @@ int ds_moe_prefill_wht16_nvfp4_forward(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream);
+// Wave 59 Moonshot A: Outlier-Split Native W4A4 MoE (NVFP4 x Exact Untouched MXFP4 + Top-16 BF16 Residual)
+typedef struct {
+    uint16_t col_idx[16];
+    uint16_t bf16_val[16];
+} DsOutlier16Row;
+int ds_bf16_to_nvfp4_outlier16_sm120(
+    const uint16_t* a_bf16,
+    uint8_t* dst_nvfp4,
+    uint8_t* dst_ue4m3,
+    DsOutlier16Row* dst_outliers,
+    int m,
+    int k,
+    ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_w13_sm120(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sf_u43,
+    const DsOutlier16Row* a_outliers,
+    const DsMxfp4ExpertPtrs* experts,
+    const float* moe_weights,
+    const int32_t* group_ws,
+    uint8_t* out_act_fp4,
+    uint8_t* out_act_sf_u43,
+    int max_tiles,
+    int topk,
+    int inter_dim,
+    int k,
+    float swiglu_limit,
+    ds_stream_t stream);
+int ds_moe_prefill_w2_nvfp4_exact_mxfp4_sm120(
+    const uint8_t* act_fp4,
+    const uint8_t* act_sf_u43,
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* group_ws,
+    float* sub_out_f32,
+    int max_tiles,
+    int topk,
+    int hidden_dim,
+    int inter_dim,
+    ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_forward(
+    const uint16_t* a_bf16,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* a_f16_ws,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int32_t* group_ws,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
 int ds_moe_pack_bf16_to_mxfp8_routes(
     const uint16_t* a_bf16,
     const int32_t* moe_indices,
@@ -2046,6 +2102,46 @@ int ds_cublaslt_nvfp4_gemm_bf16(
     int m,
     int n,
     int k,
+    ds_stream_t stream);
+// Wave 59 Moonshot B: Native SM120 cuBLASLt WHT-16 NVFP4 Dense GEMM
+int ds_bf16_to_wht16_nvfp4_swizzled_sm120(
+    const uint16_t* a_bf16,
+    uint8_t* dst_nvfp4,
+    uint8_t* dst_sf_swizzled,
+    int m,
+    int k,
+    float scale_mult,
+    ds_stream_t stream);
+int ds_mxfp8_to_wht16_nvfp4_swizzled_sm120(
+    const uint8_t* src_fp8,
+    const uint8_t* src_sf_ue8m0,
+    uint8_t* dst_nvfp4,
+    uint8_t* dst_sf_swizzled,
+    int n,
+    int k,
+    int row_blk32,
+    float scale_mult,
+    ds_stream_t stream);
+int ds_cublaslt_nvfp4_gemm_bf16_prequant(
+    const uint8_t* a_fp4,
+    const uint8_t* a_scale_ue4m3_swizzled,
+    const uint8_t* b_fp4,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
+    ds_stream_t stream);
+int ds_cublaslt_wht16_nvfp4_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
     ds_stream_t stream);
 int ds_cublaslt_moe_nvfp4_forward(
     const uint16_t* a_bf16,

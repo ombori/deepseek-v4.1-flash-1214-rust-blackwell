@@ -99,6 +99,65 @@ pub const fn dp_ctx_bucket(avg_pos: usize) -> usize {
     }
 }
 
+/// Reads the `SAGE_DSPARK_TRUNC_BLOCK` environment override once, returning the `nb` threshold
+/// above which DP-Attention `DSpark` uses truncated draft blocks (`block = 1` for `K = 1`,
+/// `block = 3` for `K in 2..=3`):
+/// - default / `1` / `true` / `1024`: enabled for `nb > 1024`,
+/// - `all` / `512`: enabled for `nb > 512`,
+/// - `0` / `false` / `off`: disabled (`usize::MAX`, always uses full `block = 5`).
+#[must_use]
+pub fn dspark_trunc_block_threshold_env() -> usize {
+    static THRESH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THRESH.get_or_init(|| {
+        match std::env::var("SAGE_DSPARK_TRUNC_BLOCK")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "false" | "off") => usize::MAX,
+            Some("all" | "512") => 512,
+            _ => 1024,
+        }
+    })
+}
+
+/// Maps `(nb, draft_k)` onto the DP-Attention `DSpark` draft block size (`1`, `3`, `5`, `7`, `9`,
+/// or `11`) for a given truncation threshold (`nb > trunc_threshold` selects `block = 1` for
+/// `K = 1` and `block = 3` for `K in 2..=3`).
+#[inline]
+#[must_use]
+pub const fn dspark_dp_block_for_k_with_threshold(
+    nb: usize,
+    draft_k: usize,
+    trunc_threshold: usize,
+) -> usize {
+    if draft_k > 9 {
+        11
+    } else if draft_k > 7 {
+        9
+    } else if draft_k > 5 {
+        7
+    } else if nb > trunc_threshold {
+        if draft_k <= 1 {
+            1
+        } else if draft_k <= 3 {
+            3
+        } else {
+            5
+        }
+    } else {
+        5
+    }
+}
+
+/// Maps `(nb, draft_k)` onto the active DP-Attention `DSpark` draft block size, honoring
+/// `SAGE_DSPARK_TRUNC_BLOCK`.
+#[inline]
+#[must_use]
+pub fn dspark_dp_block_for_k(nb: usize, draft_k: usize) -> usize {
+    dspark_dp_block_for_k_with_threshold(nb, draft_k, dspark_trunc_block_threshold_env())
+}
+
 /// Reads the `SAGE_DSPARK_MAX_K` environment override once (default [`DSPARK_DEFAULT_MAX_K`] = `7`,
 /// max [`DSPARK_MAX_K`] = `11`).
 ///
@@ -1226,7 +1285,7 @@ impl DsparkController {
     /// `B_pad_v = dp_pad_local_b_shared(max_rank_cnt * (k + 1), local_cap)` plus batched draft
     /// overhead against `E[committed_tokens(k, is_stochastic)]`:
     /// - Returns `0` (plain decode) when high concurrency + compute-bound verify beats fixed `K`.
-    /// - Caps `k <= 7` when `nb >= 2` and `k <= 5` when `nb > 64` so multi-stream buffers stay lean.
+    /// - Caps `k <= 7` when `nb >= 2` and `k <= 5` when `nb > 512` so multi-stream buffers stay lean.
     /// - Applies 1.03x switching hysteresis and 2% periodic exploration probing (`k = 0` when
     ///   plain bucket is unmeasured, or wider legal `k` when narrowed).
     /// - Honors `SAGE_DSPARK_FIXED_K` (for A/B debugging) and `SAGE_DSPARK_MAX_K` (default `11`).
@@ -1304,7 +1363,7 @@ impl DsparkController {
             if nb >= 2 && k > DSPARK_MAX_DP_BATCH_K {
                 return false;
             }
-            if nb > 64 && k > COPY_LADDER_BASE_K {
+            if nb > 512 && k > COPY_LADDER_BASE_K {
                 return false;
             }
             nb.saturating_mul(k + 1) <= scratch_max_batch
@@ -1350,20 +1409,13 @@ impl DsparkController {
             let draft_us = if k == 0 {
                 0.0
             } else {
-                // Wave 58C: `DSpark` always executes `block = 5` for `k <= 5` (`7` for `k <= 7`,
-                // `9` for `k <= 9`, `11` for `k <= 11`) and `observe_dp_draft_bucket` records at
-                // `max_rank_cnt * block`. Price `k` using its true measured `block` bucket when
-                // observed (falling back to the legacy `max_rank_cnt * k` bucket if pre-populated
-                // by tests, else analytic `block` cost) so `K = 1..3` never under-price `block = 5`!
-                let draft_block = if k > 9 {
-                    11
-                } else if k > 7 {
-                    9
-                } else if k > 5 {
-                    7
-                } else {
-                    5
-                };
+                // Wave 58C + Wave 60A: `DSpark` executes `block = dspark_dp_block_for_k(nb, k)`
+                // (`1` for `K = 1` and `3` for `K = 2..=3` at `nb > trunc_threshold`, else `5` for
+                // `k <= 5`, `7` for `k <= 7`, `9` for `k <= 9`, `11` for `k <= 11`) and
+                // `observe_dp_draft_bucket` records at `max_rank_cnt * block`. Price `k` using its
+                // true measured `block` bucket when observed (falling back to the legacy
+                // `max_rank_cnt * k` bucket if pre-populated by tests, else analytic `block` cost)!
+                let draft_block = dspark_dp_block_for_k(nb, k);
                 let block_toks = max_rank_cnt.saturating_mul(draft_block);
                 let k_toks = max_rank_cnt.saturating_mul(k);
                 if let Some(med) = self.dp_draft_bucket_us[dp_bucket_idx(block_toks)].median() {
@@ -1403,7 +1455,13 @@ impl DsparkController {
         let cb_steps = self.dp_cb_steps[cb];
         let exp5_cb = self.expected_committed_tokens_for_cb(COPY_LADDER_BASE_K, cb, is_stochastic);
         let probe_period = if chosen_k == 0 {
-            if is_stochastic { 25 } else { 12 }
+            if nb > 1024 {
+                100
+            } else if is_stochastic {
+                25
+            } else {
+                12
+            }
         } else if chosen_k == COPY_LADDER_BASE_K
             && chosen_k < max_legal_k
             && exp5_cb >= 4.0
@@ -3283,8 +3341,8 @@ mod tests {
             "high acceptance at C=8 (B_pad=16 shared by k=5 and k=7) must select K=7"
         );
 
-        // Wave 44A: Calibrated `high_slope = 200.0` lets high-acceptance `c64` select `K = 7`
-        // while `nb > 64` remains capped at `K <= 5` so large batches stay lean.
+        // Wave 44A + Wave 60A: Calibrated `high_slope = 200.0` lets high-acceptance `c64..c512`
+        // select `K = 7` while `nb > 512` remains capped at `K <= 5` so large batches stay lean.
         let k_c64 = ctrl.choose_dp_adaptive_dspark_k(
             64, 16, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
         );
@@ -3292,12 +3350,19 @@ mod tests {
             k_c64, 7,
             "high-acceptance c64 coding must select K=7 with calibrated high_slope=200.0, got {k_c64}"
         );
-        let k_c72 = ctrl.choose_dp_adaptive_dspark_k(
-            72, 18, 4, 1024, 4096, 0, false, false, DSPARK_MAX_K,
+        let k_c512 = ctrl.choose_dp_adaptive_dspark_k(
+            512, 128, 4, 2048, 8192, 0, false, false, DSPARK_MAX_K,
+        );
+        assert_eq!(
+            k_c512, 7,
+            "Wave 60A: high-acceptance c512 must unlock K=7 under Super-Batch, got {k_c512}"
+        );
+        let k_c520 = ctrl.choose_dp_adaptive_dspark_k(
+            520, 130, 4, 2048, 8192, 0, false, false, DSPARK_MAX_K,
         );
         assert!(
-            k_c72 <= COPY_LADDER_BASE_K,
-            "nb > 64 must cap K <= 5, got {k_c72}"
+            k_c520 <= COPY_LADDER_BASE_K,
+            "nb > 512 must cap K <= 5, got {k_c520}"
         );
 
         // Stochastic depths are tracked independently of greedy depths!
@@ -4133,6 +4198,109 @@ mod tests {
         assert_eq!(
             k_meas, 5,
             "Wave 58A measured C=1024 with strong acceptance and 6ms single-pass draft must select K=5, got {k_meas}"
+        );
+    }
+
+    #[test]
+    fn wave60a_k7_up_to_512_and_c2048_c4096_cold_probe_and_trunc_block() {
+        // 1. Truncated block schedule across default (>1024), opt-in `=all` (>512), and opt-out `=0`.
+        assert_eq!(dspark_dp_block_for_k_with_threshold(1024, 3, 1024), 5);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(1024, 1, 1024), 5);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(2048, 3, 1024), 3);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(2048, 2, 1024), 3);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(4096, 1, 1024), 1);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(512, 7, 1024), 7);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(768, 3, 512), 3);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(768, 1, 512), 1);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(512, 3, 512), 5);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(2048, 3, usize::MAX), 5);
+        assert_eq!(dspark_dp_block_for_k_with_threshold(4096, 1, usize::MAX), 5);
+
+        // 2. High-acceptance C=128/256/512 unlock K=7, while C=576 stays capped at K<=5.
+        let mut ctrl_k7 = DsparkController::new();
+        for _ in 0..12 {
+            ctrl_k7.observe_dp_batch_acceptance(7, &[7, 7, 7, 7, 7, 7, 6, 7], false);
+        }
+        for (nb, mr) in [(128, 32), (256, 64), (512, 128)] {
+            let k = ctrl_k7.choose_dp_adaptive_dspark_k_capped(
+                nb, mr, 4, 2048, 8192, 0, false, false, DSPARK_DEFAULT_MAX_K,
+            );
+            assert_eq!(
+                k, 7,
+                "Wave 60A high-acceptance C={nb} (mr={mr}) must unlock K=7, got {k}"
+            );
+        }
+        let k_576 = ctrl_k7.choose_dp_adaptive_dspark_k_capped(
+            576, 144, 4, 2048, 8192, 0, false, false, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_576, 5,
+            "C=576 (>512) must remain capped at K=5, got {k_576}"
+        );
+
+        // 3. Cold-start C=2048 (`mr=512`, `local_cap=2048`, `global=8192`) MUST probe K=3 at both cb=0 and cb=1!
+        for cb in [0, 1] {
+            let mut ctrl_2048 = DsparkController::new();
+            let k_2048 = ctrl_2048.choose_dp_adaptive_dspark_k_capped(
+                2048, 512, 4, 2048, 8192, cb, true, true, DSPARK_DEFAULT_MAX_K,
+            );
+            assert_eq!(
+                k_2048, 3,
+                "Wave 60A cold-start C=2048 (cb={cb}) must probe K=3, got {k_2048}"
+            );
+        }
+
+        // 4. Cold-start C=4096 (`mr=1024`, `local_cap=2048`, `global=8192`) MUST probe K=1 at both cb=0 and cb=1!
+        for cb in [0, 1] {
+            let mut ctrl_4096 = DsparkController::new();
+            let k_4096 = ctrl_4096.choose_dp_adaptive_dspark_k_capped(
+                4096, 1024, 4, 2048, 8192, cb, true, true, DSPARK_DEFAULT_MAX_K,
+            );
+            assert_eq!(
+                k_4096, 1,
+                "Wave 60A cold-start C=4096 (cb={cb}) must probe K=1, got {k_4096}"
+            );
+        }
+
+        // 5. Measured C=2048 with truncated `block=3` draft (`1,536` local draft toks ~14ms) and
+        //    Super-Batch verify (`local_b=2048` ~185ms vs `local_b=512` ~78ms) locks K=3!
+        let mut ctrl_2048_meas = DsparkController::new();
+        for _ in 0..3 {
+            ctrl_2048_meas.observe_dp_step_bucket(512, 0, 78_000.0);
+            ctrl_2048_meas.observe_dp_step_bucket(1024, 0, 118_000.0);
+            ctrl_2048_meas.observe_dp_step_bucket(1536, 0, 152_000.0);
+            ctrl_2048_meas.observe_dp_step_bucket(2048, 0, 185_000.0);
+            ctrl_2048_meas.observe_dp_draft_bucket(1536, 14_000.0);
+            ctrl_2048_meas.observe_dp_draft_bucket(512, 5_000.0);
+        }
+        for _ in 0..8 {
+            ctrl_2048_meas.observe_dp_batch_acceptance(3, &[3, 3, 3, 3, 2, 3], true);
+        }
+        let k_2048_meas = ctrl_2048_meas.choose_dp_adaptive_dspark_k_capped(
+            2048, 512, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_2048_meas, 3,
+            "Wave 60A measured C=2048 with truncated block=3 draft must lock K=3, got {k_2048_meas}"
+        );
+
+        // 6. Measured C=4096 with single-pass truncated `block=1` draft (`1,024` local draft toks ~6ms)
+        //    and Super-Batch verify (`local_b=2048` ~185ms vs `local_b=1024` ~118ms) locks K=1!
+        let mut ctrl_4096_meas = DsparkController::new();
+        for _ in 0..3 {
+            ctrl_4096_meas.observe_dp_step_bucket(1024, 0, 118_000.0);
+            ctrl_4096_meas.observe_dp_step_bucket(2048, 0, 185_000.0);
+            ctrl_4096_meas.observe_dp_draft_bucket(1024, 6_000.0);
+        }
+        for _ in 0..8 {
+            ctrl_4096_meas.observe_dp_batch_acceptance(1, &[1, 1, 1, 1, 1, 0], true);
+        }
+        let k_4096_meas = ctrl_4096_meas.choose_dp_adaptive_dspark_k_capped(
+            4096, 1024, 4, 2048, 8192, 0, true, true, DSPARK_DEFAULT_MAX_K,
+        );
+        assert_eq!(
+            k_4096_meas, 1,
+            "Wave 60A measured C=4096 with single-pass block=1 draft must lock K=1, got {k_4096_meas}"
         );
     }
 }

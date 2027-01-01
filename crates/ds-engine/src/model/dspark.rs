@@ -17,12 +17,11 @@ pub(super) type DsparkBatchDraftOutput = (
     Vec<[f32; crate::dspark_control::DSPARK_MAX_K]>,
 );
 
-/// Wave 58C: Coarse symmetric per-rank stream buckets for DP-Attention `DSpark` batch drafting
-/// (`1..=8` exact, coarse ladder `12..=256` streams/rank -> at most ~10 CUDA Graphs across the
-/// entire `C = 1,024 -> 1` retirement tail, eliminating per-step `CublasLtAutotuneGuard` storms
-/// and eager draft misses!).
-const DP_DRAFT_STREAM_BUCKETS: [usize; 18] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256,
+/// Wave 58C + Wave 60A: Coarse symmetric per-rank stream buckets for DP-Attention `DSpark` batch
+/// drafting (`1..=8` exact, coarse ladder `12..=1024` streams/rank -> covers `C = 4,096 -> 1`
+/// retirement tail including single-pass `C = 4,096, block = 1` at `1,024` streams/rank!).
+const DP_DRAFT_STREAM_BUCKETS: [usize; 22] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
 ];
 
 #[inline]
@@ -54,19 +53,23 @@ pub(super) const fn dspark_block_for_k(draft_k: usize) -> usize {
     }
 }
 
-/// Encodes a `DSpark` block size (`5`, `7`, `9`, or `11`) into bits `4..=5` of the `u8` DP graph
-/// tag (`0x00`, `0x10`, `0x20`, `0x30`), keeping `(k_steps in 0..=15, block, has_top_p, is_prob)`
-/// collision-free.
+/// Encodes a `DSpark` block size (`1`, `3`, `5`, `7`, `9`, or `11`) into bits `4..=5` of the `u8`
+/// DP graph tag (`0x00`, `0x10`, `0x20`, `0x30`), keeping every valid
+/// `(k_steps in 1..=11, block >= k_steps, has_top_p, is_prob)` combination collision-free:
+/// - `k_steps in 1..=3` pairs only with `block in {1 (0x20), 3 (0x10), 5 (0x00)}` (all distinct!),
+/// - `k_steps in 4..=5` pairs only with `block = 5 (0x00)`,
+/// - `k_steps in 6..=7` pairs only with `block = 7 (0x10)`,
+/// - `k_steps in 8..=9` pairs only with `block = 9 (0x20)`,
+/// - `k_steps in 10..=11` pairs only with `block = 11 (0x30)`.
 #[inline]
-const fn dspark_block_tag_bits(block: usize) -> u8 {
-    if block <= ds41::DSPARK_BLOCK_SIZE {
-        0x00
-    } else if block <= 7 {
-        0x10
-    } else if block <= 9 {
-        0x20
-    } else {
-        0x30
+pub(super) const fn dspark_block_tag_bits(block: usize) -> u8 {
+    match block {
+        1 => 0x20,
+        3 => 0x10,
+        5 => 0x00,
+        7 => 0x10,
+        9 => 0x20,
+        _ => 0x30,
     }
 }
 
@@ -3838,6 +3841,7 @@ impl Gb300ModelRunner {
         is_prob: bool,
         has_top_p: bool,
         draft_stream_off: usize,
+        saved_k_stride: usize,
         stream: &CudaStream,
     ) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
@@ -4700,30 +4704,70 @@ impl Gb300ModelRunner {
                 let h_chunk_ptr =
                     unsafe { h_norm_lm_base.add(s_off * block * ds41::HIDDEN_SIZE) };
                 if let Some(h_final_buf) = prob_h_final_buf {
-                    // Wave 56A/57B: Persist compact BF16 final-norm hidden states at
-                    // `(draft_stream_off + s_off) * block * 5120` so high-C verify (`nb > 128`)
-                    // can recompute bit-exact MXFP8 draft logits per chunk.
-                    // SAFETY: `(draft_stream_off + s_off + cur_s) * block <= dp_prob_max_streams * DSPARK_MAX_DP_BATCH_K`
-                    // (or `<= 11 <= 14` for single-stream `C = 1, K = 11`).
-                    let dst_h = unsafe {
-                        h_final_buf
-                            .as_ptr()
-                            .cast_mut()
-                            .add((draft_stream_off + s_off) * block * ds41::HIDDEN_SIZE)
-                    };
-                    let copy_bytes = cur_rows * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
-                    check_cuda(
-                        // SAFETY: disjoint GDDR7 `h_norm_lm_base` -> `dp_prob_draft_h_final` D2D copy.
-                        unsafe {
-                            ffi::ds_cuda_memcpy_d2d(
-                                dst_h.cast::<std::ffi::c_void>(),
-                                h_chunk_ptr.cast::<std::ffi::c_void>(),
-                                copy_bytes,
-                                s,
-                            )
-                        },
-                        "dp_dspark_batch_save_prob_h_final",
-                    )?;
+                    // Wave 56A/57B/60A: Persist compact BF16 final-norm hidden states at
+                    // `(draft_stream_off + s_off) * save_stride * 5120` inside the fixed `7,168`-row
+                    // slab (`70.0 MiB/GPU`, ZERO extra VRAM up to `C = 4,096`!) so high-C verify
+                    // (`nb > 128`) can recompute bit-exact MXFP8 draft logits per chunk.
+                    let save_stride = saved_k_stride.clamp(1, block);
+                    let h_final_cap_rows = h_final_buf.len() / ds41::HIDDEN_SIZE;
+                    let end_row = (draft_stream_off + s_off + cur_s) * save_stride;
+                    ensure!(
+                        end_row <= h_final_cap_rows,
+                        "dp_prob_draft_h_final overflow: end_row={end_row} > cap={h_final_cap_rows} \
+                         (off={draft_stream_off}, s_off={s_off}, cur_s={cur_s}, save_stride={save_stride}, block={block})"
+                    );
+                    if save_stride == block {
+                        // SAFETY: `end_row <= h_final_cap_rows`.
+                        let dst_h = unsafe {
+                            h_final_buf
+                                .as_ptr()
+                                .cast_mut()
+                                .add((draft_stream_off + s_off) * save_stride * ds41::HIDDEN_SIZE)
+                        };
+                        let copy_bytes = cur_rows * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
+                        check_cuda(
+                            // SAFETY: disjoint GDDR7 `h_norm_lm_base` -> `dp_prob_draft_h_final` D2D copy.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_d2d(
+                                    dst_h.cast::<std::ffi::c_void>(),
+                                    h_chunk_ptr.cast::<std::ffi::c_void>(),
+                                    copy_bytes,
+                                    s,
+                                )
+                            },
+                            "dp_dspark_batch_save_prob_h_final",
+                        )?;
+                    } else {
+                        // Strided save (`save_stride < block`, e.g. `SAGE_DSPARK_TRUNC_BLOCK=0` at `C = 2048/4096`):
+                        // persist ONLY the first `save_stride` rows per stream so the fixed `7,168`-row slab never overflows!
+                        let stream_bytes =
+                            save_stride * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
+                        for si in 0..cur_s {
+                            // SAFETY: `(draft_stream_off + s_off + si + 1) * save_stride <= h_final_cap_rows`.
+                            let dst_h = unsafe {
+                                h_final_buf.as_ptr().cast_mut().add(
+                                    (draft_stream_off + s_off + si)
+                                        * save_stride
+                                        * ds41::HIDDEN_SIZE,
+                                )
+                            };
+                            // SAFETY: `si * block + save_stride <= cur_rows`.
+                            let src_h =
+                                unsafe { h_chunk_ptr.add(si * block * ds41::HIDDEN_SIZE) };
+                            check_cuda(
+                                // SAFETY: disjoint GDDR7 `h_norm_lm_base` -> `dp_prob_draft_h_final` D2D copy.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_d2d(
+                                        dst_h.cast::<std::ffi::c_void>(),
+                                        src_h.cast::<std::ffi::c_void>(),
+                                        stream_bytes,
+                                        s,
+                                    )
+                                },
+                                "dp_dspark_batch_save_prob_h_final_strided",
+                            )?;
+                        }
+                    }
                 }
                 let chunk_logits_ptr = if let Some(prob_buf) = prob_draft_buf {
                     // Wave 57B: Single-chunk `C <= 128` writes directly into `dp_prob_draft_local_logits`
@@ -5224,19 +5268,33 @@ impl Gb300ModelRunner {
             && items
                 .iter()
                 .any(|it| it.temperature > 1e-4 && it.top_p < 0.9999);
-        // Wave 36B + 56A: Zero-gather sharded stochastic drafting handles BOTH `top_p == 1.0` AND `top_p < 1.0` up to `C = 1024`!
-        let use_dp_sharded_prob = any_stochastic && self.dp_prob_dspark_max_streams() >= nb;
-        // Wave 42 + 56A + 57B: `C = 1` (`nb == 1`) unlocks full `DSPARK_MAX_K = 11` (`block in {5, 7, 9, 11}`),
-        // while `C >= 2` batched DP stays capped at `DSPARK_MAX_DP_BATCH_K = 7` so
-        // `dp_prob_draft_h_final` (`1024 * 7`), `dp_prob_draft_local_logits` (`128 * 7`),
-        // and `DsparkBatchScratch` (`64 * 7`) stay lean.
+        // Wave 42 + 56A + 57B + 60A: `C = 1` (`nb == 1`) unlocks full `DSPARK_MAX_K = 11`,
+        // while `C >= 2` batched DP stays capped at `DSPARK_MAX_DP_BATCH_K = 7` and high-C
+        // (`nb > trunc_threshold`) truncates `block` to `3` (`K = 2..=3`) or `1` (`K = 1`),
+        // reusing the fixed `7,168`-row `dp_prob_draft_h_final` slab up to `C = 4,096` with 0 extra VRAM!
         let dp_max_k = if nb >= 2 {
             crate::dspark_control::DSPARK_MAX_DP_BATCH_K
         } else {
             MAX_K
         };
         let ks = draft_k.clamp(1, dp_max_k);
-        let block = dspark_block_for_k(ks);
+        let block = crate::dspark_control::dspark_dp_block_for_k(nb, ks);
+        let h_final_cap_rows = self
+            .dspark
+            .as_ref()
+            .and_then(|d| d.dp_prob_draft_h_final.as_ref())
+            .map_or(0, |buf| buf.len() / ds41::HIDDEN_SIZE);
+        // Wave 36B + 56A + 60A: Zero-gather sharded stochastic drafting handles BOTH `top_p == 1.0`
+        // AND `top_p < 1.0` up to `C = 4,096` whenever `nb * ks <= h_final_cap_rows` (`7,168`).
+        let use_dp_sharded_prob = any_stochastic
+            && self.dp_prob_dspark_max_streams() >= nb
+            && nb.saturating_mul(ks) <= h_final_cap_rows;
+        let saved_k_stride = if !use_dp_sharded_prob || nb.saturating_mul(block) <= h_final_cap_rows
+        {
+            block
+        } else {
+            ks.min(block)
+        };
         if any_stochastic && !use_dp_sharded_prob {
             ensure!(
                 nb <= super::DSPARK_MAX_PROB_BATCH_STREAMS,
@@ -5336,12 +5394,15 @@ impl Gb300ModelRunner {
             if chunk_total == 0 {
                 break;
             }
-            self.dspark_draft_batch_dp_chunk(
+            let exec_nb = self.dspark_draft_batch_dp_chunk(
                 items,
                 &chunk_per_rank,
                 chunk_total,
+                nb,
                 block,
                 ks,
+                saved_k_stride,
+                h_final_cap_rows,
                 use_dp_sharded_prob,
                 has_top_p,
                 draft_stream_off,
@@ -5351,27 +5412,26 @@ impl Gb300ModelRunner {
                 &mut q_probs,
                 &mut q_meta,
             )?;
-            draft_stream_off += chunk_total;
+            draft_stream_off += exec_nb;
             n_chunks += 1;
         }
         if use_dp_sharded_prob
             && let Some(ref mut dsp) = self.dspark
         {
-            // Wave 56A/57B/58C: Record exact Markov `prev_tok` per `(draft_slot, step)` on Rank 0 so
-            // high-C (`nb > 128` or bucket-padded `exec_nb > 128`) verify chunks can recompute draft
-            // logits bit-accurately from `dp_prob_draft_h_final`. Single-chunk `exec_nb <= 128`
-            // batches take the zero-recompute direct fast path straight from `dp_prob_draft_local_logits`.
+            // Wave 56A/57B/58C/60A: Record exact Markov `prev_tok` per `(draft_slot, step)` on Rank 0
+            // using `saved_k_stride` (matching `dp_prob_draft_h_final`!) so high-C (`nb > 128` or
+            // bucket-padded `exec_nb > 128`) verify chunks recompute draft logits bit-accurately.
             let max_dslot_plus_1 = draft_slots
                 .iter()
                 .copied()
                 .max()
                 .map_or(0, |m| m + 1)
                 .max(nb);
-            let mut draft_prev_toks = vec![u32::MAX; max_dslot_plus_1 * block];
+            let mut draft_prev_toks = vec![u32::MAX; max_dslot_plus_1 * saved_k_stride];
             for (orig_s, &dslot) in draft_slots.iter().enumerate() {
-                let base = dslot * block;
+                let base = dslot * saved_k_stride;
                 draft_prev_toks[base] = items[orig_s].tok_cur;
-                for step in 1..ks {
+                for step in 1..ks.min(saved_k_stride) {
                     draft_prev_toks[base + step] = all_drafts[orig_s][step - 1];
                 }
             }
@@ -5384,8 +5444,10 @@ impl Gb300ModelRunner {
             dsp.dp_prob_last_q_meta = q_meta;
             dsp.dp_prob_draft_prev_toks = draft_prev_toks;
             dsp.dp_prob_last_block = block;
+            dsp.dp_prob_last_saved_k_stride = saved_k_stride;
             dsp.dp_prob_last_has_top_p = has_top_p;
             dsp.dp_prob_logits_direct_valid = n_chunks == 1
+                && saved_k_stride == block
                 && max_dslot_plus_1 <= super::DSPARK_DP_PROB_LOGITS_CHUNK_STREAMS
                 && max_dslot_plus_1 <= prob_cap_streams;
             dsp.dp_prob_last_valid = true;
@@ -5409,8 +5471,11 @@ impl Gb300ModelRunner {
         items: &mut [DsparkBatchItem],
         per_rank_streams: &[Vec<usize>],
         nb: usize,
+        total_nb: usize,
         block: usize,
         ks: usize,
+        saved_k_stride: usize,
+        h_final_cap_rows: usize,
         is_prob: bool,
         has_top_p: bool,
         draft_stream_off: usize,
@@ -5419,7 +5484,7 @@ impl Gb300ModelRunner {
         draft_slots: &mut [usize],
         q_probs: &mut [[f32; crate::dspark_control::DSPARK_MAX_K]],
         q_meta: &mut [[[f32; 3]; crate::dspark_control::DSPARK_MAX_K]],
-    ) -> Result<()> {
+    ) -> Result<usize> {
         const MAX_K: usize = crate::dspark_control::DSPARK_MAX_K;
         let ep_n = self.ep_size;
         let max_pos_i32 = count_i32(self.scratch.max_seq_len.saturating_sub(1));
@@ -5438,10 +5503,11 @@ impl Gb300ModelRunner {
         let padded_local_s = dp_pad_draft_streams(max_rank_streams, max_local_streams);
         let padded_global_nb = padded_local_s.saturating_mul(ep_n);
         let prob_stream_cap = self.dp_prob_dspark_max_streams();
-        // Wave 58C: Symmetric coarse bucket-padded DP `DSpark` draft graphs (`nb >= 2`)!
+        let pad_extra = padded_global_nb.saturating_sub(nb);
+        // Wave 58C + Wave 60A: Symmetric coarse bucket-padded DP `DSpark` draft graphs (`nb >= 2`)!
         // Pads retiring tail ranks with `dummy_slot` (`pos=0, tid=0`) so the entire
-        // `C = 1,024 -> 1` drain hits ~10 cached CUDA graphs with ZERO per-step
-        // `CublasLtAutotuneGuard` storms or eager draft misses!
+        // `C = 4,096 -> 1` drain hits coarse cached CUDA graphs while guaranteeing multi-chunk
+        // `is_prob` batches never overflow `prob_stream_cap` or the fixed `7,168`-row `h_final` slab!
         let use_draft_bucket_pad = nb >= 2
             && ep_n > 1
             && super::dp_attn::dp_graph_bucket_enabled()
@@ -5450,8 +5516,13 @@ impl Gb300ModelRunner {
             && padded_global_nb <= dp_max_streams
             && (!is_prob
                 || (draft_stream_off == 0
-                    && padded_global_nb <= prob_stream_cap
-                    && padded_global_nb <= super::DSPARK_MAX_DP_PROB_BATCH_STREAMS));
+                    && total_nb.saturating_add(pad_extra) <= prob_stream_cap
+                    && total_nb.saturating_add(pad_extra)
+                        <= super::DSPARK_MAX_DP_PROB_BATCH_STREAMS
+                    && total_nb
+                        .saturating_add(pad_extra)
+                        .saturating_mul(saved_k_stride)
+                        <= h_final_cap_rows));
         let exec_nb = if use_draft_bucket_pad {
             padded_global_nb
         } else {
@@ -5643,6 +5714,7 @@ impl Gb300ModelRunner {
                         is_prob,
                         has_top_p,
                         draft_stream_off,
+                        saved_k_stride,
                         temperatures: chunk_temps.clone(),
                         top_ps: chunk_top_ps.clone(),
                         rng_seeds: chunk_seeds.clone(),
@@ -5656,7 +5728,7 @@ impl Gb300ModelRunner {
             | if has_top_p { 0x40 } else { 0 }
             | if is_prob { 0x80 } else { 0 };
         let gkey = super::dp_attn::dp_graph_key(&rank_counts, ep_n, gkey_tag);
-        let allow_graph = !is_prob || draft_stream_off == 0;
+        let allow_graph = !is_prob || (draft_stream_off == 0 && saved_k_stride == block);
         let graph_hit = allow_graph
             && self
                 .dp_scratch
@@ -5784,6 +5856,7 @@ impl Gb300ModelRunner {
                 is_prob,
                 has_top_p,
                 draft_stream_off,
+                saved_k_stride,
                 &self.stream,
             )?;
             self.stream.sync()?;
@@ -5808,6 +5881,7 @@ impl Gb300ModelRunner {
                         is_prob,
                         has_top_p,
                         draft_stream_off,
+                        saved_k_stride,
                         st,
                     )
                 })?;
@@ -5864,7 +5938,7 @@ impl Gb300ModelRunner {
                 }
             }
         }
-        Ok(())
+        Ok(exec_nb)
     }
 
     /// Worker-side DP-Attention multi-stream DSpark draft (`ranks 1..ep_size`, greedy or sharded stochastic).
@@ -5925,7 +5999,7 @@ impl Gb300ModelRunner {
             | if cmd.has_top_p { 0x40 } else { 0 }
             | if cmd.is_prob { 0x80 } else { 0 };
         let gkey = super::dp_attn::dp_graph_key(&cmd.rank_counts, self.ep_size, gkey_tag);
-        let allow_graph = !cmd.is_prob || cmd.draft_stream_off == 0;
+        let allow_graph = !cmd.is_prob || (cmd.draft_stream_off == 0 && cmd.saved_k_stride == block);
         let graph_hit = allow_graph
             && self
                 .dp_scratch
@@ -6054,6 +6128,7 @@ impl Gb300ModelRunner {
             cmd.is_prob,
             cmd.has_top_p,
             cmd.draft_stream_off,
+            cmd.saved_k_stride,
             &self.stream,
         )?;
         self.stream.sync()?;
@@ -6078,6 +6153,7 @@ impl Gb300ModelRunner {
                     cmd.is_prob,
                     cmd.has_top_p,
                     cmd.draft_stream_off,
+                    cmd.saved_k_stride,
                     st,
                 )
             })?;
@@ -6282,13 +6358,18 @@ impl Gb300ModelRunner {
                     let mut drafts = vec![[0u32; MAX_CHAIN_K]; nb];
                     let mut vl = vec![1usize; nb];
                     let mut any_sa = false;
-                    for s_idx in 0..nb {
-                        if let Some(m) = valid_pld_matches[s_idx] {
-                            let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
-                            if sa_k > 0 {
-                                drafts[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
-                                vl[s_idx] = 1 + sa_k;
-                                any_sa = true;
+                    // Wave 60A polish: Never let a handful of stray CPU PLD matches at high C
+                    // (`nb > 64`) bump the entire 256..4096-stream symmetric CUDA Graph bucket
+                    // (e.g. pushing C=4096 from 1-wave 1024 -> 2-wave 1280 for +50 ms/step!).
+                    if nb <= 64 {
+                        for s_idx in 0..nb {
+                            if let Some(m) = valid_pld_matches[s_idx] {
+                                let sa_k = m.len.min(max_extra[s_idx]).min(MAX_K);
+                                if sa_k > 0 {
+                                    drafts[s_idx][..sa_k].copy_from_slice(&m.draft[..sa_k]);
+                                    vl[s_idx] = 1 + sa_k;
+                                    any_sa = true;
+                                }
                             }
                         }
                     }
@@ -6725,7 +6806,7 @@ impl Gb300ModelRunner {
                 );
             }
             if draft_us > 0 && chosen_k > 0 {
-                let draft_block = dspark_block_for_k(chosen_k);
+                let draft_block = crate::dspark_control::dspark_dp_block_for_k(nb, chosen_k);
                 self.dspark_controller.observe_dp_draft_bucket(
                     max_rank_cnt.saturating_mul(draft_block),
                     crate::nums::wide_f64(draft_us),
