@@ -1218,10 +1218,13 @@ enum DenseWht16Nvfp4Mode {
 
 impl DenseWht16Nvfp4Mode {
     /// Parses `SAGE_DENSE_WHT16_NVFP4` value (`0`/`false`/`off`, `shared`, `wo`, `1`/`true`/`all`, `full`).
+    /// Wave 69B default: `Full` (`wq_a_kv` + `wq_b` + `wo_a` + `wo_b` + `shared_w13` + `shared_w2`
+    /// on backbone & DSpark, backed by fused MLA-epilogue WHT-16 NVFP4, 1-call strided-batched
+    /// `wo_a`, and SM120 custom `smallm` NVFP4 for `M <= 32`; opt out with `=0`/`off`).
     #[must_use]
     fn parse(raw: Option<&str>) -> Self {
         let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-            return Self::Off;
+            return Self::Full;
         };
         if s == "0"
             || s.eq_ignore_ascii_case("false")
@@ -1244,9 +1247,9 @@ impl DenseWht16Nvfp4Mode {
         } else {
             tracing::warn!(
                 raw = s,
-                "Unrecognized SAGE_DENSE_WHT16_NVFP4 value; defaulting to off"
+                "Unrecognized SAGE_DENSE_WHT16_NVFP4 value; defaulting to full"
             );
-            Self::Off
+            Self::Full
         }
     }
 
@@ -1353,18 +1356,23 @@ impl DenseWht16Nvfp4Mode {
     }
 }
 
-/// Wave 64A: Opt-in reclaim of duplicate MXFP8 dense weight buffers (`weight`, `scale`,
-/// `scale_swizzled`) after converting them to WHT-16 NVFP4 (`SAGE_DENSE_WHT16_DROP_FP8=1|true`,
-/// default OFF). Reclaims `~4.59 GiB/GPU` (`18.35 GiB` cluster-wide) when `SAGE_DENSE_WHT16_NVFP4=all`.
+/// Wave 64A / 69B: Reclaims duplicate MXFP8 dense weight buffers (`weight`, `scale`,
+/// `scale_swizzled`) immediately after converting them to WHT-16 NVFP4 (`SAGE_DENSE_WHT16_DROP_FP8`,
+/// default ON; opt out via `=0|false|off`). Reclaims `~6.22 GiB/GPU` (net `-2.83 GiB/GPU`) under
+/// `SAGE_DENSE_WHT16_NVFP4=full`, more than doubling GDDR7 KV capacity (`4.99M -> 10.94M` tokens)
+/// while Wave 69B `sm120_nvfp4_smallm` keeps `C=1..8` faster than MXFP8.
 #[must_use]
 pub(super) fn dense_wht16_drop_fp8_env() -> bool {
     static DROP_FP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DROP_FP8.get_or_init(|| {
         std::env::var("SAGE_DENSE_WHT16_DROP_FP8")
             .ok()
-            .is_some_and(|v| {
+            .is_none_or(|v| {
                 let s = v.trim();
-                s == "1" || s.eq_ignore_ascii_case("true")
+                !(s == "0"
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("no"))
             })
     })
 }

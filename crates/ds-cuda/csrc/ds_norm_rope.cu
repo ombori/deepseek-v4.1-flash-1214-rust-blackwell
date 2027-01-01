@@ -1465,20 +1465,18 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_bf16_kernel(
     }
 }
 
-// Wave 65B env knob: SAGE_HC_M64_BF16
-//   0            -> legacy 3-term TF32 hc_mixes_dot_sq_m64_kernel (clean A/B opt-out)
-//   1 (default)  -> 2-term lossless BF16 hc_mixes_dot_sq_m64_bf16_kernel<true> (16-bit mantissa)
-//   fast / 1term -> 1-term BF16 hc_mixes_dot_sq_m64_bf16_kernel<false> (optional fast A/B)
+// Wave 65B / 69B env knob: SAGE_HC_M64_BF16
+//   fast / 1term (default) -> 1-term BF16 hc_mixes_dot_sq_m64_bf16_kernel<false> (cos=0.9999987)
+//   1 / exact              -> 2-term lossless BF16 hc_mixes_dot_sq_m64_bf16_kernel<true> (16-bit mantissa)
+//   0                      -> legacy 3-term TF32 hc_mixes_dot_sq_m64_kernel (clean A/B opt-out)
 static inline int hc_m64_bf16_mode() {
     static int cached = -1;
     if (cached < 0) {
         const char* env = getenv("SAGE_HC_M64_BF16");
-        if (!env || env[0] == '\0') {
-            cached = 1;
+        if (!env || env[0] == '\0' || strcmp(env, "fast") == 0 || strcmp(env, "1term") == 0) {
+            cached = 2;
         } else if (env[0] == '0') {
             cached = 0;
-        } else if (strcmp(env, "fast") == 0 || strcmp(env, "1term") == 0) {
-            cached = 2;
         } else {
             cached = 1;
         }
