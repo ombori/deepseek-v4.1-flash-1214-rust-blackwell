@@ -8,8 +8,8 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::alined::alined_slice;
 use crate::nums::{
-    addr_ptr_mut, count_i32, dim_i16, id_f32, id_usize, idx_usize, ptr_usize,
-    ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32, wide_f64,
+    addr_ptr_mut, count_i32, dim_i16, id_f32, id_usize, idx_usize, ptr_usize, ptr_usize_mut,
+    size_f32, size_f64, token_u32, wide_f32, wide_f64,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -91,14 +91,14 @@ impl Drop for EngramFlagGuard {
 
 use anyhow::{Context, Result, bail, ensure};
 use ds_config::ds41;
-use ds_engram::EngramHasher;
-use rayon::prelude::*;
 use ds_cuda::{
     COMP_KV_BYTES, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, Gb300Device, INDEX_K_BYTES,
     PinnedArena, Sm120Mesh, StreamPriority, UvaPinnedBuf, WIN_KV_BYTES, check_cuda, ffi,
 };
+use ds_engram::EngramHasher;
 use ds_weights::SafetensorsStore;
 use half::bf16;
+use rayon::prelude::*;
 use tracing::info;
 
 use self::arena_color::{
@@ -226,10 +226,8 @@ pub(crate) fn compute_dp_superbatch_caps(
         };
     }
     let slot_stride = lmb + narrow_max_slots + 1;
-    let enabled = superbatch_env
-        && vram_lmb_cap >= 1024
-        && lmb >= 512
-        && est_post_weight_free_gib >= 9.5;
+    let enabled =
+        superbatch_env && vram_lmb_cap >= 1024 && lmb >= 512 && est_post_weight_free_gib >= 9.5;
     if enabled {
         let step_cap = DP_MAX_LOCAL_BATCH
             .min(dp_attn::DP_MAX_GLOBAL_TOKENS / ep_size.max(1))
@@ -432,7 +430,8 @@ impl NarrowMirrorPool {
         if my_rank == owner_rank {
             return None;
         }
-        self.get(global_slot).map(|e| self.mirror_base + e.mirror_idx)
+        self.get(global_slot)
+            .map(|e| self.mirror_base + e.mirror_idx)
     }
 
     /// Returns the local KV slot index to use on `my_rank` for `global_slot`:
@@ -478,7 +477,8 @@ impl NarrowMirrorPool {
             if self.free_list.len() >= need_free {
                 break;
             }
-            if slot.is_some() && !keep_gslots.contains(&gslot)
+            if slot.is_some()
+                && !keep_gslots.contains(&gslot)
                 && let Some(e) = slot.take()
             {
                 self.free_list.push(e.mirror_idx);
@@ -537,8 +537,8 @@ pub(crate) fn prefill_yoco_decoder_window(
     }
     let effective_end = shared_target.map_or(prompt_len, |t| t.min(prompt_len));
     let is_real_shared = shared_target.is_some_and(|t| t.saturating_add(1) < prompt_len);
-    let encoder_only = !is_final
-        && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= effective_end;
+    let encoder_only =
+        !is_final && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= effective_end;
     if encoder_only {
         return YocoPrefillPlan {
             active_layers: ENC_SWA_LAYERS,
@@ -628,8 +628,7 @@ pub const fn is_progressive_lm_head_eligible(
 pub(super) fn cert_lm_head_backbone_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("SAGE_CERT_LM_HEAD")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        std::env::var("SAGE_CERT_LM_HEAD").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
@@ -1063,7 +1062,8 @@ pub(crate) fn validate_forward_step_inputs(
 #[expect(
     clippy::too_many_arguments,
     reason = "the paged-KV step needs its row shape, positions, KV table and stream in one call site, and a struct would add a hot-path allocation"
-)]pub(crate) fn validate_forward_real_step_inputs(
+)]
+pub(crate) fn validate_forward_real_step_inputs(
     token_ids: &[u32],
     pos_ids: &[i32],
     seq_slots: &[i32],
@@ -1226,7 +1226,11 @@ impl DenseWht16Nvfp4Mode {
     /// Conservative GDDR7 byte estimate across 40 backbone layers for routed-expert budgeting.
     #[must_use]
     const fn estimated_extra_vram_bytes(self, full_shared: bool, ep_size: usize) -> usize {
-        let shared_div = if full_shared || ep_size <= 1 { 1 } else { ep_size };
+        let shared_div = if full_shared || ep_size <= 1 {
+            1
+        } else {
+            ep_size
+        };
         // Per-layer NVFP4 + swizzled UE4M3 scales (40 layers):
         // shared_w13 (12.66 MiB) + shared_w2 (6.33 MiB) = ~760 MiB full
         let shared_bytes = (760 * 1024 * 1024) / shared_div;
@@ -1241,6 +1245,48 @@ impl DenseWht16Nvfp4Mode {
             Self::All => shared_bytes + wo_bytes + wq_bytes,
         }
     }
+
+    /// Wave 64A: Conservative GDDR7 byte estimate reclaimed across 40 backbone layers when
+    /// `SAGE_DENSE_WHT16_DROP_FP8=1` frees duplicate MXFP8 `weight`/`scale`/`scale_swizzled`
+    /// buffers immediately after boot-converting them to WHT-16 NVFP4.
+    /// Full `all` drops `~4.59 GiB/GPU` (`18.35 GiB` cluster-wide, net `-2.09 GiB/GPU` vs MXFP8).
+    #[must_use]
+    const fn estimated_dropped_fp8_bytes(self, full_shared: bool, ep_size: usize) -> usize {
+        let shared_div = if full_shared || ep_size <= 1 {
+            1
+        } else {
+            ep_size
+        };
+        // Per-layer MXFP8 + 2D scale + swizzled scale (40 layers):
+        // shared_w13 (23.22 MiB) + shared_w2 (11.61 MiB) = ~1,393 MiB full
+        let shared_bytes = (1_393 * 1024 * 1024) / shared_div;
+        // wo_b [5120, 8192]: 41.29 MiB/layer * 40 = ~1,651 MiB
+        let wo_bytes = 1_651 * 1024 * 1024;
+        // wq_b [32768, 1280]: 41.29 MiB/layer * 40 = ~1,651 MiB
+        let wq_bytes = 1_651 * 1024 * 1024;
+        match self {
+            Self::Off => 0,
+            Self::Shared => shared_bytes,
+            Self::Wo => shared_bytes + wo_bytes,
+            Self::All => shared_bytes + wo_bytes + wq_bytes,
+        }
+    }
+}
+
+/// Wave 64A: Opt-in reclaim of duplicate MXFP8 dense weight buffers (`weight`, `scale`,
+/// `scale_swizzled`) after converting them to WHT-16 NVFP4 (`SAGE_DENSE_WHT16_DROP_FP8=1|true`,
+/// default OFF). Reclaims `~4.59 GiB/GPU` (`18.35 GiB` cluster-wide) when `SAGE_DENSE_WHT16_NVFP4=all`.
+#[must_use]
+pub(super) fn dense_wht16_drop_fp8_env() -> bool {
+    static DROP_FP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DROP_FP8.get_or_init(|| {
+        std::env::var("SAGE_DENSE_WHT16_DROP_FP8")
+            .ok()
+            .is_some_and(|v| {
+                let s = v.trim();
+                s == "1" || s.eq_ignore_ascii_case("true")
+            })
+    })
 }
 
 /// Wave 61A: Minimum GEMM row count `M` for dispatching to SM120 WHT-16 NVFP4 cuBLASLt.
@@ -1274,6 +1320,21 @@ pub struct Fp8Weight {
     pub n: usize,
     /// `K` cols of the `[N, K]` `FP8` weight.
     pub k: usize,
+}
+
+impl Fp8Weight {
+    /// Returns the WHT-16 NVFP4 twin when it should be dispatched for `m` rows:
+    /// always (`m >= 1`) when the original MXFP8 weight was dropped (`SAGE_DENSE_WHT16_DROP_FP8=1`),
+    /// or when `m >= dense_wht16_nvfp4_min_m()`.
+    #[must_use]
+    #[inline]
+    pub(super) fn nvfp4_for_m(&self, m: usize) -> Option<&Nvfp4Wht16Weight> {
+        if self.weight.is_empty() || m >= dense_wht16_nvfp4_min_m() {
+            self.nvfp4_wht16.as_ref()
+        } else {
+            None
+        }
+    }
 }
 
 // Exact 256-byte-aligned contiguous layout for ONE MXFP4 routed expert (18,800,640 bytes, 0 padding!)
@@ -1834,7 +1895,11 @@ impl ScratchBuffers {
         let q_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
         let full = num_layers > 1;
-        let max_seq_len = if full { GB300_ACTUAL_MAX_CONTEXT_TOKENS } else { 128 };
+        let max_seq_len = if full {
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS
+        } else {
+            128
+        };
         let compress_max_lens = [
             max_seq_len / 2,
             max_seq_len / 2,
@@ -1862,41 +1927,73 @@ impl ScratchBuffers {
                     num_phys_pages,
                 )?);
                 if src < 3 {
-                    comp_kv_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
-                    comp_sc_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
+                    comp_kv_state.push(DeviceBuf::alloc(
+                        max_batch * COMP_STATE_RING * ds41::HEAD_DIM,
+                    )?);
+                    comp_sc_state.push(DeviceBuf::alloc(
+                        max_batch * COMP_STATE_RING * ds41::HEAD_DIM,
+                    )?);
                 }
             }
         }
         let (arena_plan, aidx) = plan_scratch_arena(attn_strip_max, vocab_size, max_seq_len, full)?;
         let transient_arena = DeviceBuf::<u8>::alloc(arena_plan.total_bytes)?;
 
-        let h_flat = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.h_flat), attn_strip_max * d)?;
+        let h_flat = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.h_flat),
+            attn_strip_max * d,
+        )?;
         let qr = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.qr),
             attn_strip_max * (ds41::Q_LORA_RANK + ds41::HEAD_DIM),
         )?;
-        let q = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.q), attn_strip_max * q_dim)?;
-        let kv_cur = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.kv_cur), attn_strip_max * WIN_KV_BYTES)?;
+        let q = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.q),
+            attn_strip_max * q_dim,
+        )?;
+        let kv_cur = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.kv_cur),
+            attn_strip_max * WIN_KV_BYTES,
+        )?;
         let attn_out = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.attn_out),
             attn_strip_max.min(1) * q_dim,
         )?;
-        let o_lora = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.o_lora), attn_strip_max * o_dim)?;
+        let o_lora = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.o_lora),
+            attn_strip_max * o_dim,
+        )?;
         let gate_logits = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.gate_logits),
             attn_strip_max * ds41::N_ROUTED_EXPERTS,
         )?;
-        let ffn_gate = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_gate), attn_strip_max * inter * 2)?;
-        let ffn_act = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_act), attn_strip_max * inter)?;
+        let ffn_gate = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.ffn_gate),
+            attn_strip_max * inter * 2,
+        )?;
+        let ffn_act = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.ffn_act),
+            attn_strip_max * inter,
+        )?;
         let moe_act = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.moe_act),
             attn_strip_max * ds41::NUM_EXPERTS_PER_TOK * inter,
         )?;
-        let sub_out_f32 = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.sub_out_f32), attn_strip_max * d)?;
+        let sub_out_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.sub_out_f32),
+            attn_strip_max * d,
+        )?;
         let moe_w2_partial_f32 = ArenaSlice::from_arena(
             &transient_arena,
             arena_plan.offset(aidx.moe_w2_partial_f32),
@@ -1987,9 +2084,7 @@ impl ScratchBuffers {
             sub_out_f32,
             moe_w2_partial_f32,
             moe_group_ws: DeviceBuf::alloc(4096)?,
-            window_kv: DeviceBuf::alloc(
-                num_layers * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES,
-            )?,
+            window_kv: DeviceBuf::alloc(num_layers * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES)?,
             logits,
             out_ids: UvaPinnedBuf::alloc(local_step_max)?,
             d_sample_temps: UvaPinnedBuf::alloc(local_step_max)?,
@@ -2020,10 +2115,20 @@ impl ScratchBuffers {
                 std::sync::atomic::fence(Ordering::Release);
                 d
             },
-            d_active_topk_idxs: DeviceBuf::alloc(local_step_max * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
+            d_active_topk_idxs: DeviceBuf::alloc(
+                local_step_max * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+            )?,
             engram_emb_uva: [
-                UvaPinnedBuf::alloc(if full { engram_cap.max(local_step_max) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
-                UvaPinnedBuf::alloc(if full { engram_cap.max(local_step_max) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
+                UvaPinnedBuf::alloc(if full {
+                    engram_cap.max(local_step_max) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM
+                } else {
+                    1
+                })?,
+                UvaPinnedBuf::alloc(if full {
+                    engram_cap.max(local_step_max) * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM
+                } else {
+                    1
+                })?,
             ],
             d_engram_ready: {
                 let mut f = UvaPinnedBuf::alloc(2)?;
@@ -2249,7 +2354,8 @@ pub(super) fn cold_cpu_split_enabled(ep_size: usize) -> bool {
 /// for `cpu_mxfp4::choose_cpu_split_k`, scaled by `ep_size` when multiple ranks share the CPU.
 #[inline]
 pub(super) fn cold_cpu_split_timings_us(ep_size: usize) -> (f64, f64) {
-    static ENV_TIMINGS: std::sync::OnceLock<(Option<f64>, Option<f64>)> = std::sync::OnceLock::new();
+    static ENV_TIMINGS: std::sync::OnceLock<(Option<f64>, Option<f64>)> =
+        std::sync::OnceLock::new();
     let &(env_cpu, env_dma) = ENV_TIMINGS.get_or_init(|| {
         let c = std::env::var("SAGE_COLD_T_CPU_US")
             .ok()
@@ -2485,7 +2591,14 @@ impl PrefillGroupSlot {
         let mixes_bytes = max_m * (hc + hc + hc * hc) * 4;
         let topk_bytes = max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4;
         let cand_bytes = max_m * ds41::CANDIDATE_TOPK_BLOCKS * 4;
-        hc_bytes + ffn_acc_bytes + moe_a_bytes + weights_bytes + group_ws_bytes + mixes_bytes + topk_bytes + cand_bytes
+        hc_bytes
+            + ffn_acc_bytes
+            + moe_a_bytes
+            + weights_bytes
+            + group_ws_bytes
+            + mixes_bytes
+            + topk_bytes
+            + cand_bytes
     }
 
     fn alloc(max_m: usize) -> Result<Self> {
@@ -2504,7 +2617,9 @@ impl PrefillGroupSlot {
             pre_mix: DeviceBuf::alloc(max_m * hc)?,
             post_mix: DeviceBuf::alloc(max_m * hc)?,
             comb_mix: DeviceBuf::alloc(max_m * hc * hc)?,
-            d_active_topk_idxs: DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
+            d_active_topk_idxs: DeviceBuf::alloc(
+                max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+            )?,
             cold_meta_uva,
             input_bank: PrefillInputBank::alloc(max_m)?,
             cand_blocks_uva,
@@ -2566,7 +2681,11 @@ impl PrefillScratch {
         clippy::fn_params_excessive_bools,
         reason = "boolean flag selects whether cold-expert DMA staging slabs are allocated"
     )]
-    pub fn alloc_with_cold(max_m: usize, has_cold_experts: bool, stream: &CudaStream) -> Result<Self> {
+    pub fn alloc_with_cold(
+        max_m: usize,
+        has_cold_experts: bool,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         Self::alloc_with_ep(max_m, has_cold_experts, 1, EXP_STRIDE, stream)
     }
 
@@ -2618,12 +2737,14 @@ impl PrefillScratch {
             "h_hc alias overflow: moe_alias_elems={moe_alias_elems} > hc_elems={hc_elems}"
         );
         let cand_bytes = max_m * ds41::CANDIDATE_TOPK_BLOCKS * std::mem::size_of::<i32>();
-        let dspark_hidden_bytes = PREFILL_DSPARK_TAIL_M.min(max_m) * 3 * d * std::mem::size_of::<u16>();
-        let cand_elems = cand_bytes.max(dspark_hidden_bytes).div_ceil(std::mem::size_of::<i32>());
+        let dspark_hidden_bytes =
+            PREFILL_DSPARK_TAIL_M.min(max_m) * 3 * d * std::mem::size_of::<u16>();
+        let cand_elems = cand_bytes
+            .max(dspark_hidden_bytes)
+            .div_ceil(std::mem::size_of::<i32>());
         let group_ws_elems = 65_536usize;
 
-        let est_act_bytes =
-            (hc_elems * 2) * 2
+        let est_act_bytes = (hc_elems * 2) * 2
             + max_m * d * 2       // h_norm
             + max_m * d * 2       // sub_out
             + max_m * (4 + 4 + 16 + 4 + 4) * 4
@@ -2758,7 +2879,8 @@ impl PrefillScratch {
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_group_ws = DeviceBuf::alloc(group_ws_elems)?;
         let prefill_win_kv = DeviceBuf::alloc(PREFILL_WIN_RING * WIN_KV_BYTES)?;
-        let d_active_topk_idxs = DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
+        let d_active_topk_idxs =
+            DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
         let cand_blocks = DeviceBuf::alloc(cand_elems)?;
 
         // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring (skipped when 100% GDDR7 EP=N!).
@@ -2788,12 +2910,13 @@ impl PrefillScratch {
                 for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
                     let bytes = 2 * per_bank * exp_stride;
                     if bytes <= avail_stage
-                        && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
-                            cold_stage_slab = Some(buf);
-                            cold_stage_banks = 2;
-                            cold_stage_per_bank = per_bank;
-                            break;
-                        }
+                        && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes)
+                    {
+                        cold_stage_slab = Some(buf);
+                        cold_stage_banks = 2;
+                        cold_stage_per_bank = per_bank;
+                        break;
+                    }
                 }
             }
         }
@@ -2895,12 +3018,13 @@ impl PrefillScratch {
             ev_stage_dma_done,
             ev_stage_comp_done,
             stage_bank_cursor: AtomicUsize::new(0),
-            stage_bank_used: (0..stage_ev_cnt)
-                .map(|_| AtomicBool::new(false))
-                .collect(),
+            stage_bank_used: (0..stage_ev_cnt).map(|_| AtomicBool::new(false)).collect(),
             d_cold_meta_uva,
             d_zero_slots,
-            input_banks: [PrefillInputBank::alloc(max_m)?, PrefillInputBank::alloc(max_m)?],
+            input_banks: [
+                PrefillInputBank::alloc(max_m)?,
+                PrefillInputBank::alloc(max_m)?,
+            ],
             input_bank_idx: 0,
             prefetched_engram: None,
             group_slots,
@@ -2919,7 +3043,12 @@ impl PrefillScratch {
     /// Borrows the `[M, 5120]` `f16` activation view that fits behind `h_hc` in the same slab.
     pub fn moe_act_f16_ptr(&self) -> *mut u16 {
         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-        unsafe { self.h_hc.as_ptr().cast_mut().add(self.max_m * ds41::HIDDEN_SIZE) }
+        unsafe {
+            self.h_hc
+                .as_ptr()
+                .cast_mut()
+                .add(self.max_m * ds41::HIDDEN_SIZE)
+        }
     }
 
     #[inline]
@@ -3026,7 +3155,8 @@ pub(crate) fn prefill_completed_window_blocks(
     clippy::fn_params_excessive_bools,
     reason = "the two flags are consumed as one seed-reuse condition at the call site; an enum would add a conversion at every caller without removing the branch"
 )]
-pub(crate) fn prefill_needs_dspark_seed(    start_pos: usize,
+pub(crate) fn prefill_needs_dspark_seed(
+    start_pos: usize,
     k: usize,
     prompt_len: usize,
     target: Option<usize>,
@@ -3041,9 +3171,10 @@ pub(crate) fn prefill_needs_dspark_seed(    start_pos: usize,
         return true;
     }
     if let Some(t) = target
-        && end_pos.saturating_add(WINDOW_RING_CAP) >= t {
-            return true;
-        }
+        && end_pos.saturating_add(WINDOW_RING_CAP) >= t
+    {
+        return true;
+    }
     false
 }
 
@@ -3210,8 +3341,10 @@ impl DsparkSlotWindowState {
         committed_tokens: usize,
         dspark_loaded: crate::dspark_control::DsparkAvailability,
     ) {
-        if matches!(dspark_loaded, crate::dspark_control::DsparkAvailability::Ready)
-            && batch_size_overlaps_dspark_seed(step_batch_tokens)
+        if matches!(
+            dspark_loaded,
+            crate::dspark_control::DsparkAvailability::Ready
+        ) && batch_size_overlaps_dspark_seed(step_batch_tokens)
         {
             let next = self.seeded_len.saturating_add(committed_tokens);
             self.seeded_len = if next > WINDOW_RING_CAP {
@@ -3291,14 +3424,8 @@ pub fn prefill_chunk_dspark_seeded_tail(
             is_final || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
         return if seed_dspark { k } else { 0 };
     }
-    let yoco = prefill_yoco_decoder_window(
-        start_pos,
-        k,
-        prompt_len,
-        is_final,
-        shared_target,
-        n_layers,
-    );
+    let yoco =
+        prefill_yoco_decoder_window(start_pos, k, prompt_len, is_final, shared_target, n_layers);
     let encoder_only = yoco.active_layers <= ENC_SWA_LAYERS && n_layers > ENC_SWA_LAYERS;
     let need_dspark = !encoder_only
         && (in_warmup
@@ -3372,9 +3499,7 @@ pub(crate) fn schedule_dspark_varlen_by_confidence<const K: usize>(
             cands.push((cum, s * K + j, s));
         }
     }
-    cands.sort_by(|a, b| {
-        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-    });
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for &(_, _, s) in cands.iter().take(extra_budget) {
         lens[s] += 1;
     }
@@ -3420,7 +3545,8 @@ pub const DSPARK_BATCH_META_BASE: usize = 24;
 pub(super) fn dp_prob_dspark_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("SAGE_DP_PROB_DSPARK").map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        std::env::var("SAGE_DP_PROB_DSPARK")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -3694,7 +3820,7 @@ const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; //
 
 #[derive(Debug)]
 struct WindowBlock {
-    window_kv: Vec<u8>,             // [40, 128, 528] = 2.70 MiB plain Grace RAM (0 cudaHostAlloc!)
+    window_kv: Vec<u8>, // [40, 128, 528] = 2.70 MiB plain Grace RAM (0 cudaHostAlloc!)
     mtp_window_kv: Option<Vec<u8>>, // [3, 128, 528] = 0.20 MiB plain Grace RAM
     approx_bytes: usize,
 }
@@ -3710,7 +3836,7 @@ struct PendingWinBlock {
 /// One ping-pong bank of pre-allocated pinned Grace UVA bounce buffers for async D2H `WindowBlock` capture.
 #[derive(Debug)]
 struct WinBlockBounceBank {
-    window_kv: UvaPinnedBuf<u8>,     // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 528] (~87 MiB Grace RAM)
+    window_kv: UvaPinnedBuf<u8>, // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 528] (~87 MiB Grace RAM)
     mtp_window_kv: UvaPinnedBuf<u8>, // [MAX_MTP_BOUNCE_SLOTS, 3, 128, 528] (~0.8 MiB Grace RAM)
     ready_ev: CudaEvent,
     dma_in_flight: bool,
@@ -3816,14 +3942,15 @@ impl WinBlockBouncePool {
         let win_sl = bank.window_kv.as_slice();
         let mtp_sl = bank.mtp_window_kv.as_slice();
         if jobs.len() >= 2 {
-            jobs.par_iter_mut().for_each(|(p, window_kv, mtp_window_kv)| {
-                let w_off = p.bounce_slot * win_blk_bytes;
-                fill_u8_vec(window_kv, &win_sl[w_off..w_off + win_blk_bytes]);
-                if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
-                    let m_off = ms * mtp_blk_bytes;
-                    fill_u8_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_bytes]);
-                }
-            });
+            jobs.par_iter_mut()
+                .for_each(|(p, window_kv, mtp_window_kv)| {
+                    let w_off = p.bounce_slot * win_blk_bytes;
+                    fill_u8_vec(window_kv, &win_sl[w_off..w_off + win_blk_bytes]);
+                    if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
+                        let m_off = ms * mtp_blk_bytes;
+                        fill_u8_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_bytes]);
+                    }
+                });
         } else if let Some((p, window_kv, mtp_window_kv)) = jobs.first_mut() {
             let w_off = p.bounce_slot * win_blk_bytes;
             fill_u8_vec(window_kv, &win_sl[w_off..w_off + win_blk_bytes]);
@@ -3890,7 +4017,11 @@ fn alloc_u8_uninit_cap_thp(len: usize) -> Vec<u8> {
         // SAFETY: the range handed to `madvise` starts page-aligned inside the buffer just
         // allocated and cannot alias other live host state.
         unsafe {
-            let _ = madvise(addr_ptr_mut::<core::ffi::c_void>(page_aligned), adj_len, MADV_HUGEPAGE);
+            let _ = madvise(
+                addr_ptr_mut::<core::ffi::c_void>(page_aligned),
+                adj_len,
+                MADV_HUGEPAGE,
+            );
         }
     }
     v
@@ -3918,7 +4049,11 @@ fn fill_u8_vec(dst: &mut Vec<u8>, src: &[u8]) {
             dst.set_len(src.len());
         }
     } else {
-        debug_assert_eq!(dst.len(), src.len(), "the buffer lengths and strides must agree");
+        debug_assert_eq!(
+            dst.len(),
+            src.len(),
+            "the buffer lengths and strides must agree"
+        );
         par_copy_u8(dst.as_mut_slice(), src);
     }
 }
@@ -3935,7 +4070,11 @@ fn u8_copy_alloc_thp(src: &[u8]) -> Vec<u8> {
 #[inline]
 fn par_copy_u8(dst: &mut [u8], src: &[u8]) {
     const PAR_THRESHOLD: usize = 1024 * 1024; // 1 MiB
-    debug_assert_eq!(dst.len(), src.len(), "the buffer lengths and strides must agree");
+    debug_assert_eq!(
+        dst.len(),
+        src.len(),
+        "the buffer lengths and strides must agree"
+    );
     if dst.len() < PAR_THRESHOLD {
         dst.copy_from_slice(src);
     } else {
@@ -3961,8 +4100,8 @@ struct PrefixSnapshot {
     window_blocks: Vec<Arc<WindowBlock>>,
     /// Refcounted physical page IDs per KV source (`0..4`) covering `[0 .. ceil(comp_len / 256))`.
     kv_pages: [Vec<u32>; 4],
-    comp_kv_state: Vec<Vec<f32>>,   // 3 x [32, 512]
-    comp_sc_state: Vec<Vec<f32>>,   // 3 x [32, 512]
+    comp_kv_state: Vec<Vec<f32>>, // 3 x [32, 512]
+    comp_sc_state: Vec<Vec<f32>>, // 3 x [32, 512]
     approx_bytes: usize,
     last_used: u64,
     hit_count: u64,
@@ -4031,9 +4170,11 @@ pub(crate) fn prefill_chunk_needs_dspark_seed(
         return true;
     }
     if let Some(t) = shared_target
-        && cur < t && end > t.saturating_sub(WINDOW_RING_CAP) {
-            return true;
-        }
+        && cur < t
+        && end > t.saturating_sub(WINDOW_RING_CAP)
+    {
+        return true;
+    }
     false
 }
 
@@ -4063,9 +4204,11 @@ pub(crate) fn prefill_block_has_dspark_seed(
         return true;
     }
     if let Some(t) = shared_target
-        && end_pos <= t && blk_start >= t.saturating_sub(WINDOW_RING_CAP) {
-            return true;
-        }
+        && end_pos <= t
+        && blk_start >= t.saturating_sub(WINDOW_RING_CAP)
+    {
+        return true;
+    }
     false
 }
 
@@ -4355,7 +4498,11 @@ impl Drop for Gb300ModelRunner {
     }
 }
 
-fn load_u16_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Result<DeviceBuf<u16>> {
+fn load_u16_hbm(
+    store: &SafetensorsStore,
+    name: &str,
+    stream: &CudaStream,
+) -> Result<DeviceBuf<u16>> {
     let bytes = store.tensor_bytes(name)?;
     let slice: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
     DeviceBuf::from_slice(slice, stream)
@@ -4367,7 +4514,11 @@ fn load_u16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u16
     UvaPinnedBuf::from_slice(slice)
 }
 
-fn load_f32_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Result<DeviceBuf<f32>> {
+fn load_f32_hbm(
+    store: &SafetensorsStore,
+    name: &str,
+    stream: &CudaStream,
+) -> Result<DeviceBuf<f32>> {
     let bytes = store.tensor_bytes(name)?;
     let slice: &[f32] = alined_slice(bytes).with_context(|| format!("f32 tensor {name}"))?;
     DeviceBuf::from_slice(slice, stream)
@@ -4463,6 +4614,12 @@ fn populate_nvfp4_wht16(w: &mut Fp8Weight, stream: &CudaStream) -> Result<()> {
         scale_swizzled: nv_scale,
         alpha: ALPHA,
     });
+    if dense_wht16_drop_fp8_env() {
+        stream.sync()?;
+        w.weight = DeviceBuf::alloc(0)?;
+        w.scale = DeviceBuf::alloc(0)?;
+        w.scale_swizzled = DeviceBuf::alloc(0)?;
+    }
     Ok(())
 }
 
@@ -4537,9 +4694,15 @@ fn load_stacked3_fp8_hbm(
     let s1_b = store.tensor_bytes(&format!("{p1}.scale"))?;
     let w2_b = store.tensor_bytes(&format!("{p2}.weight"))?;
     let s2_b = store.tensor_bytes(&format!("{p2}.scale"))?;
-    let m0 = store.get_meta(&format!("{p0}.weight")).context("stacked3 fp8 p0")?;
-    let m1 = store.get_meta(&format!("{p1}.weight")).context("stacked3 fp8 p1")?;
-    let m2 = store.get_meta(&format!("{p2}.weight")).context("stacked3 fp8 p2")?;
+    let m0 = store
+        .get_meta(&format!("{p0}.weight"))
+        .context("stacked3 fp8 p0")?;
+    let m1 = store
+        .get_meta(&format!("{p1}.weight"))
+        .context("stacked3 fp8 p1")?;
+    let m2 = store
+        .get_meta(&format!("{p2}.weight"))
+        .context("stacked3 fp8 p2")?;
     ensure!(
         m0.shape[1] == m1.shape[1] && m0.shape[1] == m2.shape[1],
         "stacked3 fp8 K mismatch: {}, {}, {}",
@@ -4605,8 +4768,12 @@ fn load_stacked_fp8_w13_hbm(
     let s1_b = store.tensor_bytes(&format!("{p1}.scale"))?;
     let w3_b = store.tensor_bytes(&format!("{p3}.weight"))?;
     let s3_b = store.tensor_bytes(&format!("{p3}.scale"))?;
-    let m1 = store.get_meta(&format!("{p1}.weight")).context("stacked fp8 p1")?;
-    let m3 = store.get_meta(&format!("{p3}.weight")).context("stacked fp8 p2")?;
+    let m1 = store
+        .get_meta(&format!("{p1}.weight"))
+        .context("stacked fp8 p1")?;
+    let m3 = store
+        .get_meta(&format!("{p3}.weight"))
+        .context("stacked fp8 p2")?;
     let n = m1.shape[0] + m3.shape[0];
     let k = m1.shape[1];
     let mut w_all = Vec::with_capacity(w1_b.len() + w3_b.len());
@@ -4728,7 +4895,9 @@ fn load_stacked_fp8_w13_hbm_sliced(
     let s1_b = store.tensor_bytes(&format!("{p1}.scale"))?;
     let w3_b = store.tensor_bytes(&format!("{p3}.weight"))?;
     let s3_b = store.tensor_bytes(&format!("{p3}.scale"))?;
-    let m1 = store.get_meta(&format!("{p1}.weight")).context("stacked fp8 p1")?;
+    let m1 = store
+        .get_meta(&format!("{p1}.weight"))
+        .context("stacked fp8 p1")?;
     let full_n = m1.shape[0];
     let k = m1.shape[1];
     let full_n_blks = full_n / 32;
@@ -4818,16 +4987,16 @@ fn load_layer_slabs(
     // Cov-EPLB (arXiv:2611.11402) + Wave 23C skew-weighted D'Hondt hot-expert replication:
     // rank experts by hotness and partition across `expert_ep_size` groups via tier-by-tier weight-space
     // cosine-similarity graph coloring, optionally replicating top hot experts into spare VRAM.
-    let local_placements: Vec<cov_eplb::LocalExpertPlacement> = if max_experts == ds41::N_ROUTED_EXPERTS
+    let local_placements: Vec<cov_eplb::LocalExpertPlacement> = if max_experts
+        == ds41::N_ROUTED_EXPERTS
         && let (Ok(bias_bytes), Ok(w_bytes)) = (
             store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
             store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
-        )
-    {
-        let biases: &[f32] = alined_slice(bias_bytes)
-            .with_context(|| format!("{p}.ffn.gate.bias"))?;
-        let w_u16: &[u16] = alined_slice(w_bytes)
-            .with_context(|| format!("{p}.ffn.gate.weight"))?;
+        ) {
+        let biases: &[f32] =
+            alined_slice(bias_bytes).with_context(|| format!("{p}.ffn.gate.bias"))?;
+        let w_u16: &[u16] =
+            alined_slice(w_bytes).with_context(|| format!("{p}.ffn.gate.weight"))?;
         cov_eplb::rank_and_partition_experts_with_replicas(
             w_u16,
             biases,
@@ -4933,7 +5102,11 @@ fn load_layer_slabs(
     for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
         hbm_slot_of[orig_e] = dim_i16(slot_idx);
     }
-    let uva_total_slots = if uva_exp > 0 { uva_exp + spare_uva_cnt } else { 0 };
+    let uva_total_slots = if uva_exp > 0 {
+        uva_exp + spare_uva_cnt
+    } else {
+        0
+    };
     let uva_next_spare_slot = uva_exp;
     let uva_expert_slab = if uva_exp > 0 {
         on_phase("Allocating Grace cold weight slabs");
@@ -5065,9 +5238,7 @@ fn load_layer_slabs(
     };
 
     on_phase("Loading dense checkpoint weights & FP8 scale layouts");
-    let engram = if max_experts == ds41::N_ROUTED_EXPERTS
-        && (layer_id == 1 || layer_id == 14)
-    {
+    let engram = if max_experts == ds41::N_ROUTED_EXPERTS && (layer_id == 1 || layer_id == 14) {
         Some(EngramLayerWeights {
             layer_hash_idx: usize::from(layer_id != 1),
             wkv: load_fp8_hbm(store, &format!("{p}.engram.wkv"), stream)?,
@@ -5078,10 +5249,10 @@ fn load_layer_slabs(
         None
     };
 
-    let compressor = if max_experts == ds41::N_ROUTED_EXPERTS
-        && matches!(layer_id, 2 | 8 | 14 | 20)
+    let compressor = if max_experts == ds41::N_ROUTED_EXPERTS && matches!(layer_id, 2 | 8 | 14 | 20)
     {
-        let src_i = kv_src_idx.expect("compressor layers carry a KV source index");        Some(CompressorWeights {
+        let src_i = kv_src_idx.expect("compressor layers carry a KV source index");
+        Some(CompressorWeights {
             ratio: compress_ratio,
             kv_src_idx: src_i,
             wkv: load_u16_hbm(store, &format!("{p}.attn.compressor.wkv.weight"), stream)?,
@@ -5129,7 +5300,8 @@ fn load_layer_slabs(
             } else {
                 None
             },
-            kv_src_idx: kv_src_idx.expect("compressor layers carry a KV source index"),            ratio: compress_ratio,
+            kv_src_idx: kv_src_idx.expect("compressor layers carry a KV source index"),
+            ratio: compress_ratio,
         })
     } else {
         None
@@ -5339,10 +5511,10 @@ impl DsparkState {
         let (markov_head, markov_head_full_uva) = if markov_head_sharded {
             let raw = store.tensor_bytes("mtp.2.markov_head.head.weight")?;
             let row_bytes = ds41::DSPARK_MARKOV_RANK * 2;
-            let slice_bytes = &raw[head_vocab_offset * row_bytes
-                ..(head_vocab_offset + head_local_vocab) * row_bytes];
-            let slice_u16: &[u16] = alined_slice(slice_bytes)
-                .context("sharded markov_head u16 alignment")?;
+            let slice_bytes = &raw
+                [head_vocab_offset * row_bytes..(head_vocab_offset + head_local_vocab) * row_bytes];
+            let slice_u16: &[u16] =
+                alined_slice(slice_bytes).context("sharded markov_head u16 alignment")?;
             let shard = DeviceBuf::from_slice(slice_u16, stream)?;
             (shard, None)
         } else {
@@ -5354,8 +5526,15 @@ impl DsparkState {
         let markov_emb_tmp_init =
             vec![0u16; DSPARK_DP_CHUNK_MAX_STREAMS.max(1024) * ds41::DSPARK_MARKOV_RANK];
         let markov_emb_tmp = DeviceBuf::from_slice(&markov_emb_tmp_init, stream)?;
-        let confidence_weight = if store.tensor_bytes("mtp.2.confidence_head.proj.weight").is_ok() {
-            Some(load_u16_hbm(store, "mtp.2.confidence_head.proj.weight", stream)?)
+        let confidence_weight = if store
+            .tensor_bytes("mtp.2.confidence_head.proj.weight")
+            .is_ok()
+        {
+            Some(load_u16_hbm(
+                store,
+                "mtp.2.confidence_head.proj.weight",
+                stream,
+            )?)
         } else {
             None
         };
@@ -5366,7 +5545,9 @@ impl DsparkState {
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let local_n_exp = if expert_ep_size > 1 {
-            (0..n_exp).filter(|pos| pos % expert_ep_size == expert_ep_rank).count()
+            (0..n_exp)
+                .filter(|pos| pos % expert_ep_size == expert_ep_rank)
+                .count()
         } else {
             n_exp
         };
@@ -5399,10 +5580,10 @@ impl DsparkState {
                 store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
                 store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
             ) {
-                let biases: &[f32] = alined_slice(bias_bytes)
-                    .with_context(|| format!("{p}.ffn.gate.bias"))?;
-                let w_u16: &[u16] = alined_slice(w_bytes)
-                    .with_context(|| format!("{p}.ffn.gate.weight"))?;
+                let biases: &[f32] =
+                    alined_slice(bias_bytes).with_context(|| format!("{p}.ffn.gate.bias"))?;
+                let w_u16: &[u16] =
+                    alined_slice(w_bytes).with_context(|| format!("{p}.ffn.gate.weight"))?;
                 cov_eplb::rank_and_partition_experts(
                     w_u16,
                     biases,
@@ -5413,7 +5594,9 @@ impl DsparkState {
                     expert_ep_rank,
                 )
             } else if expert_ep_size > 1 {
-                (0..n_exp).filter(|&pos| pos % expert_ep_size == expert_ep_rank).collect()
+                (0..n_exp)
+                    .filter(|&pos| pos % expert_ep_size == expert_ep_rank)
+                    .collect()
             } else {
                 (0..n_exp).collect()
             };
@@ -5567,9 +5750,8 @@ impl DsparkState {
             });
         }
 
-        let mut window_kv = DeviceBuf::alloc(
-            ds41::NUM_MTP_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES,
-        )?;
+        let mut window_kv =
+            DeviceBuf::alloc(ds41::NUM_MTP_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES)?;
         window_kv.zero_async(stream)?;
 
         let max_k = crate::dspark_control::DSPARK_MAX_K;
@@ -5623,9 +5805,7 @@ impl DsparkState {
             d_draft_pos: UvaPinnedBuf::alloc(max_k)?,
             d_draft_slots: UvaPinnedBuf::alloc(max_k)?,
             d_start_pos: UvaPinnedBuf::alloc(1)?,
-            d_topk_idxs: DeviceBuf::alloc(
-                dspark_dp_tokens * (ds41::SLIDING_WINDOW + max_k),
-            )?,
+            d_topk_idxs: DeviceBuf::alloc(dspark_dp_tokens * (ds41::SLIDING_WINDOW + max_k))?,
             d_out_ids: UvaPinnedBuf::alloc(max_k + 1)?,
             d_batch_draft_tids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_batch_draft_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
@@ -5667,9 +5847,7 @@ impl DsparkState {
             d_dp_prob_verify_q_meta: UvaPinnedBuf::alloc(
                 DSPARK_MAX_DP_PROB_BATCH_STREAMS * max_k * 3,
             )?,
-            d_dp_prob_verify_prev_toks: UvaPinnedBuf::alloc(
-                DSPARK_DP_CHUNK_MAX_STREAMS * max_k,
-            )?,
+            d_dp_prob_verify_prev_toks: UvaPinnedBuf::alloc(DSPARK_DP_CHUNK_MAX_STREAMS * max_k)?,
             d_dp_prob_out_toks: UvaPinnedBuf::alloc(
                 DSPARK_MAX_DP_PROB_BATCH_STREAMS * (max_chained_k + 1),
             )?,
@@ -5742,7 +5920,10 @@ impl Gb300ModelRunner {
             &mut |_| {},
         )?;
         ensure!(hbm_exp == 12, "probe must have 12 HBM3e experts (75%)");
-        ensure!(uva_exp == 4, "probe must have 4 Grace-C2C UVA experts (25%)");
+        ensure!(
+            uva_exp == 4,
+            "probe must have 4 Grace-C2C UVA experts (25%)"
+        );
         let final_norm = load_u16_hbm(store, "norm.weight", &stream)?;
         let rope_cos_sin = precompute_yarn_cos_sin_gddr7(
             ds41::QK_ROPE_HEAD_DIM,
@@ -5901,13 +6082,16 @@ impl Gb300ModelRunner {
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn load_full_with_engram<F: FnMut(&str)>(
-        store: &Arc<SafetensorsStore>,        engram_hasher: Option<Arc<EngramHasher>>,
+        store: &Arc<SafetensorsStore>,
+        engram_hasher: Option<Arc<EngramHasher>>,
         max_batch: usize,
         mut on_phase: F,
     ) -> Result<Self> {
-        let store_ref: &SafetensorsStore = store;        Self::load_full_inner(
+        let store_ref: &SafetensorsStore = store;
+        Self::load_full_inner(
             store_ref,
-            Some(Arc::clone(store)),            engram_hasher,
+            Some(Arc::clone(store)),
+            engram_hasher,
             max_batch,
             &mut on_phase,
         )
@@ -5981,7 +6165,9 @@ impl Gb300ModelRunner {
         let embed_weight = Some(Arc::new(load_u16_uva(store, "embed.weight")?));
         let vision = match crate::vision::VisionState::load(store) {
             Ok(Some(v)) => {
-                info!("Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (portable pinned DDR5, 0 VRAM)");
+                info!(
+                    "Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (portable pinned DDR5, 0 VRAM)"
+                );
                 Some(Arc::new(v))
             }
             Ok(None) => None,
@@ -5993,8 +6179,8 @@ impl Gb300ModelRunner {
 
         store.advise_engram_random();
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
-        let dp_attn_enabled = ep_size > 1
-            && std::env::var("SAGE_DP_ATTN").ok().as_deref() != Some("0");
+        let dp_attn_enabled =
+            ep_size > 1 && std::env::var("SAGE_DP_ATTN").ok().as_deref() != Some("0");
         let narrow_max_slots = if dp_attn_enabled && (ep_size == 2 || ep_size == 4) {
             NARROW_MAX_SLOTS
         } else {
@@ -6008,9 +6194,7 @@ impl Gb300ModelRunner {
                 .min()
                 .map_or(0.0, |b| size_f64(b) / (1024.0 * 1024.0 * 1024.0));
             let est_local_expert_gib = size_f64(
-                ds41::NUM_HIDDEN_LAYERS
-                    * ds41::N_ROUTED_EXPERTS.div_ceil(ep_size)
-                    * EXP_STRIDE,
+                ds41::NUM_HIDDEN_LAYERS * ds41::N_ROUTED_EXPERTS.div_ceil(ep_size) * EXP_STRIDE,
             ) / (1024.0 * 1024.0 * 1024.0);
             let est_post_weight_free_gib = min_gpu_free_gib - (10.5 + est_local_expert_gib);
             let vram_lmb_cap = if total_free_gib < 240.0 {
@@ -6071,9 +6255,12 @@ impl Gb300ModelRunner {
         let local_step_max = local_step_cap.max(max_batch);
         let attn_strip_max = attn_strip_cap.clamp(max_batch, local_step_max);
         let shared_kvpark_l3 = kvpark_l3::KvParkL3::open_default().map(Arc::new);
-        let shared_dp_l1_index = dp_attn_enabled.then(|| Arc::new(prefix_cache::DpL1PrefixIndex::new()));
+        let shared_dp_l1_index =
+            dp_attn_enabled.then(|| Arc::new(prefix_cache::DpL1PrefixIndex::new()));
         let shared_dp_slot_prefix_group: Option<Arc<[AtomicU64]>> = dp_attn_enabled.then(|| {
-            let v: Vec<AtomicU64> = (0..max_batch * ep_size).map(|_| AtomicU64::new(0)).collect();
+            let v: Vec<AtomicU64> = (0..max_batch * ep_size)
+                .map(|_| AtomicU64::new(0))
+                .collect();
             Arc::from(v)
         });
         let shared_ep_barrier = (ep_size > 1).then(|| Arc::new(std::sync::Barrier::new(ep_size)));
@@ -6126,8 +6313,18 @@ impl Gb300ModelRunner {
             let w1 = st.tensor_bytes("layers.14.engram.embed.weight")?;
             let s1 = st.tensor_bytes("layers.14.engram.embed.scale")?;
             Some([
-                (ptr_usize(w0.as_ptr()), w0.len(), ptr_usize(s0.as_ptr()), s0.len()),
-                (ptr_usize(w1.as_ptr()), w1.len(), ptr_usize(s1.as_ptr()), s1.len()),
+                (
+                    ptr_usize(w0.as_ptr()),
+                    w0.len(),
+                    ptr_usize(s0.as_ptr()),
+                    s0.len(),
+                ),
+                (
+                    ptr_usize(w1.as_ptr()),
+                    w1.len(),
+                    ptr_usize(s1.as_ptr()),
+                    s1.len(),
+                ),
             ])
         } else {
             None
@@ -6150,8 +6347,7 @@ impl Gb300ModelRunner {
         let max_prog_needed_cluster = AtomicUsize::new(0);
         let max_mxfp4_needed_cluster = AtomicUsize::new(0);
 
-        let mut rank_results: Vec<Option<Result<Box<Self>>>> =
-            (0..ep_size).map(|_| None).collect();
+        let mut rank_results: Vec<Option<Result<Box<Self>>>> = (0..ep_size).map(|_| None).collect();
 
         std::thread::scope(|scope| {
             let gpu_ids = &mesh.gpu_ids;
@@ -6303,14 +6499,21 @@ impl Gb300ModelRunner {
                             15 * 1024 * 1024 * 1024usize + extra_high_batch_reserve
                         };
                         let dense_nvfp4_mode = DenseWht16Nvfp4Mode::from_env();
+                        let dense_wht16_drop_fp8 = dense_wht16_drop_fp8_env()
+                            && !matches!(dense_nvfp4_mode, DenseWht16Nvfp4Mode::Off);
                         let dense_nvfp4_extra_bytes =
                             dense_nvfp4_mode.estimated_extra_vram_bytes(dp_shared_full, ep_size);
-                        let avail_for_experts = free_after_head_b.saturating_sub(
-                            HBM_BACKBONE_DENSE_ESTIMATE_BYTES
-                                + full_shared_extra_bytes
-                                + dense_nvfp4_extra_bytes
-                                + post_reserve,
-                        );
+                        let dense_nvfp4_reclaim_bytes = if dense_wht16_drop_fp8 {
+                            dense_nvfp4_mode.estimated_dropped_fp8_bytes(dp_shared_full, ep_size)
+                        } else {
+                            0
+                        };
+                        let backbone_and_dense_bytes = (HBM_BACKBONE_DENSE_ESTIMATE_BYTES
+                            + full_shared_extra_bytes
+                            + dense_nvfp4_extra_bytes)
+                            .saturating_sub(dense_nvfp4_reclaim_bytes);
+                        let avail_for_experts = free_after_head_b
+                            .saturating_sub(backbone_and_dense_bytes + post_reserve);
                         let raw_hbm_slots = avail_for_experts / expert_layout.stride;
                         let req_replicas_total = std::env::var("SAGE_EPLB_REPLICA_EXPERTS")
                             .ok()
@@ -6432,7 +6635,11 @@ impl Gb300ModelRunner {
 
                         // Wave 39B: Boot-time K-sliced `wo_b_tp` (`[5120, 8192 / ep_size]`, ~413 MiB/GPU
                         // at EP=4) allocated BEFORE KV pool sizing so the pure-GDDR7 KV pool trims cleanly.
-                        if dp_attn_enabled && (ep_size == 2 || ep_size == 4) && uva_total == 0 {
+                        if dp_attn_enabled
+                            && (ep_size == 2 || ep_size == 4)
+                            && (uva_total == 0
+                                || (dense_wht16_drop_fp8 && dense_nvfp4_mode.convert_wo()))
+                        {
                             for (lid, layer) in layers.iter_mut().enumerate() {
                                 layer.wo_b_tp = Some(load_fp8_hbm_k_sliced(
                                     store,
@@ -6944,6 +7151,7 @@ impl Gb300ModelRunner {
                                     .map_or(0, |d| d.dp_prob_max_streams),
                                 dp_shared_full,
                                 dense_wht16_nvfp4 = dense_nvfp4_mode.as_str(),
+                                dense_wht16_drop_fp8,
                                 moe_outlier16_w4a4 = dp_attn::moe_outlier16_w4a4_enabled(),
                                 moe_outlier16_hybrid_w2 = dp_attn::moe_outlier16_hybrid_w2_enabled(),
                                 prefill_max_m = prefill_scratch.as_ref().map_or(16, |p| p.max_m),
@@ -7199,8 +7407,7 @@ impl Gb300ModelRunner {
                                 std::thread::sleep(std::time::Duration::from_secs(5));
                                 let (warmed_bytes, elapsed_s) =
                                     ds_weights::warm_engram_shards_into_ram(&engram_paths);
-                                let residency_pct =
-                                    ds_weights::engram_residency_pct(&engram_paths);
+                                let residency_pct = ds_weights::engram_residency_pct(&engram_paths);
                                 let warmed_gib =
                                     wide_f64(warmed_bytes) / (1024.0 * 1024.0 * 1024.0);
                                 let bw_gbs = if elapsed_s > 0.0 {
@@ -7242,7 +7449,9 @@ impl Gb300ModelRunner {
     #[inline]
     #[must_use]
     pub fn uva_cold_frac(&self) -> f32 {
-        let total = self.loaded_hbm_experts.saturating_add(self.loaded_uva_experts);
+        let total = self
+            .loaded_hbm_experts
+            .saturating_add(self.loaded_uva_experts);
         if total == 0 {
             0.0
         } else {
@@ -7416,9 +7625,7 @@ impl Gb300ModelRunner {
             std::sync::atomic::fence(Ordering::Release);
         }
     }
-
 }
-
 
 #[cfg(test)]
 fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> Result<u32> {
@@ -7502,7 +7709,9 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
 /// (deterministic across runs and batch orders) or advance `fallback_rng` when unseeded.
 #[inline]
 pub fn init_rng_state(seed: Option<u64>, fallback_rng: &mut u64) -> u64 {
-    let raw = if let Some(s) = seed { s.wrapping_add(0x9E37_79B9_7F4A_7C15) } else {
+    let raw = if let Some(s) = seed {
+        s.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    } else {
         *fallback_rng = fallback_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
         *fallback_rng
     };
@@ -7519,7 +7728,8 @@ fn next_uniform_f32(rng_state: &mut u64) -> f32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    wide_f32(z >> 40) / id_f32(1u32 << 24)}
+    wide_f32(z >> 40) / id_f32(1u32 << 24)
+}
 
 #[cfg(test)]
 fn argmax_logits(logits: &[f32]) -> Result<u32> {
@@ -7531,7 +7741,9 @@ fn argmax_logits(logits: &[f32]) -> Result<u32> {
             best_idx = Some(token_u32(i));
         }
     }
-    if let Some(idx) = best_idx { Ok(idx) } else {
+    if let Some(idx) = best_idx {
+        Ok(idx)
+    } else {
         let nan = logits.iter().filter(|v| v.is_nan()).count();
         let inf = logits.iter().filter(|v| v.is_infinite()).count();
         bail!(
@@ -7549,10 +7761,12 @@ pub(crate) fn sample_batch_logits(
     top_ps: &[f32],
     rng_state: &mut u64,
 ) -> Result<Vec<u32>> {
-
     let b = temperatures.len();
     ensure!(top_ps.len() == b, "top_ps must cover every packed row");
-    ensure!(logits.len() == b * vocab, "logits must cover every packed row");
+    ensure!(
+        logits.len() == b * vocab,
+        "logits must cover every packed row"
+    );
     let mut out = Vec::with_capacity(b);
     for i in 0..b {
         let row = &logits[i * vocab..(i + 1) * vocab];
@@ -7567,11 +7781,10 @@ pub(crate) fn sample_batch_logits(
     Ok(out)
 }
 
-
 pub mod arena_color;
 pub mod cacheslide;
-pub mod cpu_mxfp4;
 mod cov_eplb;
+pub mod cpu_mxfp4;
 mod decode;
 mod dp_attn;
 mod dspark;
@@ -7582,9 +7795,9 @@ mod layers;
 mod paged_kv;
 mod prefill;
 mod prefix_cache;
-pub(crate) mod tp_prefill;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tp_prefill;
 
 pub use cacheslide::{CacheSlidePendingJump, CacheSlideWindowTail, cacheslide_enabled};
 pub use paged_kv::{KV_PAGE_MASK, KV_PAGE_SHIFT, KV_PAGE_SIZE, PagedKvSource};

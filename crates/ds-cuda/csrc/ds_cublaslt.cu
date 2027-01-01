@@ -4606,6 +4606,79 @@ __global__ void __launch_bounds__(128, 4) bf16_to_wht16_nvfp4_swizzled_sm120_ker
     }
 }
 
+// Wave 64A: Fused SwiGLU(gate, up) + WHT-16 + NVFP4 block-16 swizzled quantizer directly into
+// `lt_ctx().act_fp8_aux` / `lt_ctx().act_sf_aux` for shared_w2 (prefill + decode, 0 MiB extra scratch,
+// zero BF16 `ffn_act` round-trip, bit-exact BF16 SwiGLU parity with `ds_swiglu_stacked_bf16`).
+__global__ void __launch_bounds__(128, 4) swiglu_stacked_w13_wht16_nvfp4_swizzled_sm120_kernel(
+    const uint16_t* __restrict__ w13_out, // [m, 2 * inter_dim]
+    uint8_t* __restrict__ dst_nvfp4,      // [m, inter_dim / 2]
+    uint8_t* __restrict__ dst_sf_swizzled,// [pad_m * pad_k16]
+    int m,
+    int inter_dim,
+    int pad_k16,
+    float swiglu_limit) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int blk = static_cast<int>(blockIdx.x) * 128 + tid;
+    const int k_blks16 = inter_dim >> 4;
+    const int k_half = inter_dim >> 1;
+
+    uint32_t sf_u32 = 0x38u; // unit scale 1.0 for padding rows/cols (never leave stale 0x7F NaN!)
+    ds_pdl_wait();
+    if (row < m && blk < k_blks16) {
+        const size_t row_off = static_cast<size_t>(row) * (static_cast<size_t>(inter_dim) << 1);
+        const uint16_t* g_ptr = w13_out + row_off + (blk << 4);
+        const uint16_t* u_ptr = g_ptr + inter_dim;
+        const uint4 gr0 = __ldg(reinterpret_cast<const uint4*>(g_ptr));
+        const uint4 gr1 = __ldg(reinterpret_cast<const uint4*>(g_ptr + 8));
+        const uint4 ur0 = __ldg(reinterpret_cast<const uint4*>(u_ptr));
+        const uint4 ur1 = __ldg(reinterpret_cast<const uint4*>(u_ptr + 8));
+        const __nv_bfloat162* gb0 = reinterpret_cast<const __nv_bfloat162*>(&gr0);
+        const __nv_bfloat162* gb1 = reinterpret_cast<const __nv_bfloat162*>(&gr1);
+        const __nv_bfloat162* ub0 = reinterpret_cast<const __nv_bfloat162*>(&ur0);
+        const __nv_bfloat162* ub1 = reinterpret_cast<const __nv_bfloat162*>(&ur1);
+        float v[16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 gf0 = __bfloat1622float2(gb0[j]);
+            float2 uf0 = __bfloat1622float2(ub0[j]);
+            float2 gf1 = __bfloat1622float2(gb1[j]);
+            float2 uf1 = __bfloat1622float2(ub1[j]);
+            if (swiglu_limit > 0.0f) {
+                gf0.x = fminf(gf0.x, swiglu_limit);
+                gf0.y = fminf(gf0.y, swiglu_limit);
+                uf0.x = fminf(fmaxf(uf0.x, -swiglu_limit), swiglu_limit);
+                uf0.y = fminf(fmaxf(uf0.y, -swiglu_limit), swiglu_limit);
+                gf1.x = fminf(gf1.x, swiglu_limit);
+                gf1.y = fminf(gf1.y, swiglu_limit);
+                uf1.x = fminf(fmaxf(uf1.x, -swiglu_limit), swiglu_limit);
+                uf1.y = fminf(fmaxf(uf1.y, -swiglu_limit), swiglu_limit);
+            }
+            v[j * 2 + 0] = bf16_to_f32(f32_to_bf16((gf0.x / (1.0f + expf(-gf0.x))) * uf0.x));
+            v[j * 2 + 1] = bf16_to_f32(f32_to_bf16((gf0.y / (1.0f + expf(-gf0.y))) * uf0.y));
+            v[8 + j * 2 + 0] = bf16_to_f32(f32_to_bf16((gf1.x / (1.0f + expf(-gf1.x))) * uf1.x));
+            v[8 + j * 2 + 1] = bf16_to_f32(f32_to_bf16((gf1.y / (1.0f + expf(-gf1.y))) * uf1.y));
+        }
+        lt_wht16_inplace(v);
+        const int a_deltas[5] = {0, -2, 1, 2, 3};
+        uint2 qfp4;
+        uint8_t sf_u43;
+        lt_quant_16x_f32_to_nvfp4_cands(v, 1.0f, a_deltas, qfp4, sf_u43);
+        *reinterpret_cast<uint2*>(dst_nvfp4 + static_cast<size_t>(row) * k_half + (blk << 3)) = qfp4;
+        sf_u32 = static_cast<uint32_t>(sf_u43);
+    }
+
+    // Coalesced 4-byte uint32_t store into Blackwell 128x4 swizzled scale tensor.
+    uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, sf_u32, 1);
+    uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, sf_u32, 2);
+    uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, sf_u32, 3);
+    if ((tid & 3) == 0 && blk < pad_k16) {
+        uint32_t packed4 = sf_u32 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        *reinterpret_cast<uint32_t*>(dst_sf_swizzled + swizzle_sf_idx(row, blk, pad_k16)) = packed4;
+    }
+    ds_pdl_trigger();
+}
+
 __global__ void __launch_bounds__(256, 4) mxfp8_to_wht16_nvfp4_swizzled_sm120_kernel(
     const uint8_t* __restrict__ src_fp8,
     const uint8_t* __restrict__ src_sf_ue8m0,
@@ -5008,6 +5081,83 @@ int ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
     }
     int qerr = ds_bf16_to_wht16_nvfp4_swizzled_sm120(
         a_bf16, lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux, m, k, 1.0f, stream);
+    if (qerr != 0) return qerr;
+    return cublaslt_nvfp4_gemm_bf16_prequant_impl(
+        lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux,
+        b_fp4_wht16, b_scale_ue4m3_swizzled,
+        c_bf16, m, n, k, alpha, true, stream);
+}
+
+int ds_swiglu_stacked_wht16_nvfp4_aux(
+    const uint16_t* w13_out,
+    int m,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream) {
+    if (m <= 0 || inter_dim <= 0) return 0;
+    if (w13_out == nullptr || (inter_dim & 15) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    lt_ctx().ensure_init();
+    const size_t need_fp4 = static_cast<size_t>(m) * static_cast<size_t>(inter_dim >> 1);
+    const size_t need_sf = ds_fp4_ue4m3_swizzled_scale_bytes(m, inter_dim);
+    if (need_fp4 > 4096ULL * 5120ULL || need_sf > 4ULL * 1024ULL * 1024ULL) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int k_blks16 = inter_dim >> 4;
+    const int pad_k16 = ((k_blks16 + 3) / 4) * 4;
+    const int pad_m = ((m + 127) / 128) * 128;
+    dim3 grid((pad_k16 + 127) / 128, pad_m);
+    return static_cast<int>(ds_launch_pdl(
+        swiglu_stacked_w13_wht16_nvfp4_swizzled_sm120_kernel,
+        grid, 128, 0, static_cast<cudaStream_t>(stream),
+        w13_out, lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux,
+        m, inter_dim, pad_k16, swiglu_limit));
+}
+
+int ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
+    ds_stream_t stream) {
+    if (m <= 0 || n <= 0) return 0;
+    lt_ctx().ensure_init();
+    return cublaslt_nvfp4_gemm_bf16_prequant_impl(
+        lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux,
+        b_fp4_wht16, b_scale_ue4m3_swizzled,
+        c_bf16, m, n, k, alpha, true, stream);
+}
+
+int ds_cublaslt_wht16_nvfp4_gemm_bf16_moe_prequant_aux(
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
+    ds_stream_t stream) {
+    if (m <= 0 || n <= 0) return 0;
+    if (b_fp4_wht16 == nullptr || b_scale_ue4m3_swizzled == nullptr ||
+        c_bf16 == nullptr || k <= 0 || (k & 31) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    lt_ctx().ensure_init();
+    const size_t need_fp4 = static_cast<size_t>(m) * static_cast<size_t>(k >> 1);
+    const size_t need_sf = ds_fp4_ue4m3_swizzled_scale_bytes(m, k);
+    if (need_fp4 > 4096ULL * 5120ULL || need_sf > 4ULL * 1024ULL * 1024ULL) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const uint8_t* moe_fp8 = nullptr;
+    const uint8_t* moe_sf = nullptr;
+    ds_moe_get_prequant_ptrs(m, k, &moe_fp8, &moe_sf);
+    int qerr = ds_mxfp8_to_wht16_nvfp4_swizzled_sm120(
+        moe_fp8, moe_sf, lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux,
+        m, k, 0, 1.0f, stream);
     if (qerr != 0) return qerr;
     return cublaslt_nvfp4_gemm_bf16_prequant_impl(
         lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux,

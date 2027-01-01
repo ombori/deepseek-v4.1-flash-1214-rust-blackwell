@@ -5,13 +5,14 @@ pub(crate) type DsparkDecodeReturn = Result<(Vec<u32>, [i64; 3], usize, [u64; 3]
 /// Batched twin of [`DsparkDecodeReturn`], one entry per decoded row.
 pub(crate) type DsparkBatchDecodeReturn = Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>>;
 
-use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_usize, idx_usize, ptr_usize,
+use crate::nums::{
+    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_usize, idx_usize, ptr_usize,
     ptr_usize_mut, total_u64,
 };
 
 use super::{
-    Context, DsparkBatchItem, ENC_SWA_LAYERS, FlightGuard, FlightPhase,
-    FlightSubop, Gb300ModelRunner, Instant, MAX_MTP_BOUNCE_SLOTS, MAX_PREFILL_GROUP,
+    Context, DsparkBatchItem, ENC_SWA_LAYERS, FlightGuard, FlightPhase, FlightSubop,
+    Gb300ModelRunner, Instant, MAX_MTP_BOUNCE_SLOTS, MAX_PREFILL_GROUP,
     MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, Ordering, PREFILL_DSPARK_TAIL_M,
     PREFILL_STAGE_MAX_PER_BANK, PREFILL_WIN_RING, PREFIX_WIN_BLOCK, PendingWinBlock,
     PrefetchedEngram, Result, WIN_KV_BYTES, WINDOW_RING_CAP, batch_chunk_tile_range, bf16,
@@ -61,9 +62,8 @@ fn gather_engram_layer_parallel(
     let n = tokens.len();
     let n_slices = (n / 512).clamp(1, 8);
     if n_slices <= 1 {
-        return hasher.hash_and_gather_dequant_bf16(
-            eng_idx, tokens, hists, w_bytes, s_bytes, out_bf16,
-        );
+        return hasher
+            .hash_and_gather_dequant_bf16(eng_idx, tokens, hists, w_bytes, s_bytes, out_bf16);
     }
     let slice_toks = n.div_ceil(n_slices);
     let first_err: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
@@ -79,12 +79,7 @@ fn gather_engram_layer_parallel(
             let err_ref = &first_err;
             scope.spawn(move || {
                 if let Err(e) = hasher.hash_and_gather_dequant_bf16(
-                    eng_idx,
-                    tok_chunk,
-                    hist_chunk,
-                    w_bytes,
-                    s_bytes,
-                    out_chunk,
+                    eng_idx, tok_chunk, hist_chunk, w_bytes, s_bytes, out_chunk,
                 ) {
                     let mut g = err_ref.lock();
                     if g.is_none() {
@@ -184,7 +179,8 @@ impl Gb300ModelRunner {
     #[expect(
         clippy::too_many_arguments,
         reason = "the prefill chunk needs the slot, the strip range, the tokens, the Engram history and the stream in one call site"
-    )]    #[expect(
+    )]
+    #[expect(
         clippy::fn_params_excessive_bools,
         reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
     )]
@@ -214,7 +210,10 @@ impl Gb300ModelRunner {
     ) -> Result<(Option<u32>, [i64; 3])> {
         let k = tokens.len();
         let max_k = self.max_prefill_chunk();
-        ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
+        ensure!(
+            k > 0 && k <= max_k,
+            "prefill chunk {k} must be in 1..={max_k}"
+        );
         let has_img = encoded_images.is_some_and(|imgs| !imgs.is_empty());
         // Keep short prompts (k < 64) on the warm B<=16 CUDA-Graph path for lowest short-TTFT
         // and hot-swap warmup; dispatch large chunks (or any chunk with image spans) to PrefillScratch.
@@ -273,12 +272,7 @@ impl Gb300ModelRunner {
             )?;
             Some(preds[k - 1])
         } else {
-            self.forward_real_prefill_step(
-                tokens,
-                &pos_ids[..k],
-                &seq_slots[..k],
-                &hists[..k],
-            )?;
+            self.forward_real_prefill_step(tokens, &pos_ids[..k], &seq_slots[..k], &hists[..k])?;
             None
         };
 
@@ -299,7 +293,8 @@ impl Gb300ModelRunner {
     #[expect(
         clippy::too_many_arguments,
         reason = "the large-chunk prefill needs the slot, the strip range, the tokens, the Engram history and the stream in one call site"
-    )]    #[expect(
+    )]
+    #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
@@ -401,8 +396,16 @@ impl Gb300ModelRunner {
         let dspark_cap = if yoco.dec_k > 0 { yoco.dec_k } else { k };
         let dspark_tail_m = dspark_cap.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
-        let enc_min_win_pos = self.slot_enc_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
-        let dec_min_win_pos = self.slot_dec_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
+        let enc_min_win_pos = self
+            .slot_enc_min_win_pos
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(0);
+        let dec_min_win_pos = self
+            .slot_dec_min_win_pos
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(0);
 
         // Capture encoder-only (layers 0..=20) 128-token `WindowBlock`s even on `encoder_only_chunk`
         // so arbitrary partial-prefix restores work across long (>8k) prompts too!
@@ -418,7 +421,10 @@ impl Gb300ModelRunner {
                 MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
             )
         };
-        debug_assert!(block_ids.len() <= MAX_WIN_BOUNCE_SLOTS, "the staging capacity must hold the request");
+        debug_assert!(
+            block_ids.len() <= MAX_WIN_BOUNCE_SLOTS,
+            "the staging capacity must hold the request"
+        );
         let mut block_mtp_slots: Vec<Option<usize>> = Vec::with_capacity(block_ids.len());
         let mut next_mtp_slot = 0usize;
         for &b_idx in &block_ids {
@@ -502,8 +508,12 @@ impl Gb300ModelRunner {
                 }
             }
             let ptrs = [
-                prefill.input_banks[idx].engram_emb_uva[0].as_mut_slice().as_mut_ptr(),
-                prefill.input_banks[idx].engram_emb_uva[1].as_mut_slice().as_mut_ptr(),
+                prefill.input_banks[idx].engram_emb_uva[0]
+                    .as_mut_slice()
+                    .as_mut_ptr(),
+                prefill.input_banks[idx].engram_emb_uva[1]
+                    .as_mut_slice()
+                    .as_mut_ptr(),
             ];
             let next_plan = if can_engram && !self.in_warmup && !self.is_probe_mode && !is_final {
                 next_tokens.and_then(|nt| {
@@ -613,7 +623,8 @@ impl Gb300ModelRunner {
                     let err_ref = &engram_err;
                     let next_ok_ref = &next_prefetched_ok;
                     let hasher_ref = hasher.as_ref();
-                    let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
+                    let next_job =
+                        next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
                     scope.spawn(move || {
                         let mut cur_failed = false;
                         if !cur_engram_done {
@@ -629,29 +640,24 @@ impl Gb300ModelRunner {
                                 // SAFETY: live portable pinned Engram staging buffer for `in_bank_idx`.
                                 let out_bf16: &mut [bf16] = unsafe {
                                     std::slice::from_raw_parts_mut(
-                                        addr_ptr_mut::<u16>(engram_dst_addrs[eng_idx]).cast::<bf16>(),
+                                        addr_ptr_mut::<u16>(engram_dst_addrs[eng_idx])
+                                            .cast::<bf16>(),
                                         engram_elems,
                                     )
                                 };
                                 if let Err(e) = gather_engram_layer_parallel(
-                                    hasher_ref,
-                                    eng_idx,
-                                    tokens,
-                                    hists_sl,
-                                    w_bytes,
-                                    s_bytes,
+                                    hasher_ref, eng_idx, tokens, hists_sl, w_bytes, s_bytes,
                                     out_bf16,
                                 ) {
                                     *err_ref.lock() = Some(e);
                                     cur_failed = true;
                                 }
                                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                                ready_ref[eng_idx].store(true, std::sync::atomic::Ordering::Release);
+                                ready_ref[eng_idx]
+                                    .store(true, std::sync::atomic::Ordering::Release);
                             }
                         }
-                        if !cur_failed
-                            && let Some((n_ptrs, nt, init_nh)) = next_job
-                        {
+                        if !cur_failed && let Some((n_ptrs, nt, init_nh)) = next_job {
                             let nk = nt.len();
                             let mut nhists = Vec::with_capacity(nk);
                             let mut ch = init_nh;
@@ -679,13 +685,7 @@ impl Gb300ModelRunner {
                                     )
                                 };
                                 if gather_engram_layer_parallel(
-                                    hasher_ref,
-                                    eng_idx,
-                                    nt,
-                                    &nhists,
-                                    w_bytes,
-                                    s_bytes,
-                                    out_bf16,
+                                    hasher_ref, eng_idx, nt, &nhists, w_bytes, s_bytes, out_bf16,
                                 )
                                 .is_err()
                                 {
@@ -882,13 +882,7 @@ impl Gb300ModelRunner {
                                 )
                             };
                             if let Err(e) = gather_engram_layer_parallel(
-                                hasher_ref,
-                                eng_idx,
-                                tokens,
-                                hists_sl,
-                                w_bytes,
-                                s_bytes,
-                                out_bf16,
+                                hasher_ref, eng_idx, tokens, hists_sl, w_bytes, s_bytes, out_bf16,
                             ) {
                                 *err_ref.lock() = Some(e);
                             }
@@ -973,10 +967,18 @@ impl Gb300ModelRunner {
             .expect("prefill_scratch checked Some");
         let in_bank = &prefill.input_banks[in_bank_idx];
         let win_bounce_win_ptr: *mut u8 = wb_bank_idx
-            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].window_kv.as_ptr().cast_mut()))
+            .and_then(|bi| {
+                self.win_bounce
+                    .as_ref()
+                    .map(|p| p.banks[bi].window_kv.as_ptr().cast_mut())
+            })
             .unwrap_or(std::ptr::null_mut());
         let win_bounce_mtp_ptr: *mut u8 = wb_bank_idx
-            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].mtp_window_kv.as_ptr().cast_mut()))
+            .and_then(|bi| {
+                self.win_bounce
+                    .as_ref()
+                    .map(|p| p.banks[bi].mtp_window_kv.as_ptr().cast_mut())
+            })
             .unwrap_or(std::ptr::null_mut());
         let s = self.stream.raw();
         let aux = self.aux_stream.raw();
@@ -1000,14 +1002,16 @@ impl Gb300ModelRunner {
         let hists_sl = &hists[..k];
         std::thread::scope(|scope| -> Result<()> {
             if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, engram_hasher)
-                && (!cur_engram_done || next_prefetch_plan.is_some()) {
-                    let ready_ref = &engram_ready;
-                    let err_ref = &engram_err;
-                    let next_ok_ref = &next_prefetched_ok;
-                    let next_done_ev = next_prefetch_plan
-                        .map(|(nb_idx, need_sync, _, _, _)| (need_sync, &prefill.input_banks[nb_idx].done_ev));
-                    let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
-                    scope.spawn(move || {
+                && (!cur_engram_done || next_prefetch_plan.is_some())
+            {
+                let ready_ref = &engram_ready;
+                let err_ref = &engram_err;
+                let next_ok_ref = &next_prefetched_ok;
+                let next_done_ev = next_prefetch_plan.map(|(nb_idx, need_sync, _, _, _)| {
+                    (need_sync, &prefill.input_banks[nb_idx].done_ev)
+                });
+                let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
+                scope.spawn(move || {
                         if !cur_engram_done {
                             for eng_idx in 0..2 {
                                 let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
@@ -1100,117 +1104,154 @@ impl Gb300ModelRunner {
                             }
                         }
                     });
-                }
+            }
 
             let active_layers = yoco.active_layers;
             for lid in 0..active_layers {
-            flight.set_layer(Some(byte_u8(lid)));
-            flight.set_subop(FlightSubop::GpuExec);
-            let layer = &self.layers[lid];
-            let is_last = lid + 1 == n_layers;
-            // DeepInfer YOCO Decoder SWA bounded replay: layers 0..=20 run on all `k` tokens,
-            // while consumer layers 21..39 compact to the trailing `yoco.dec_k` (~144) tokens.
-            let is_dec = lid >= ENC_SWA_LAYERS;
-            let l_off = if is_dec { yoco.dec_off } else { 0 };
-            let l_k = if is_dec { yoco.dec_k } else { k };
-            let l_m = count_i32(l_k);
-            let l_start_pos = start_pos + l_off;
-            let l_min_win_pos = if is_dec {
-                if yoco.dec_off > 0 {
-                    l_start_pos.max(dec_min_win_pos)
+                flight.set_layer(Some(byte_u8(lid)));
+                flight.set_subop(FlightSubop::GpuExec);
+                let layer = &self.layers[lid];
+                let is_last = lid + 1 == n_layers;
+                // DeepInfer YOCO Decoder SWA bounded replay: layers 0..=20 run on all `k` tokens,
+                // while consumer layers 21..39 compact to the trailing `yoco.dec_k` (~144) tokens.
+                let is_dec = lid >= ENC_SWA_LAYERS;
+                let l_off = if is_dec { yoco.dec_off } else { 0 };
+                let l_k = if is_dec { yoco.dec_k } else { k };
+                let l_m = count_i32(l_k);
+                let l_start_pos = start_pos + l_off;
+                let l_min_win_pos = if is_dec {
+                    if yoco.dec_off > 0 {
+                        l_start_pos.max(dec_min_win_pos)
+                    } else {
+                        dec_min_win_pos
+                    }
                 } else {
-                    dec_min_win_pos
-                }
-            } else {
-                enc_min_win_pos
-            };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let h_a_l = unsafe { h_a.add(l_off * hc_u * d_u) };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let h_alt_l = unsafe { h_b.add(l_off * hc_u * d_u) };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let pm_a_l = unsafe { pm_a.add(l_off * hc_u) };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let pm_alt_l = unsafe { pm_b.add(l_off * hc_u) };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let pos_l = unsafe { in_bank.d_pos_ids.as_ptr().add(l_off) };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let slot_l = unsafe { in_bank.d_seq_slots.as_ptr().add(l_off) };
-            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
-            let cand_l = unsafe {
-                prefill.cand_blocks.as_ptr().cast_mut().add(l_off * ds41::CANDIDATE_TOPK_BLOCKS)
-            };
-            let rope_ptr = if layer.compress_ratio == 0 {
-                self.rope_cos_sin_sw.as_ptr()
-            } else {
-                self.rope_cos_sin.as_ptr()
-            };
+                    enc_min_win_pos
+                };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let h_a_l = unsafe { h_a.add(l_off * hc_u * d_u) };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let h_alt_l = unsafe { h_b.add(l_off * hc_u * d_u) };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let pm_a_l = unsafe { pm_a.add(l_off * hc_u) };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let pm_alt_l = unsafe { pm_b.add(l_off * hc_u) };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let pos_l = unsafe { in_bank.d_pos_ids.as_ptr().add(l_off) };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let slot_l = unsafe { in_bank.d_seq_slots.as_ptr().add(l_off) };
+                // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+                let cand_l = unsafe {
+                    prefill
+                        .cand_blocks
+                        .as_ptr()
+                        .cast_mut()
+                        .add(l_off * ds41::CANDIDATE_TOPK_BLOCKS)
+                };
+                let rope_ptr = if layer.compress_ratio == 0 {
+                    self.rope_cos_sin_sw.as_ptr()
+                } else {
+                    self.rope_cos_sin.as_ptr()
+                };
 
-            if lid == 0 {
-                check_cuda(
-                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2d(
-                            pm_a.cast(),
-                            prefill.d_init_pre.as_ptr().cast(),
-                            k * hc_u * 4,
-                            s,
-                        )
-                    },
-                    "prefill_init_pre_mix",
-                )?;
-                if let Some(ref embed) = self.embed_weight {
+                if lid == 0 {
                     check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
                         unsafe {
-                            ffi::ds_embed_expand_hc_bf16(
-                                in_bank.d_token_ids.as_ptr(),
-                                embed.as_ptr(),
-                                h_a,
-                                m,
-                                d,
-                                hc,
+                            ffi::ds_cuda_memcpy_d2d(
+                                pm_a.cast(),
+                                prefill.d_init_pre.as_ptr().cast(),
+                                k * hc_u * 4,
                                 s,
                             )
                         },
-                        "prefill_embed_expand_hc",
+                        "prefill_init_pre_mix",
                     )?;
+                    if let Some(ref embed) = self.embed_weight {
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_embed_expand_hc_bf16(
+                                    in_bank.d_token_ids.as_ptr(),
+                                    embed.as_ptr(),
+                                    h_a,
+                                    m,
+                                    d,
+                                    hc,
+                                    s,
+                                )
+                            },
+                            "prefill_embed_expand_hc",
+                        )?;
+                    }
+                    if let (Some(vis), Some(imgs)) = (self.vision.as_ref(), encoded_images) {
+                        // SAFETY: `h_a` is this strip's GPU-first-touched `h_hc` HBM buffer, live for
+                        // the whole strip and only read after the stream-ordered kernels finish.
+                        unsafe { vis.inject_into_chunk(imgs, start_pos, k, h_a, &self.stream)? };
+                    }
                 }
-                if let (Some(vis), Some(imgs)) = (self.vision.as_ref(), encoded_images) {
-                    // SAFETY: `h_a` is this strip's GPU-first-touched `h_hc` HBM buffer, live for
-                    // the whole strip and only read after the stream-ordered kernels finish.
-                    unsafe { vis.inject_into_chunk(imgs, start_pos, k, h_a, &self.stream)? };
-                }
-            }
 
-            // Engram at layers 1 & 14 in <=strip_m strips (reusing q_or_shared!).
-            if let Some(ref eng) = layer.engram {
-                wait_engram(eng.layer_hash_idx)?;
-                let mut so = 0usize;
-                while so < k {
-                    let sub_m = (k - so).min(strip_m);
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                in_bank.engram_emb_uva[eng.layer_hash_idx]
-                                    .as_ptr()
-                                    .add(so * eng_row),
-                                eng.wkv.weight.as_ptr(),
-                                eng.wkv.scale_swizzled.as_ptr(),
-                                prefill.engram_kv_proj.as_ptr().cast_mut(),
-                                count_i32(sub_m),
-                                count_i32(eng.wkv.n),
-                                count_i32(eng.wkv.k),
-                                s,
-                            )
-                        },
-                        "prefill_engram_wkv",
-                    )?;
+                // Engram at layers 1 & 14 in <=strip_m strips (reusing q_or_shared!).
+                if let Some(ref eng) = layer.engram {
+                    wait_engram(eng.layer_hash_idx)?;
+                    let mut so = 0usize;
+                    while so < k {
+                        let sub_m = (k - so).min(strip_m);
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+                            )]
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    in_bank.engram_emb_uva[eng.layer_hash_idx]
+                                        .as_ptr()
+                                        .add(so * eng_row),
+                                    eng.wkv.weight.as_ptr(),
+                                    eng.wkv.scale_swizzled.as_ptr(),
+                                    prefill.engram_kv_proj.as_ptr().cast_mut(),
+                                    count_i32(sub_m),
+                                    count_i32(eng.wkv.n),
+                                    count_i32(eng.wkv.k),
+                                    s,
+                                )
+                            },
+                            "prefill_engram_wkv",
+                        )?;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                            )]
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_engram_gate_bf16(
+                                    h_a.add(so * hc_u * d_u),
+                                    prefill.engram_kv_proj.as_ptr(),
+                                    eng.q_weight.as_ptr(),
+                                    eng.k_weight.as_ptr(),
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "prefill_engram_gate",
+                        )?;
+                        so += sub_m;
+                    }
+                }
+
+                // Extract DSpark target hidden h.mean(dim=2) for trailing <=512 tokens at L37..L39.
+                // `dspark_main_hidden_ptr()` aliases `cand_blocks` which is dead after L36!
+                if need_dspark_seed && (37..=39).contains(&lid) {
+                    debug_assert!(
+                        layer.indexer.is_none(),
+                        "L37..L39 must not read cand_blocks"
+                    );
+                    let dsp_rel_off = l_k - dspark_tail_m;
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -1218,103 +1259,215 @@ impl Gb300ModelRunner {
                         )]
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_engram_gate_bf16(
-                                h_a.add(so * hc_u * d_u),
-                                prefill.engram_kv_proj.as_ptr(),
-                                eng.q_weight.as_ptr(),
-                                eng.k_weight.as_ptr(),
-                                count_i32(sub_m),
+                            ffi::ds_extract_hc_mean_bf16(
+                                h_a_l.add(dsp_rel_off * hc_u * d_u),
+                                prefill.dspark_main_hidden_ptr(),
+                                count_i32(lid - 37),
+                                3,
+                                count_i32(dspark_tail_m),
                                 d,
                                 hc,
-                                ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "prefill_engram_gate",
+                        "prefill_dspark_extract_hc_mean",
                     )?;
-                    so += sub_m;
                 }
-            }
 
-            // Extract DSpark target hidden h.mean(dim=2) for trailing <=512 tokens at L37..L39.
-            // `dspark_main_hidden_ptr()` aliases `cand_blocks` which is dead after L36!
-            if need_dspark_seed && (37..=39).contains(&lid) {
-                debug_assert!(layer.indexer.is_none(), "L37..L39 must not read cand_blocks");
-                let dsp_rel_off = l_k - dspark_tail_m;
-                check_cuda(
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                    )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_extract_hc_mean_bf16(
-                            h_a_l.add(dsp_rel_off * hc_u * d_u),
-                            prefill.dspark_main_hidden_ptr(),
-                            count_i32(lid - 37),
-                            3,
-                            count_i32(dspark_tail_m),
-                            d,
-                            hc,
-                            s,
-                        )
-                    },
-                    "prefill_dspark_extract_hc_mean",
-                )?;
-            }
-
-            // Stage prior valid sliding window into per-layer prefill ring ONCE per layer.
-            // During bounded replay (`l_min_win_pos >= l_start_pos`), copy_prev = 0 (skip stale slots).
-            let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_bytes;
-            let win_slot_ptr =
+                // Stage prior valid sliding window into per-layer prefill ring ONCE per layer.
+                // During bounded replay (`l_min_win_pos >= l_start_pos`), copy_prev = 0 (skip stale slots).
+                let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_bytes;
+                let win_slot_ptr =
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
-            let copy_prev = l_start_pos.saturating_sub(l_min_win_pos).min(ds41::SLIDING_WINDOW);
-            if copy_prev > 0 {
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_prefill_window_kv_prepare_mxfp8(
-                            win_slot_ptr,
-                            prefill.prefill_win_kv.as_ptr().cast_mut(),
-                            count_i32(l_start_pos),
-                            count_i32(copy_prev),
-                            count_i32(WINDOW_RING_CAP),
-                            count_i32(PREFILL_WIN_RING),
-                            s,
-                        )
-                    },
-                    "prefill_win_kv_prepare",
-                )?;
-            }
+                let copy_prev = l_start_pos
+                    .saturating_sub(l_min_win_pos)
+                    .min(ds41::SLIDING_WINDOW);
+                if copy_prev > 0 {
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_prefill_window_kv_prepare_mxfp8(
+                                win_slot_ptr,
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(l_start_pos),
+                                count_i32(copy_prev),
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(PREFILL_WIN_RING),
+                                s,
+                            )
+                        },
+                        "prefill_win_kv_prepare",
+                    )?;
+                }
 
-            // Fast path on Layer 39 when !is_final: write ONLY window_kv[39],
-            // skipping dead Layer-39 attention, shared expert, MoE (incl. 54 cold experts!), and norms.
-            if is_last && !is_final && layer.compressor.is_none() {
+                // Fast path on Layer 39 when !is_final: write ONLY window_kv[39],
+                // skipping dead Layer-39 attention, shared expert, MoE (incl. 54 cold experts!), and norms.
+                if is_last && !is_final && layer.compressor.is_none() {
+                    let mut so = 0usize;
+                    while so < l_k {
+                        let sub_m = (l_k - so).min(strip_m);
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                            )]
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                    h_a_l.add(so * hc_u * d_u),
+                                    pm_a_l.add(so * hc_u),
+                                    layer.attn_norm.as_ptr(),
+                                    prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "prefill_last_pre_attn_norm",
+                        )?;
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                    layer.wq_a_kv.weight.as_ptr(),
+                                    layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                    prefill.qr.as_ptr().cast_mut(),
+                                    count_i32(sub_m),
+                                    count_i32(layer.wq_a_kv.n),
+                                    count_i32(layer.wq_a_kv.k),
+                                    s,
+                                )
+                            },
+                            "prefill_last_wq_a_kv",
+                        )?;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                            )]
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                                    prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                                    qr_kv_stride,
+                                    layer.kv_norm.as_ptr(),
+                                    rope_ptr,
+                                    pos_l.add(so),
+                                    prefill.d_zero_slots.as_ptr(),
+                                    prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                    count_i32(PREFILL_WIN_RING),
+                                    count_i32(sub_m),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "prefill_last_kv_scatter",
+                        )?;
+                        so += sub_m;
+                    }
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_prefill_window_kv_commit_mxfp8(
+                                prefill.prefill_win_kv.as_ptr(),
+                                win_slot_ptr,
+                                count_i32(l_start_pos),
+                                l_m,
+                                count_i32(PREFILL_WIN_RING),
+                                count_i32(WINDOW_RING_CAP),
+                                s,
+                            )
+                        },
+                        "prefill_last_win_kv_commit",
+                    )?;
+                    break;
+                }
+
+                // STEP B: Causal <=512-token strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert!
+                let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk) =
+                    if let Some(src) = layer.kv_src_idx {
+                        let clen = self.scratch.compress_max_lens[src];
+                        let pkv = &self.scratch.paged_kv[src];
+                        (
+                            pkv.compress_kv_pool.as_ptr(),
+                            pkv.slot_page_table_ptr(seq_slot_u),
+                            pkv.max_pages_i32(),
+                            count_i32(clen),
+                            count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                        )
+                    } else {
+                        (
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                            0,
+                            count_i32(ds41::SLIDING_WINDOW),
+                        )
+                    };
+
+                let mut aux_d2h_pending = false;
                 let mut so = 0usize;
                 while so < l_k {
                     let sub_m = (l_k - so).min(strip_m);
+                    let sm = count_i32(sub_m);
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let h_a_s = unsafe { h_a_l.add(so * hc_u * d_u) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let h_b_strip = unsafe { h_alt_l.add(so * hc_u * d_u) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(so * d_u) };
+                    // SAFETY: sub_out is allocated for all rows, so each strip's
+                    // BF16 shared output survives until the post-MoE reduction.
+                    let sub_out_s = unsafe { prefill.sub_out.as_ptr().cast_mut().add(so * d_u) };
+                    if aux_d2h_pending {
+                        self.ev_join_kv.wait_on(&self.stream)?;
+                        aux_d2h_pending = false;
+                    }
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let pm_a_s = unsafe { pm_a_l.add(so * hc_u) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let pm_b_strip = unsafe { pm_alt_l.add(so * hc_u) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let post_s = unsafe { prefill.post_mix.as_ptr().cast_mut().add(so * hc_u) };
+                    let comb_s =
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    unsafe { prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let pos_strip = unsafe { pos_l.add(so) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let slot_s = unsafe { slot_l.add(so) };
+                    let topk_s =
+                    // SAFETY: l_off + so + sub_m <= k <= max_m keeps the sliced pointer inside d_active_topk_idxs.
+                    unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add((l_off + so) * topk_row) };
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                    let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
+
+                    // 1. Pre-attention norm + MXFP8 quant for this strip
                     check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                                h_a_l.add(so * hc_u * d_u),
-                                pm_a_l.add(so * hc_u),
+                                h_a_s,
+                                pm_a_s,
                                 layer.attn_norm.as_ptr(),
-                                prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
-                                count_i32(sub_m),
+                                h_norm_s,
+                                sm,
                                 d,
                                 hc,
                                 ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "prefill_last_pre_attn_norm",
+                        "prefill_hc_pre_attn_norm",
                     )?;
+
+                    // 2. wq_a_kv + KV scatter + Compressor + Indexer K-append directly on main_stream
+                    //    (eliminates redundant cross-stream event syncs on SM-saturated 1024-tok strips!).
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
@@ -1322,13 +1475,13 @@ impl Gb300ModelRunner {
                                 layer.wq_a_kv.weight.as_ptr(),
                                 layer.wq_a_kv.scale_swizzled.as_ptr(),
                                 prefill.qr.as_ptr().cast_mut(),
-                                count_i32(sub_m),
+                                sm,
                                 count_i32(layer.wq_a_kv.n),
                                 count_i32(layer.wq_a_kv.k),
                                 s,
                             )
                         },
-                        "prefill_last_wq_a_kv",
+                        "prefill_wq_a_kv",
                     )?;
                     check_cuda(
                         #[expect(
@@ -1342,21 +1495,661 @@ impl Gb300ModelRunner {
                                 qr_kv_stride,
                                 layer.kv_norm.as_ptr(),
                                 rope_ptr,
-                                pos_l.add(so),
+                                pos_strip,
                                 prefill.d_zero_slots.as_ptr(),
                                 prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 count_i32(PREFILL_WIN_RING),
-                                count_i32(sub_m),
+                                sm,
                                 count_i32(ds41::HEAD_DIM),
                                 count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "prefill_last_kv_scatter",
+                        "prefill_kv_norm_rope_scatter",
                     )?;
+                    if let Some(ref idx) = layer.indexer {
+                        if let Some(ref comp) = layer.compressor {
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        h_norm_s,
+                                        comp.wkv.as_ptr(),
+                                        prefill.comp_kv_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        d,
+                                        s,
+                                    )
+                                },
+                                "prefill_comp_wkv",
+                            )?;
+                            let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
+                                check_cuda(
+                                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            h_norm_s,
+                                            wg.as_ptr(),
+                                            prefill.comp_sc_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::HEAD_DIM),
+                                            d,
+                                            s,
+                                        )
+                                    },
+                                    "prefill_comp_wgate",
+                                )?;
+                                (
+                                    prefill.comp_sc_f32.as_ptr(),
+                                    self.scratch.comp_kv_state[comp.kv_src_idx]
+                                        .as_ptr()
+                                        .cast_mut(),
+                                    self.scratch.comp_sc_state[comp.kv_src_idx]
+                                        .as_ptr()
+                                        .cast_mut(),
+                                )
+                            } else {
+                                (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
+                            };
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_compressor_pool_norm_bf16(
+                                        prefill.comp_kv_f32.as_ptr(),
+                                        sc_ptr,
+                                        comp.norm.as_ptr(),
+                                        kv_st_ptr,
+                                        sc_st_ptr,
+                                        pos_strip,
+                                        slot_s,
+                                        prefill.comp_latent.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(comp.ratio),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "prefill_compressor_pool_norm",
+                            )?;
+                            let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
+                            let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        prefill.comp_latent.as_ptr(),
+                                        wk.as_ptr(),
+                                        prefill.idx_k_raw_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        count_i32(ds41::HEAD_DIM),
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_wk",
+                            )?;
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                                    ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
+                                        prefill.idx_k_raw_f32.as_ptr(),
+                                        kn.as_ptr(),
+                                        prefill.comp_latent.as_ptr(),
+                                        rope_ptr,
+                                        pos_strip,
+                                        slot_s,
+                                        pkv.index_k_pool.as_ptr().cast_mut(),
+                                        pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                        pkv.page_table.as_ptr(),
+                                        pkv.max_pages_i32(),
+                                        count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                        sm,
+                                        count_i32(comp.ratio),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_append_k",
+                            )?;
+                        }
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    h_norm_s,
+                                    idx.weights_proj.as_ptr(),
+                                    prefill.idx_w_f32.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::INDEX_N_HEADS),
+                                    d,
+                                    s,
+                                )
+                            },
+                            "prefill_indexer_weights_proj",
+                        )?;
+                    }
+
+                    // 3. Fused 1-pass q_norm + (WHT-16 NVFP4 or MXFP8) quant -> wq_b (+ idx.wq_b on 8 indexer layers!)
+                    if let Some(ref idx) = layer.indexer {
+                        if let Some(nv) = layer.wq_b.nvfp4_for_m(sub_m) {
+                            check_cuda(
+                                // SAFETY: live device buffers sized for `sub_m` on stream `s`.
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(layer.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        nv.alpha,
+                                        s,
+                                    )
+                                },
+                                "prefill_q_norm_wq_b_wht16_nvfp4_idx",
+                            )?;
+                            check_cuda(
+                                // SAFETY: `prefill.qr` and `layer.q_norm` remain intact; keep indexer scores bit-identical to MXFP8.
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        idx.wq_b.weight.as_ptr(),
+                                        idx.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(idx.wq_b.n),
+                                        count_i32(idx.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_wq_b_strided",
+                            )?;
+                        } else {
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        layer.wq_b.weight.as_ptr(),
+                                        layer.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(layer.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "prefill_q_norm_wq_b_idx_fused",
+                            )?;
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                        idx.wq_b.weight.as_ptr(),
+                                        idx.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(idx.wq_b.n),
+                                        count_i32(idx.wq_b.k),
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_wq_b_prequant",
+                            )?;
+                        }
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_rope_bf16(
+                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                    rope_ptr,
+                                    pos_strip,
+                                    sm,
+                                    count_i32(ds41::INDEX_N_HEADS),
+                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    0,
+                                    s,
+                                )
+                            },
+                            "prefill_indexer_rope_q",
+                        )?;
+                        let cand_mode = match lid {
+                            ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                            layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                            _ => 0,
+                        };
+                        let max_cand_blocks = self
+                            .scratch
+                            .max_seq_len
+                            .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+                        let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
+                        let (score_stride, cand_block_stride, idx_batch) =
+                            prefill_indexer_compact_plan(
+                                max_pos_in_strip,
+                                sub_m,
+                                idx.ratio,
+                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                cand_mode,
+                                prefill.idx_score_scratch.len(),
+                                prefill.cand_block_scores.len(),
+                            );
+                        let mut off = 0usize;
+                        while off < sub_m {
+                            let sub = (sub_m - off).min(idx_batch);
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                )]
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                                    ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                                        prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                                        prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
+                                        pkv.index_k_pool.as_ptr(),
+                                        pkv.page_table.as_ptr(),
+                                        pkv.max_pages_i32(),
+                                        pos_strip.add(off),
+                                        slot_s.add(off),
+                                        prefill.idx_score_scratch.as_ptr().cast_mut(),
+                                        prefill.cand_block_scores.as_ptr().cast_mut(),
+                                        cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                        topk_s.add(off * topk_row),
+                                        count_i32(sub),
+                                        count_i32(ds41::SLIDING_WINDOW),
+                                        count_i32(PREFILL_WIN_RING),
+                                        count_i32(ds41::INDEX_TOPK),
+                                        count_i32(idx.ratio),
+                                        count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
+                                        count_i32(score_stride),
+                                        count_i32(max_cand_blocks),
+                                        count_i32(cand_block_stride),
+                                        count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                        count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                        cand_mode,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_score_topk_strip",
+                            )?;
+                            off += sub;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                if let Some(nv) = layer.wq_b.nvfp4_for_m(sub_m) {
+                                    ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(layer.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        nv.alpha,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                        prefill.qr.as_ptr(),
+                                        qr_kv_stride,
+                                        layer.q_norm.as_ptr(),
+                                        layer.wq_b.weight.as_ptr(),
+                                        layer.wq_b.scale_swizzled.as_ptr(),
+                                        prefill.q_bf16_ptr(),
+                                        sm,
+                                        count_i32(layer.wq_b.n),
+                                        count_i32(layer.wq_b.k),
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                }
+                            },
+                            "prefill_q_norm_wq_b",
+                        )?;
+                        if layer.compress_ratio == 0 {
+                            check_cuda(
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_build_window_topk_idxs_ring(
+                                        pos_strip,
+                                        topk_s,
+                                        sm,
+                                        count_i32(ds41::SLIDING_WINDOW),
+                                        count_i32(PREFILL_WIN_RING),
+                                        s,
+                                    )
+                                },
+                                "prefill_build_window_topk_idxs",
+                            )?;
+                        }
+                    }
+
+                    // 4. SWA bounded-replay window mask (when `l_min_win_pos > 0`) + Tensor Core Sparse MLA
+                    if l_min_win_pos > 0 {
+                        check_cuda(
+                            // SAFETY: `pos_strip` and `topk_s` are live device buffers for this strip.
+                            unsafe {
+                                ffi::ds_mask_window_topk_before_pos(
+                                    pos_strip,
+                                    topk_s,
+                                    sm,
+                                    count_i32(topk_row),
+                                    count_i32(ds41::SLIDING_WINDOW),
+                                    count_i32(l_min_win_pos),
+                                    s,
+                                )
+                            },
+                            "prefill_mask_window_topk_bounded",
+                        )?;
+                    }
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+                                prefill.q_bf16_ptr(),
+                                prefill.prefill_win_kv.as_ptr(),
+                                comp_ptr,
+                                comp_pt_ptr,
+                                comp_max_pages,
+                                prefill.d_zero_slots.as_ptr(),
+                                layer.attn_sink.as_ptr(),
+                                topk_s,
+                                rope_ptr,
+                                pos_strip,
+                                sm,
+                                count_i32(ds41::NUM_ATTENTION_HEADS),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                count_i32(ds41::O_GROUPS),
+                                count_i32(PREFILL_WIN_RING),
+                                max_comp,
+                                topk,
+                                size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                count_i32(l_min_win_pos),
+                                s,
+                            )
+                        },
+                        "prefill_sparse_mla_attn_mxfp8",
+                    )?;
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                                layer.wo_a.weight.as_ptr(),
+                                layer.wo_a.scale_swizzled.as_ptr(),
+                                prefill.o_lora.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(ds41::O_GROUPS),
+                                count_i32(ds41::O_LORA_RANK),
+                                count_i32(
+                                    ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS,
+                                ),
+                                s,
+                            )
+                        },
+                        "prefill_grouped_wo_a",
+                    )?;
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            if let Some(nv) = layer.wo_b.nvfp4_for_m(sub_m) {
+                                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                    prefill.o_lora.as_ptr(),
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    sub_out_s,
+                                    sm,
+                                    count_i32(layer.wo_b.n),
+                                    count_i32(layer.wo_b.k),
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    prefill.o_lora.as_ptr(),
+                                    layer.wo_b.weight.as_ptr(),
+                                    layer.wo_b.scale_swizzled.as_ptr(),
+                                    sub_out_s,
+                                    sm,
+                                    count_i32(layer.wo_b.n),
+                                    count_i32(layer.wo_b.k),
+                                    s,
+                                )
+                            }
+                        },
+                        "prefill_wo_b",
+                    )?;
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_a_s,
+                                layer.hc_attn_fn.as_ptr(),
+                                layer.hc_attn_scale.as_ptr(),
+                                layer.hc_attn_base.as_ptr(),
+                                pm_b_strip,
+                                post_s,
+                                comb_s,
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                s,
+                            )
+                        },
+                        "prefill_hc_attn_mixes",
+                    )?;
+
+                    // 5. Fused hc_post_attn + hc_pre_ffn_norm (+ MXFP8 aux quant `out_extra=4` only when shared_w13 uses MXFP8)
+                    let shared_w13_nv = layer.shared_w13.nvfp4_for_m(sub_m);
+                    let out_extra_shared = if shared_w13_nv.is_some() { 0 } else { 4 };
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                sub_out_s,
+                                std::ptr::null_mut(),
+                                h_a_s,
+                                post_s,
+                                comb_s,
+                                h_b_strip,
+                                pm_b_strip,
+                                layer.ffn_norm.as_ptr(),
+                                h_norm_s,
+                                sm,
+                                0,
+                                0,
+                                out_extra_shared,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "prefill_hc_post_attn_pre_ffn_norm",
+                    )?;
+
+                    // 6. Shared Expert (sliced 1/N across all GPUs!) + hc_ffn_mixes directly on main_stream
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            if let Some(nv) = shared_w13_nv {
+                                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                    h_norm_s,
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    prefill.ffn_gate.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.shared_w13.n),
+                                    count_i32(layer.shared_w13.k),
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                    layer.shared_w13.weight.as_ptr(),
+                                    layer.shared_w13.scale_swizzled.as_ptr(),
+                                    prefill.ffn_gate.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.shared_w13.n),
+                                    count_i32(layer.shared_w13.k),
+                                    s,
+                                )
+                            }
+                        },
+                        "prefill_shared_w13",
+                    )?;
+                    let shared_w2_nv = layer.shared_w2.nvfp4_for_m(sub_m);
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            if shared_w2_nv.is_some() {
+                                ffi::ds_swiglu_stacked_wht16_nvfp4_aux(
+                                    prefill.ffn_gate.as_ptr(),
+                                    sm,
+                                    count_i32(layer.shared_w2.k),
+                                    ds41::SWIGLU_LIMIT,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_swiglu_stacked_mxfp8_aux(
+                                    prefill.ffn_gate.as_ptr(),
+                                    sm,
+                                    count_i32(layer.shared_w2.k),
+                                    ds41::SWIGLU_LIMIT,
+                                    s,
+                                )
+                            }
+                        },
+                        "prefill_shared_swiglu",
+                    )?;
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            if let Some(nv) = shared_w2_nv {
+                                ffi::ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    sub_out_s,
+                                    sm,
+                                    count_i32(layer.shared_w2.n),
+                                    count_i32(layer.shared_w2.k),
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                    layer.shared_w2.weight.as_ptr(),
+                                    layer.shared_w2.scale_swizzled.as_ptr(),
+                                    sub_out_s,
+                                    sm,
+                                    count_i32(layer.shared_w2.n),
+                                    count_i32(layer.shared_w2.k),
+                                    s,
+                                )
+                            }
+                        },
+                        "prefill_shared_w2",
+                    )?;
+                    // Capture any 128-token WindowBlocks completed during this strip from rolling 1536-slot ring
+                    // asynchronously on aux_stream so main_stream never drains compute for D2H copies!
+                    if !win_bounce_win_ptr.is_null() && lid < enc_layers {
+                        let strip_start = l_start_pos + so;
+                        let strip_end = strip_start + sub_m;
+                        let mut launched_any = false;
+                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                            let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                            if b_end > strip_start && b_end <= strip_end {
+                                if !launched_any {
+                                    self.ev_fork_attn.record(&self.stream)?;
+                                    self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                    launched_any = true;
+                                }
+                                let ring_blk_off =
+                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * WIN_KV_BYTES;
+                                let dst_off = bounce_slot * win_blk_bytes + lid * blk_bytes;
+                                check_cuda(
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                                    )]
+                                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_d2h(
+                                            win_bounce_win_ptr.add(dst_off).cast(),
+                                            prefill
+                                                .prefill_win_kv
+                                                .as_ptr()
+                                                .add(ring_blk_off)
+                                                .cast(),
+                                            blk_bytes,
+                                            aux,
+                                        )
+                                    },
+                                    "prefill_blk_save_win_kv_strip",
+                                )?;
+                            }
+                        }
+                        if launched_any {
+                            self.ev_join_kv.record(&self.aux_stream)?;
+                            aux_d2h_pending = true;
+                        }
+                    }
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_b_strip,
+                                layer.hc_ffn_fn.as_ptr(),
+                                layer.hc_ffn_scale.as_ptr(),
+                                layer.hc_ffn_base.as_ptr(),
+                                pm_a_s,
+                                post_s,
+                                comb_s,
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                s,
+                            )
+                        },
+                        "prefill_hc_ffn_mixes",
+                    )?;
+
                     so += sub_m;
                 }
+
+                // Overlap trailing 256-token window_kv commit on aux_stream behind full-chunk MoE!
+                self.ev_fork_attn.record(&self.stream)?;
+                self.ev_fork_attn.wait_on(&self.aux_stream)?;
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1367,967 +2160,352 @@ impl Gb300ModelRunner {
                             l_m,
                             count_i32(PREFILL_WIN_RING),
                             count_i32(WINDOW_RING_CAP),
-                            s,
+                            aux,
                         )
                     },
-                    "prefill_last_win_kv_commit",
+                    "prefill_win_kv_commit_aux",
                 )?;
-                break;
-            }
+                self.ev_join_kv.record(&self.aux_stream)?;
 
-            // STEP B: Causal <=512-token strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert!
-            let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk) =
-                if let Some(src) = layer.kv_src_idx {
-                    let clen = self.scratch.compress_max_lens[src];
-                    let pkv = &self.scratch.paged_kv[src];
-                    (
-                        pkv.compress_kv_pool.as_ptr(),
-                        pkv.slot_page_table_ptr(seq_slot_u),
-                        pkv.max_pages_i32(),
-                        count_i32(clen),
-                        count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                    )
-                } else {
-                    (
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        0,
-                        0,
-                        count_i32(ds41::SLIDING_WINDOW),
-                    )
-                };
-
-            let mut aux_d2h_pending = false;
-            let mut so = 0usize;
-            while so < l_k {
-                let sub_m = (l_k - so).min(strip_m);
-                let sm = count_i32(sub_m);
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let h_a_s = unsafe { h_a_l.add(so * hc_u * d_u) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let h_b_strip = unsafe { h_alt_l.add(so * hc_u * d_u) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(so * d_u) };
-                // SAFETY: sub_out is allocated for all rows, so each strip's
-                // BF16 shared output survives until the post-MoE reduction.
-                let sub_out_s = unsafe { prefill.sub_out.as_ptr().cast_mut().add(so * d_u) };
-                if aux_d2h_pending {
-                    self.ev_join_kv.wait_on(&self.stream)?;
-                    aux_d2h_pending = false;
-                }
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pm_a_s = unsafe { pm_a_l.add(so * hc_u) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pm_b_strip = unsafe { pm_alt_l.add(so * hc_u) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let post_s = unsafe { prefill.post_mix.as_ptr().cast_mut().add(so * hc_u) };
-                let comb_s =
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    unsafe { prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pos_strip = unsafe { pos_l.add(so) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let slot_s = unsafe { slot_l.add(so) };
-                let topk_s =
-                    // SAFETY: l_off + so + sub_m <= k <= max_m keeps the sliced pointer inside d_active_topk_idxs.
-                    unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add((l_off + so) * topk_row) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
-
-                // 1. Pre-attention norm + MXFP8 quant for this strip
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                            h_a_s,
-                            pm_a_s,
-                            layer.attn_norm.as_ptr(),
-                            h_norm_s,
-                            sm,
-                            d,
-                            hc,
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
-                    },
-                    "prefill_hc_pre_attn_norm",
-                )?;
-
-                // 2. wq_a_kv + KV scatter + Compressor + Indexer K-append directly on main_stream
-                //    (eliminates redundant cross-stream event syncs on SM-saturated 1024-tok strips!).
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                            layer.wq_a_kv.weight.as_ptr(),
-                            layer.wq_a_kv.scale_swizzled.as_ptr(),
-                            prefill.qr.as_ptr().cast_mut(),
-                            sm,
-                            count_i32(layer.wq_a_kv.n),
-                            count_i32(layer.wq_a_kv.k),
-                            s,
-                        )
-                    },
-                    "prefill_wq_a_kv",
-                )?;
-                check_cuda(
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                    )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                            prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
-                            qr_kv_stride,
-                            layer.kv_norm.as_ptr(),
-                            rope_ptr,
-                            pos_strip,
-                            prefill.d_zero_slots.as_ptr(),
-                            prefill.prefill_win_kv.as_ptr().cast_mut(),
-                            count_i32(PREFILL_WIN_RING),
-                            sm,
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
-                    },
-                    "prefill_kv_norm_rope_scatter",
-                )?;
-                if let Some(ref idx) = layer.indexer {
-                    if let Some(ref comp) = layer.compressor {
-                        check_cuda(
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_cublaslt_bf16_gemm_f32(
-                                    h_norm_s,
-                                    comp.wkv.as_ptr(),
-                                    prefill.comp_kv_f32.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::HEAD_DIM),
-                                    d,
-                                    s,
-                                )
-                            },
-                            "prefill_comp_wkv",
-                        )?;
-                        let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
-                            check_cuda(
-                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                                unsafe {
-                                    ffi::ds_cublaslt_bf16_gemm_f32(
-                                        h_norm_s,
-                                        wg.as_ptr(),
-                                        prefill.comp_sc_f32.as_ptr().cast_mut(),
-                                        sm,
-                                        count_i32(ds41::HEAD_DIM),
-                                        d,
-                                        s,
-                                    )
-                                },
-                                "prefill_comp_wgate",
-                            )?;
-                            (
-                                prefill.comp_sc_f32.as_ptr(),
-                                self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
-                                self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
-                            )
-                        } else {
-                            (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
-                        };
-                        check_cuda(
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_compressor_pool_norm_bf16(
-                                    prefill.comp_kv_f32.as_ptr(),
-                                    sc_ptr,
-                                    comp.norm.as_ptr(),
-                                    kv_st_ptr,
-                                    sc_st_ptr,
-                                    pos_strip,
-                                    slot_s,
-                                    prefill.comp_latent.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(comp.ratio),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "prefill_compressor_pool_norm",
-                        )?;
-                        let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
-                        let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
-                        check_cuda(
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_cublaslt_bf16_gemm_f32(
-                                    prefill.comp_latent.as_ptr(),
-                                    wk.as_ptr(),
-                                    prefill.idx_k_raw_f32.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::HEAD_DIM),
-                                    s,
-                                )
-                            },
-                            "prefill_indexer_wk",
-                        )?;
-                        check_cuda(
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
-                                ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
-                                    prefill.idx_k_raw_f32.as_ptr(),
-                                    kn.as_ptr(),
-                                    prefill.comp_latent.as_ptr(),
-                                    rope_ptr,
-                                    pos_strip,
-                                    slot_s,
-                                    pkv.index_k_pool.as_ptr().cast_mut(),
-                                    pkv.compress_kv_pool.as_ptr().cast_mut(),
-                                    pkv.page_table.as_ptr(),
-                                    pkv.max_pages_i32(),
-                                    count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
-                                    sm,
-                                    count_i32(comp.ratio),
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "prefill_indexer_append_k",
-                        )?;
-                    }
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_cublaslt_bf16_gemm_f32(
-                                h_norm_s,
-                                idx.weights_proj.as_ptr(),
-                                prefill.idx_w_f32.as_ptr().cast_mut(),
-                                sm,
-                                count_i32(ds41::INDEX_N_HEADS),
-                                d,
-                                s,
-                            )
-                        },
-                        "prefill_indexer_weights_proj",
-                    )?;
-                }
-
-                // 3. Fused 1-pass q_norm + MXFP8 quant -> wq_b (+ prequant idx.wq_b on 8 indexer layers!)
-                if let Some(ref idx) = layer.indexer {
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                prefill.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                layer.wq_b.weight.as_ptr(),
-                                layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_bf16_ptr(),
-                                sm,
-                                count_i32(layer.wq_b.n),
-                                count_i32(layer.wq_b.k),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_q_norm_wq_b_idx_fused",
-                    )?;
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                                idx.wq_b.weight.as_ptr(),
-                                idx.wq_b.scale_swizzled.as_ptr(),
-                                prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                sm,
-                                count_i32(idx.wq_b.n),
-                                count_i32(idx.wq_b.k),
-                                s,
-                            )
-                        },
-                        "prefill_indexer_wq_b_prequant",
-                    )?;
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_rope_bf16(
-                                prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                rope_ptr,
-                                pos_strip,
-                                sm,
-                                count_i32(ds41::INDEX_N_HEADS),
-                                count_i32(ds41::INDEX_HEAD_DIM),
-                                count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                0,
-                                s,
-                            )
-                        },
-                        "prefill_indexer_rope_q",
-                    )?;
-                    let cand_mode = match lid {
-                        ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
-                        layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
-                        _ => 0,
-                    };
-                    let max_cand_blocks = self
-                        .scratch
-                        .max_seq_len
-                        .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
-                    let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
-                    let (score_stride, cand_block_stride, idx_batch) =
-                        prefill_indexer_compact_plan(
-                            max_pos_in_strip,
-                            sub_m,
-                            idx.ratio,
-                            self.scratch.compress_max_lens[idx.kv_src_idx],
-                            cand_mode,
-                            prefill.idx_score_scratch.len(),
-                            prefill.cand_block_scores.len(),
-                        );
-                    let mut off = 0usize;
-                    while off < sub_m {
-                        let sub = (sub_m - off).min(idx_batch);
-                        check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                            )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
-                                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
-                                    prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
-                                    prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
-                                    pkv.index_k_pool.as_ptr(),
-                                    pkv.page_table.as_ptr(),
-                                    pkv.max_pages_i32(),
-                                    pos_strip.add(off),
-                                    slot_s.add(off),
-                                    prefill.idx_score_scratch.as_ptr().cast_mut(),
-                                    prefill.cand_block_scores.as_ptr().cast_mut(),
-                                    cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
-                                    topk_s.add(off * topk_row),
-                                    count_i32(sub),
-                                    count_i32(ds41::SLIDING_WINDOW),
-                                    count_i32(PREFILL_WIN_RING),
-                                    count_i32(ds41::INDEX_TOPK),
-                                    count_i32(idx.ratio),
-                                    count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
-                                    count_i32(score_stride),
-                                    count_i32(max_cand_blocks),
-                                    count_i32(cand_block_stride),
-                                    count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
-                                    count_i32(ds41::CANDIDATE_BLOCK_SIZE),
-                                    cand_mode,
-                                    count_i32(ds41::INDEX_N_HEADS),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    s,
-                                )
-                            },
-                            "prefill_indexer_score_topk_strip",
-                        )?;
-                        off += sub;
-                    }
-                } else {
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                prefill.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                layer.wq_b.weight.as_ptr(),
-                                layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_bf16_ptr(),
-                                sm,
-                                count_i32(layer.wq_b.n),
-                                count_i32(layer.wq_b.k),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_q_norm_wq_b",
-                    )?;
-                    if layer.compress_ratio == 0 {
-                        check_cuda(
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_build_window_topk_idxs_ring(
-                                    pos_strip,
-                                    topk_s,
-                                    sm,
-                                    count_i32(ds41::SLIDING_WINDOW),
-                                    count_i32(PREFILL_WIN_RING),
-                                    s,
-                                )
-                            },
-                            "prefill_build_window_topk_idxs",
-                        )?;
-                    }
-                }
-
-                // 4. SWA bounded-replay window mask (when `l_min_win_pos > 0`) + Tensor Core Sparse MLA
-                if l_min_win_pos > 0 {
-                    check_cuda(
-                        // SAFETY: `pos_strip` and `topk_s` are live device buffers for this strip.
-                        unsafe {
-                            ffi::ds_mask_window_topk_before_pos(
-                                pos_strip,
-                                topk_s,
-                                sm,
-                                count_i32(topk_row),
-                                count_i32(ds41::SLIDING_WINDOW),
-                                count_i32(l_min_win_pos),
-                                s,
-                            )
-                        },
-                        "prefill_mask_window_topk_bounded",
-                    )?;
-                }
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
-                            prefill.q_bf16_ptr(),
-                            prefill.prefill_win_kv.as_ptr(),
-                            comp_ptr,
-                            comp_pt_ptr,
-                            comp_max_pages,
-                            prefill.d_zero_slots.as_ptr(),
-                            layer.attn_sink.as_ptr(),
-                            topk_s,
-                            rope_ptr,
-                            pos_strip,
-                            sm,
-                            count_i32(ds41::NUM_ATTENTION_HEADS),
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            count_i32(ds41::O_GROUPS),
-                            count_i32(PREFILL_WIN_RING),
-                            max_comp,
-                            topk,
-                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
-                            count_i32(l_min_win_pos),
-                            s,
-                        )
-                    },
-                    "prefill_sparse_mla_attn_mxfp8",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-                            layer.wo_a.weight.as_ptr(),
-                            layer.wo_a.scale_swizzled.as_ptr(),
-                            prefill.o_lora.as_ptr().cast_mut(),
-                            sm,
-                            count_i32(ds41::O_GROUPS),
-                            count_i32(ds41::O_LORA_RANK),
-                            count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
-                            s,
-                        )
-                    },
-                    "prefill_grouped_wo_a",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            prefill.o_lora.as_ptr(),
-                            layer.wo_b.weight.as_ptr(),
-                            layer.wo_b.scale_swizzled.as_ptr(),
-                            sub_out_s,
-                            sm,
-                            count_i32(layer.wo_b.n),
-                            count_i32(layer.wo_b.k),
-                            s,
-                        )
-                    },
-                    "prefill_wo_b",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_hc_mixes_sinkhorn_bf16(
-                            h_a_s,
-                            layer.hc_attn_fn.as_ptr(),
-                            layer.hc_attn_scale.as_ptr(),
-                            layer.hc_attn_base.as_ptr(),
-                            pm_b_strip,
-                            post_s,
-                            comb_s,
-                            sm,
-                            d,
-                            hc,
-                            count_i32(ds41::HC_SINKHORN_ITERS),
-                            ds41::RMS_NORM_EPS,
-                            ds41::HC_EPS,
-                            s,
-                        )
-                    },
-                    "prefill_hc_attn_mixes",
-                )?;
-
-                // 5. Fused hc_post_attn + hc_pre_ffn_norm + MXFP8 aux quant (out_extra=4)
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                            sub_out_s,
-                            std::ptr::null_mut(),
-                            h_a_s,
-                            post_s,
-                            comb_s,
-                            h_b_strip,
-                            pm_b_strip,
-                            layer.ffn_norm.as_ptr(),
-                            h_norm_s,
-                            sm,
-                            0,
-                            0,
-                            4,
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
-                    },
-                    "prefill_hc_post_attn_pre_ffn_norm",
-                )?;
-
-                // 6. Shared Expert (sliced 1/N across all GPUs!) + hc_ffn_mixes directly on main_stream
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                            layer.shared_w13.weight.as_ptr(),
-                            layer.shared_w13.scale_swizzled.as_ptr(),
-                            prefill.ffn_gate.as_ptr().cast_mut(),
-                            sm,
-                            count_i32(layer.shared_w13.n),
-                            count_i32(layer.shared_w13.k),
-                            s,
-                        )
-                    },
-                    "prefill_shared_w13",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_swiglu_stacked_mxfp8_aux(
-                            prefill.ffn_gate.as_ptr(),
-                            sm,
-                            count_i32(layer.shared_w2.k),
-                            ds41::SWIGLU_LIMIT,
-                            s,
-                        )
-                    },
-                    "prefill_shared_swiglu",
-                )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                            layer.shared_w2.weight.as_ptr(),
-                            layer.shared_w2.scale_swizzled.as_ptr(),
-                            sub_out_s,
-                            sm,
-                            count_i32(layer.shared_w2.n),
-                            count_i32(layer.shared_w2.k),
-                            s,
-                        )
-                    },
-                    "prefill_shared_w2",
-                )?;
-                // Capture any 128-token WindowBlocks completed during this strip from rolling 1536-slot ring
-                // asynchronously on aux_stream so main_stream never drains compute for D2H copies!
-                if !win_bounce_win_ptr.is_null() && lid < enc_layers {
-                    let strip_start = l_start_pos + so;
-                    let strip_end = strip_start + sub_m;
-                    let mut launched_any = false;
-                    for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
-                        let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
-                        if b_end > strip_start && b_end <= strip_end {
-                            if !launched_any {
-                                self.ev_fork_attn.record(&self.stream)?;
-                                self.ev_fork_attn.wait_on(&self.aux_stream)?;
-                                launched_any = true;
-                            }
-                            let ring_blk_off =
-                                ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * WIN_KV_BYTES;
-                            let dst_off = bounce_slot * win_blk_bytes + lid * blk_bytes;
-                            check_cuda(
-                                #[expect(
-                                    clippy::multiple_unsafe_ops_per_block,
-                                    reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
-                                )]
-                                // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
-                                unsafe {
-                                    ffi::ds_cuda_memcpy_d2h(
-                                        win_bounce_win_ptr.add(dst_off).cast(),
-                                        prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                        blk_bytes,
-                                        aux,
-                                    )
-                                },
-                                "prefill_blk_save_win_kv_strip",
-                            )?;
-                        }
-                    }
-                    if launched_any {
-                        self.ev_join_kv.record(&self.aux_stream)?;
-                        aux_d2h_pending = true;
-                    }
-                }
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_hc_mixes_sinkhorn_bf16(
-                            h_b_strip,
-                            layer.hc_ffn_fn.as_ptr(),
-                            layer.hc_ffn_scale.as_ptr(),
-                            layer.hc_ffn_base.as_ptr(),
-                            pm_a_s,
-                            post_s,
-                            comb_s,
-                            sm,
-                            d,
-                            hc,
-                            count_i32(ds41::HC_SINKHORN_ITERS),
-                            ds41::RMS_NORM_EPS,
-                            ds41::HC_EPS,
-                            s,
-                        )
-                    },
-                    "prefill_hc_ffn_mixes",
-                )?;
-
-                so += sub_m;
-            }
-
-            // Overlap trailing 256-token window_kv commit on aux_stream behind full-chunk MoE!
-            self.ev_fork_attn.record(&self.stream)?;
-            self.ev_fork_attn.wait_on(&self.aux_stream)?;
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_prefill_window_kv_commit_mxfp8(
-                        prefill.prefill_win_kv.as_ptr(),
-                        win_slot_ptr,
-                        count_i32(l_start_pos),
-                        l_m,
-                        count_i32(PREFILL_WIN_RING),
-                        count_i32(WINDOW_RING_CAP),
-                        aux,
-                    )
-                },
-                "prefill_win_kv_commit_aux",
-            )?;
-            self.ev_join_kv.record(&self.aux_stream)?;
-
-            // STEP C: FULL l_k-TOKEN ROUTED MXFP4 MoE (up to k=8192 for encoder, <=144 for YOCO decoder!)
-            // Router gate GEMM + TopK run in <=strip_m strips reusing strip-sized gate_logits!
-            if self.dp_attn_enabled {
-                self.dp_prefill_broadcast_h_norm(
-                    self.ep_rank,
-                    prefill.h_norm.as_ptr().cast_mut(),
-                    l_k,
-                    &self.stream,
-                )?;
-            }
-            let mut g_so = 0usize;
-            while g_so < l_k {
-                let sub_m = (l_k - g_so).min(strip_m);
-                check_cuda(
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                    )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            prefill.h_norm.as_ptr().add(g_so * d_u),
-                            layer.gate_weight.as_ptr(),
-                            prefill.gate_logits.as_ptr().cast_mut(),
-                            count_i32(sub_m),
-                            count_i32(ds41::N_ROUTED_EXPERTS),
-                            d,
-                            s,
-                        )
-                    },
-                    "prefill_moe_gate_proj",
-                )?;
-                check_cuda(
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
-                    )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_moe_gate_topk(
-                            prefill.gate_logits.as_ptr(),
-                            layer.gate_bias.as_ptr(),
-                            prefill.moe_weights.as_ptr().cast_mut()
-                                .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
-                            prefill.moe_indices.as_ptr().cast_mut()
-                                .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
-                            count_i32(sub_m),
-                            count_i32(ds41::N_ROUTED_EXPERTS),
-                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                            ds41::ROUTED_SCALING_FACTOR,
-                            s,
-                        )
-                    },
-                    "prefill_moe_gate_topk",
-                )?;
-                g_so += sub_m;
-            }
-
-            // Q and the Engram projection are dead. This CUDA allocation is
-            // 256-byte aligned and sized for k * topk * d FP32 partials.
-            // The full router supplies one valid expert for every route.
-            let partials = prefill.q_or_shared.as_ptr().cast_mut();
-            let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
-            if self.ep_size > 1 {
-                // Arbitrary-N EP=N fast path: compute local routed experts into `partials` (`[l_k, 5120]` F32)
-                // with ZERO `ev_routes_ready.sync()` stall when all local experts are GDDR7-resident,
-                // then 1-shot direct PCIe 5.0 P2P AllReduce + shared-expert add into `prefill.sub_out`!
-                let prefill_nvf4 = if self.expert_layout.local_inter.is_multiple_of(128) {
-                    // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
-                    unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() }
-                } else {
-                    0
-                };
-                check_cuda(
-                    // SAFETY: `partials` has size `max_m * 6 * 5120 >= l_k * 5120` F32.
-                    unsafe {
-                        ffi::ds_moe_prefill_mxfp4_forward_mode(
-                            prefill.h_norm.as_ptr(),
-                            layer.expert_ptr_table.as_ptr(),
-                            layer.expert_hbm_mask.as_ptr(),
-                            prefill.moe_indices.as_ptr(),
-                            prefill.moe_weights.as_ptr(),
-                            prefill.moe_a_f16_ptr(),
-                            std::ptr::null_mut(),
-                            prefill.moe_act_f16_ptr(),
-                            partials,
-                            prefill.moe_group_ws.as_ptr().cast_mut(),
-                            l_m,
-                            topk,
-                            count_i32(layer.n_routed_experts),
-                            d,
-                            count_i32(self.expert_layout.local_inter),
-                            ds41::SWIGLU_LIMIT,
-                            prefill_nvf4,
-                            s,
-                        )
-                    },
-                    "prefill_ep_moe_forward",
-                )?;
-                self.ev_join_kv.wait_on(&self.stream)?;
+                // STEP C: FULL l_k-TOKEN ROUTED MXFP4 MoE (up to k=8192 for encoder, <=144 for YOCO decoder!)
+                // Router gate GEMM + TopK run in <=strip_m strips reusing strip-sized gate_logits!
                 if self.dp_attn_enabled {
-                    self.dp_prefill_reducescatter_ffn(
+                    self.dp_prefill_broadcast_h_norm(
                         self.ep_rank,
-                        prefill.sub_out.as_ptr().cast_mut(),
-                        partials,
-                        prefill.sub_out.as_ptr().cast_mut(),
+                        prefill.h_norm.as_ptr().cast_mut(),
                         l_k,
                         &self.stream,
                     )?;
-                } else {
+                }
+                let mut g_so = 0usize;
+                while g_so < l_k {
+                    let sub_m = (l_k - g_so).min(strip_m);
                     check_cuda(
-                        // SAFETY: direct PCIe 5.0 Ring P2P AllReduce across all `ep_size` GPUs (each folds 1/N shared + local routed).
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                        )]
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_p2p_allreduce_add_f32_to_bf16(
-                                count_i32(self.ep_rank),
-                                prefill.sub_out.as_ptr(),
-                                partials,
-                                prefill.sub_out.as_ptr().cast_mut(),
-                                count_i32(l_k * d_u),
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                prefill.h_norm.as_ptr().add(g_so * d_u),
+                                layer.gate_weight.as_ptr(),
+                                prefill.gate_logits.as_ptr().cast_mut(),
+                                count_i32(sub_m),
+                                count_i32(ds41::N_ROUTED_EXPERTS),
+                                d,
                                 s,
                             )
                         },
-                        "prefill_ep_p2p_allreduce",
+                        "prefill_moe_gate_proj",
                     )?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                        )]
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_moe_gate_topk(
+                                prefill.gate_logits.as_ptr(),
+                                layer.gate_bias.as_ptr(),
+                                prefill
+                                    .moe_weights
+                                    .as_ptr()
+                                    .cast_mut()
+                                    .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                                prefill
+                                    .moe_indices
+                                    .as_ptr()
+                                    .cast_mut()
+                                    .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                                count_i32(sub_m),
+                                count_i32(ds41::N_ROUTED_EXPERTS),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                ds41::ROUTED_SCALING_FACTOR,
+                                s,
+                            )
+                        },
+                        "prefill_moe_gate_topk",
+                    )?;
+                    g_so += sub_m;
                 }
-                if is_last {
-                    if is_final {
-                        let last = l_k - 1;
+
+                // Q and the Engram projection are dead. This CUDA allocation is
+                // 256-byte aligned and sized for k * topk * d FP32 partials.
+                // The full router supplies one valid expert for every route.
+                let partials = prefill.q_or_shared.as_ptr().cast_mut();
+                let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
+                if self.ep_size > 1 {
+                    // Arbitrary-N EP=N fast path: compute local routed experts into `partials` (`[l_k, 5120]` F32)
+                    // with ZERO `ev_routes_ready.sync()` stall when all local experts are GDDR7-resident,
+                    // then 1-shot direct PCIe 5.0 P2P AllReduce + shared-expert add into `prefill.sub_out`!
+                    let prefill_nvf4 = if self.expert_layout.local_inter.is_multiple_of(128) {
+                        // SAFETY: host-side cached env lookup returning `SAGE_PREFILL_NVFP4_ACT` mode in `0..=2`.
+                        unsafe { ffi::ds_moe_prefill_nvfp4_act_mode() }
+                    } else {
+                        0
+                    };
+                    check_cuda(
+                        // SAFETY: `partials` has size `max_m * 6 * 5120 >= l_k * 5120` F32.
+                        unsafe {
+                            ffi::ds_moe_prefill_mxfp4_forward_mode(
+                                prefill.h_norm.as_ptr(),
+                                layer.expert_ptr_table.as_ptr(),
+                                layer.expert_hbm_mask.as_ptr(),
+                                prefill.moe_indices.as_ptr(),
+                                prefill.moe_weights.as_ptr(),
+                                prefill.moe_a_f16_ptr(),
+                                std::ptr::null_mut(),
+                                prefill.moe_act_f16_ptr(),
+                                partials,
+                                prefill.moe_group_ws.as_ptr().cast_mut(),
+                                l_m,
+                                topk,
+                                count_i32(layer.n_routed_experts),
+                                d,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
+                                prefill_nvf4,
+                                s,
+                            )
+                        },
+                        "prefill_ep_moe_forward",
+                    )?;
+                    self.ev_join_kv.wait_on(&self.stream)?;
+                    if self.dp_attn_enabled {
+                        self.dp_prefill_reducescatter_ffn(
+                            self.ep_rank,
+                            prefill.sub_out.as_ptr().cast_mut(),
+                            partials,
+                            prefill.sub_out.as_ptr().cast_mut(),
+                            l_k,
+                            &self.stream,
+                        )?;
+                    } else {
                         check_cuda(
-                            // SAFETY: `prefill.sub_out` holds the reduced `shared + routed` BF16 sum.
+                            // SAFETY: direct PCIe 5.0 Ring P2P AllReduce across all `ep_size` GPUs (each folds 1/N shared + local routed).
                             unsafe {
-                                ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                                    prefill.sub_out.as_ptr().add(last * d_u),
-                                    std::ptr::null_mut(),
-                                    h_alt_l.add(last * hc_u * d_u),
-                                    prefill.post_mix.as_ptr().add(last * hc_u),
-                                    prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
-                                    h_a_l.add(last * hc_u * d_u),
-                                    pm_a_l.add(last * hc_u),
-                                    self.final_norm.as_ptr(),
-                                    prefill.h_norm.as_ptr().cast_mut(),
-                                    1,
-                                    0,
-                                    0,
-                                    0,
-                                    ds41::RMS_NORM_EPS,
+                                ffi::ds_p2p_allreduce_add_f32_to_bf16(
+                                    count_i32(self.ep_rank),
+                                    prefill.sub_out.as_ptr(),
+                                    partials,
+                                    prefill.sub_out.as_ptr().cast_mut(),
+                                    count_i32(l_k * d_u),
                                     s,
                                 )
                             },
-                            "prefill_ep_hc_post_ffn_final_norm_last",
+                            "prefill_ep_p2p_allreduce",
+                        )?;
+                    }
+                    if is_last {
+                        if is_final {
+                            let last = l_k - 1;
+                            check_cuda(
+                                // SAFETY: `prefill.sub_out` holds the reduced `shared + routed` BF16 sum.
+                                unsafe {
+                                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                        prefill.sub_out.as_ptr().add(last * d_u),
+                                        std::ptr::null_mut(),
+                                        h_alt_l.add(last * hc_u * d_u),
+                                        prefill.post_mix.as_ptr().add(last * hc_u),
+                                        prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
+                                        h_a_l.add(last * hc_u * d_u),
+                                        pm_a_l.add(last * hc_u),
+                                        self.final_norm.as_ptr(),
+                                        prefill.h_norm.as_ptr().cast_mut(),
+                                        1,
+                                        0,
+                                        0,
+                                        0,
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "prefill_ep_hc_post_ffn_final_norm_last",
+                            )?;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: `prefill.sub_out` holds the reduced `shared + routed` BF16 sum.
+                            unsafe {
+                                ffi::ds_hc_post_bf16(
+                                    prefill.sub_out.as_ptr(),
+                                    h_alt_l,
+                                    prefill.post_mix.as_ptr(),
+                                    prefill.comb_mix.as_ptr(),
+                                    h_a_l,
+                                    l_m,
+                                    d,
+                                    hc,
+                                    s,
+                                )
+                            },
+                            "prefill_ep_hc_post_ffn",
                         )?;
                     }
                 } else {
                     check_cuda(
-                        // SAFETY: `prefill.sub_out` holds the reduced `shared + routed` BF16 sum.
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_hc_post_bf16(
-                                prefill.sub_out.as_ptr(),
-                                h_alt_l,
-                                prefill.post_mix.as_ptr(),
-                                prefill.comb_mix.as_ptr(),
-                                h_a_l,
+                            ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
+                                prefill.h_norm.as_ptr(),
+                                layer.expert_ptr_table.as_ptr(),
+                                layer.expert_hbm_mask.as_ptr(),
+                                prefill.moe_indices.as_ptr(),
+                                prefill.moe_weights.as_ptr(),
+                                prefill.moe_a_f16_ptr(),
+                                prefill.moe_act_f16_ptr(),
+                                partials,
+                                prefill.moe_group_ws.as_ptr().cast_mut(),
+                                prefill.d_cold_meta_uva.as_ptr().cast_mut(),
+                                prefill.ev_routes_ready.raw(),
                                 l_m,
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                count_i32(layer.n_routed_experts),
                                 d,
-                                hc,
+                                count_i32(self.expert_layout.local_inter),
+                                ds41::SWIGLU_LIMIT,
                                 s,
                             )
                         },
-                        "prefill_ep_hc_post_ffn",
+                        "prefill_moe_prepare_and_hbm",
                     )?;
-                }
-            } else {
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
-                        prefill.h_norm.as_ptr(),
-                        layer.expert_ptr_table.as_ptr(),
-                        layer.expert_hbm_mask.as_ptr(),
-                        prefill.moe_indices.as_ptr(),
-                        prefill.moe_weights.as_ptr(),
-                        prefill.moe_a_f16_ptr(),
-                        prefill.moe_act_f16_ptr(),
-                        partials,
-                        prefill.moe_group_ws.as_ptr().cast_mut(),
-                        prefill.d_cold_meta_uva.as_ptr().cast_mut(),
-                        prefill.ev_routes_ready.raw(),
-                        l_m,
-                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                        count_i32(layer.n_routed_experts),
-                        d,
-                        count_i32(self.expert_layout.local_inter),
-                        ds41::SWIGLU_LIMIT,
-                        s,
-                    )
-                },
-                "prefill_moe_prepare_and_hbm",
-            )?;
-            // Flush pushbuffer immediately so GPU executes HBM MoE while CPU wakes on ev_routes_ready!
-            let _ = self.stream.is_idle();
-            flight.set_subop(FlightSubop::RoutesSync);
-            prefill.ev_routes_ready.sync()?;
+                    // Flush pushbuffer immediately so GPU executes HBM MoE while CPU wakes on ev_routes_ready!
+                    let _ = self.stream.is_idle();
+                    flight.set_subop(FlightSubop::RoutesSync);
+                    prefill.ev_routes_ready.sync()?;
 
-            // Stage 2: Overlap Copy-Engine H2D DMA of active cold Grace-UVA experts into the
-            // multi-bank HBM ring (`2..=12` banks x `4` experts) behind HBM MoE & prior cold batches!
-            flight.set_subop(FlightSubop::ColdStage);
-            let cold_meta = prefill.d_cold_meta_uva.as_slice();
-            let n_uva = idx_usize(cold_meta[0].max(0)).min(ds41::N_ROUTED_EXPERTS);            if n_uva > 0 {
-                if let (Some(stage_slab), Some(uva_slab)) =
-                    (prefill.cold_stage_slab.as_ref(), layer.uva_expert_slab.as_ref())
-                {
-                    let num_banks = prefill.cold_stage_banks;
-                    let per_bank = prefill.cold_stage_per_bank.min(PREFILL_STAGE_MAX_PER_BANK);
-                    let mut u_idx = 0usize;
-                    while u_idx < n_uva {
-                        let b_end = (u_idx + per_bank).min(n_uva);
-                        let b_len = b_end - u_idx;
-                        let mut se = [-1i32; 16];
-                        let mut uva_slots = [-1i16; 16];
-                        let mut all_backed = true;
-                        for j in 0..b_len {
-                            let e_cold = cold_meta[1 + u_idx + j];
-                            se[j] = e_cold;
-                            if e_cold >= 0
-                                && idx_usize(e_cold) < layer.uva_backing_slot.len()
-                                && layer.uva_backing_slot[idx_usize(e_cold)] >= 0
-                            {
-                                uva_slots[j] = layer.uva_backing_slot[idx_usize(e_cold)];
-                            } else {
-                                all_backed = false;
-                            }
-                        }
-                        let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_idx];
-                        let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + (b_end - 1)];
+                    // Stage 2: Overlap Copy-Engine H2D DMA of active cold Grace-UVA experts into the
+                    // multi-bank HBM ring (`2..=12` banks x `4` experts) behind HBM MoE & prior cold batches!
+                    flight.set_subop(FlightSubop::ColdStage);
+                    let cold_meta = prefill.d_cold_meta_uva.as_slice();
+                    let n_uva = idx_usize(cold_meta[0].max(0)).min(ds41::N_ROUTED_EXPERTS);
+                    if n_uva > 0 {
+                        if let (Some(stage_slab), Some(uva_slab)) = (
+                            prefill.cold_stage_slab.as_ref(),
+                            layer.uva_expert_slab.as_ref(),
+                        ) {
+                            let num_banks = prefill.cold_stage_banks;
+                            let per_bank =
+                                prefill.cold_stage_per_bank.min(PREFILL_STAGE_MAX_PER_BANK);
+                            let mut u_idx = 0usize;
+                            while u_idx < n_uva {
+                                let b_end = (u_idx + per_bank).min(n_uva);
+                                let b_len = b_end - u_idx;
+                                let mut se = [-1i32; 16];
+                                let mut uva_slots = [-1i16; 16];
+                                let mut all_backed = true;
+                                for j in 0..b_len {
+                                    let e_cold = cold_meta[1 + u_idx + j];
+                                    se[j] = e_cold;
+                                    if e_cold >= 0
+                                        && idx_usize(e_cold) < layer.uva_backing_slot.len()
+                                        && layer.uva_backing_slot[idx_usize(e_cold)] >= 0
+                                    {
+                                        uva_slots[j] = layer.uva_backing_slot[idx_usize(e_cold)];
+                                    } else {
+                                        all_backed = false;
+                                    }
+                                }
+                                let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_idx];
+                                let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + (b_end - 1)];
 
-                        if all_backed && per_bank > 0 && num_banks >= 2 {
-                            let cursor = prefill.stage_bank_cursor.fetch_add(1, Ordering::Relaxed);
-                            let bank = cursor % num_banks;
-                            if prefill.stage_bank_used[bank].load(Ordering::Relaxed) {
-                                prefill.ev_stage_comp_done[bank].wait_on(&self.swap_stream)?;
+                                if all_backed && per_bank > 0 && num_banks >= 2 {
+                                    let cursor =
+                                        prefill.stage_bank_cursor.fetch_add(1, Ordering::Relaxed);
+                                    let bank = cursor % num_banks;
+                                    if prefill.stage_bank_used[bank].load(Ordering::Relaxed) {
+                                        prefill.ev_stage_comp_done[bank]
+                                            .wait_on(&self.swap_stream)?;
+                                    }
+                                    let exp_stride = self.expert_layout.stride;
+                                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                                    let bank_base = unsafe {
+                                        stage_slab.as_ptr().add(bank * per_bank * exp_stride)
+                                    };
+                                    for (j, uva_slot) in uva_slots[..b_len].iter().enumerate() {
+                                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                                        let dst_p =
+                                            unsafe { bank_base.cast_mut().add(j * exp_stride) };
+                                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                                        let src_p = unsafe {
+                                            uva_slab.as_ptr().add(dim_usize(*uva_slot) * exp_stride)
+                                        };
+                                        check_cuda(
+                                            // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
+                                            unsafe {
+                                                ffi::ds_cuda_memcpy_h2d(
+                                                    dst_p.cast(),
+                                                    src_p.cast(),
+                                                    exp_stride,
+                                                    swap_s,
+                                                )
+                                            },
+                                            "prefill_cold_stage_h2d",
+                                        )?;
+                                    }
+                                    prefill.ev_stage_dma_done[bank].record(&self.swap_stream)?;
+                                    prefill.ev_stage_dma_done[bank].wait_on(&self.stream)?;
+                                    check_cuda(
+                                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                        unsafe {
+                                            ffi::ds_moe_prefill_mxfp4_cold_range_partials(
+                                                prefill.moe_a_f16_ptr(),
+                                                layer.expert_ptr_table.as_ptr(),
+                                                bank_base,
+                                                se.as_ptr(),
+                                                count_i32(b_len),
+                                                prefill.moe_weights.as_ptr(),
+                                                prefill.moe_act_f16_ptr(),
+                                                partials,
+                                                prefill.moe_group_ws.as_ptr(),
+                                                t_start,
+                                                t_end,
+                                                l_m,
+                                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                                d,
+                                                count_i32(self.expert_layout.local_inter),
+                                                ds41::SWIGLU_LIMIT,
+                                                s,
+                                            )
+                                        },
+                                        "prefill_moe_cold_staged",
+                                    )?;
+                                    prefill.ev_stage_comp_done[bank].record(&self.stream)?;
+                                    prefill.stage_bank_used[bank].store(true, Ordering::Relaxed);
+                                } else {
+                                    check_cuda(
+                                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                        unsafe {
+                                            ffi::ds_moe_prefill_mxfp4_cold_range_partials(
+                                                prefill.moe_a_f16_ptr(),
+                                                layer.expert_ptr_table.as_ptr(),
+                                                std::ptr::null(),
+                                                std::ptr::null(),
+                                                0,
+                                                prefill.moe_weights.as_ptr(),
+                                                prefill.moe_act_f16_ptr(),
+                                                partials,
+                                                prefill.moe_group_ws.as_ptr(),
+                                                t_start,
+                                                t_end,
+                                                l_m,
+                                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                                d,
+                                                count_i32(self.expert_layout.local_inter),
+                                                ds41::SWIGLU_LIMIT,
+                                                s,
+                                            )
+                                        },
+                                        "prefill_moe_cold_direct_batch",
+                                    )?;
+                                }
+                                u_idx = b_end;
                             }
-                            let exp_stride = self.expert_layout.stride;
-                            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                            let bank_base = unsafe {
-                                stage_slab.as_ptr().add(bank * per_bank * exp_stride)
-                            };
-                            for (j, uva_slot) in uva_slots[..b_len].iter().enumerate() {                                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                                let dst_p = unsafe { bank_base.cast_mut().add(j * exp_stride) };
-                                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                                let src_p = unsafe {
-                                    uva_slab
-                                        .as_ptr()
-                                        .add(dim_usize(*uva_slot) * exp_stride)
-                                };
-                                check_cuda(
-                                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
-                                    unsafe {
-                                        ffi::ds_cuda_memcpy_h2d(
-                                            dst_p.cast(),
-                                            src_p.cast(),
-                                            exp_stride,
-                                            swap_s,
-                                        )
-                                    },
-                                    "prefill_cold_stage_h2d",
-                                )?;
-                            }
-                            prefill.ev_stage_dma_done[bank].record(&self.swap_stream)?;
-                            prefill.ev_stage_dma_done[bank].wait_on(&self.stream)?;
-                            check_cuda(
-                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                                unsafe {
-                                    ffi::ds_moe_prefill_mxfp4_cold_range_partials(
-                                        prefill.moe_a_f16_ptr(),
-                                        layer.expert_ptr_table.as_ptr(),
-                                        bank_base,
-                                        se.as_ptr(),
-                                        count_i32(b_len),
-                                        prefill.moe_weights.as_ptr(),
-                                        prefill.moe_act_f16_ptr(),
-                                        partials,
-                                        prefill.moe_group_ws.as_ptr(),
-                                        t_start,
-                                        t_end,
-                                        l_m,
-                                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                                        d,
-                                        count_i32(self.expert_layout.local_inter),
-                                        ds41::SWIGLU_LIMIT,
-                                        s,
-                                    )
-                                },
-                                "prefill_moe_cold_staged",
-                            )?;
-                            prefill.ev_stage_comp_done[bank].record(&self.stream)?;
-                            prefill.stage_bank_used[bank].store(true, Ordering::Relaxed);
                         } else {
+                            let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS];
+                            let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + (n_uva - 1)];
                             check_cuda(
                                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                                 unsafe {
@@ -2351,109 +2529,76 @@ impl Gb300ModelRunner {
                                         s,
                                     )
                                 },
-                                "prefill_moe_cold_direct_batch",
+                                "prefill_moe_cold_direct",
                             )?;
                         }
-                        u_idx = b_end;
                     }
-                } else {
-                    let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS];
-                    let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + (n_uva - 1)];
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_moe_prefill_mxfp4_cold_range_partials(
-                                prefill.moe_a_f16_ptr(),
-                                layer.expert_ptr_table.as_ptr(),
-                                std::ptr::null(),
-                                std::ptr::null(),
-                                0,
-                                prefill.moe_weights.as_ptr(),
-                                prefill.moe_act_f16_ptr(),
-                                partials,
-                                prefill.moe_group_ws.as_ptr(),
-                                t_start,
-                                t_end,
-                                l_m,
-                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                                d,
-                                count_i32(self.expert_layout.local_inter),
-                                ds41::SWIGLU_LIMIT,
-                                s,
-                            )
-                        },
-                        "prefill_moe_cold_direct",
-                    )?;
-                }
-            }
 
-            // Ensure aux_stream win_kv_commit + WindowBlock D2H finished before next layer reuses prefill_win_kv!
-            self.ev_join_kv.wait_on(&self.stream)?;
+                    // Ensure aux_stream win_kv_commit + WindowBlock D2H finished before next layer reuses prefill_win_kv!
+                    self.ev_join_kv.wait_on(&self.stream)?;
 
-            // Both HBM and cold W2 have written their own route rows on s.
-            // Sum FP32 partials in route order, then add the shared expert,
-            // as for decode. Only the last token needs the final norm.
-            if is_last {
-                if is_final {
-                    let last = l_k - 1;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                                prefill.sub_out.as_ptr().add(last * d_u),
-                                partials.add(last * ds41::NUM_EXPERTS_PER_TOK * d_u),
-                                h_alt_l.add(last * hc_u * d_u),
-                                prefill.post_mix.as_ptr().add(last * hc_u),
-                                prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
-                                h_a_l.add(last * hc_u * d_u),
-                                pm_a_l.add(last * hc_u),
-                                self.final_norm.as_ptr(),
-                                prefill.h_norm.as_ptr().cast_mut(),
-                                1,
-                                2, // REDUCE_TOPK
-                                topk,
-                                0,
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_hc_post_ffn_final_norm_last",
-                    )?;
+                    // Both HBM and cold W2 have written their own route rows on s.
+                    // Sum FP32 partials in route order, then add the shared expert,
+                    // as for decode. Only the last token needs the final norm.
+                    if is_last {
+                        if is_final {
+                            let last = l_k - 1;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                )]
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                        prefill.sub_out.as_ptr().add(last * d_u),
+                                        partials.add(last * ds41::NUM_EXPERTS_PER_TOK * d_u),
+                                        h_alt_l.add(last * hc_u * d_u),
+                                        prefill.post_mix.as_ptr().add(last * hc_u),
+                                        prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
+                                        h_a_l.add(last * hc_u * d_u),
+                                        pm_a_l.add(last * hc_u),
+                                        self.final_norm.as_ptr(),
+                                        prefill.h_norm.as_ptr().cast_mut(),
+                                        1,
+                                        2, // REDUCE_TOPK
+                                        topk,
+                                        0,
+                                        ds41::RMS_NORM_EPS,
+                                        s,
+                                    )
+                                },
+                                "prefill_hc_post_ffn_final_norm_last",
+                            )?;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_hc_post_add_moe_partials_batch_bf16(
+                                    prefill.sub_out.as_ptr(),
+                                    partials,
+                                    h_alt_l,
+                                    prefill.post_mix.as_ptr(),
+                                    prefill.comb_mix.as_ptr(),
+                                    h_a_l,
+                                    l_m,
+                                    topk,
+                                    d,
+                                    hc,
+                                    s,
+                                )
+                            },
+                            "prefill_hc_post_ffn_add_partials",
+                        )?;
+                    }
                 }
-            } else {
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_hc_post_add_moe_partials_batch_bf16(
-                            prefill.sub_out.as_ptr(),
-                            partials,
-                            h_alt_l,
-                            prefill.post_mix.as_ptr(),
-                            prefill.comb_mix.as_ptr(),
-                            h_a_l,
-                            l_m,
-                            topk,
-                            d,
-                            hc,
-                            s,
-                        )
-                    },
-                    "prefill_hc_post_ffn_add_partials",
-                )?;
-            }
-            }
             }
             Ok(())
         })?;
 
         // 3. Final-token-only LM head (skipped completely on intermediate chunks!)
-        if is_final
-            && let Some(ref head) = self.head_weight
-        {
+        if is_final && let Some(ref head) = self.head_weight {
             if self.ep_size > 1
                 && let Some(ref local_logits) = self.head_local_logits
             {
@@ -2545,8 +2690,71 @@ impl Gb300ModelRunner {
 
         // 4. Tail-only DSpark KV seeding (<=512 trailing tokens from dspark_main_hidden,
         //    running in power-of-2 strips <= strip_m so cuBLASLt uses pre-warmed algos!).
-        if need_dspark_seed
-            && let Some(ref dsp) = self.dspark {
+        if need_dspark_seed && let Some(ref dsp) = self.dspark {
+            let mut so = 0usize;
+            while so < dspark_tail_m {
+                let sub_m = (dspark_tail_m - so).min(strip_m);
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            prefill.dspark_main_hidden_ptr().add(so * 3 * d_u),
+                            dsp.main_proj.weight.as_ptr(),
+                            dsp.main_proj.scale_swizzled.as_ptr(),
+                            prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
+                            count_i32(sub_m),
+                            count_i32(dsp.main_proj.n),
+                            count_i32(dsp.main_proj.k),
+                            s,
+                        )
+                    },
+                    "prefill_dspark_main_proj",
+                )?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_rmsnorm_bf16(
+                            prefill.sub_out.as_ptr().add(so * d_u),
+                            dsp.main_norm.as_ptr(),
+                            prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                            count_i32(sub_m),
+                            d,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "prefill_dspark_main_norm",
+                )?;
+                so += sub_m;
+            }
+            for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
+                let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_bytes;
+                let mtp_slot_ptr =
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_prefill_window_kv_prepare_mxfp8(
+                            mtp_slot_ptr,
+                            prefill.prefill_win_kv.as_ptr().cast_mut(),
+                            count_i32(start_pos + dspark_tail_off),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
+                            count_i32(PREFILL_WIN_RING),
+                            s,
+                        )
+                    },
+                    "prefill_dspark_win_prepare",
+                )?;
                 let mut so = 0usize;
                 while so < dspark_tail_m {
                     let sub_m = (dspark_tail_m - so).min(strip_m);
@@ -2558,17 +2766,17 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                prefill.dspark_main_hidden_ptr().add(so * 3 * d_u),
-                                dsp.main_proj.weight.as_ptr(),
-                                dsp.main_proj.scale_swizzled.as_ptr(),
-                                prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
+                                prefill.h_norm.as_ptr().add(so * d_u),
+                                dlayer.wkv.weight.as_ptr(),
+                                dlayer.wkv.scale_swizzled.as_ptr(),
+                                prefill.comp_latent.as_ptr().cast_mut(),
                                 count_i32(sub_m),
-                                count_i32(dsp.main_proj.n),
-                                count_i32(dsp.main_proj.k),
+                                count_i32(dlayer.wkv.n),
+                                count_i32(dlayer.wkv.k),
                                 s,
                             )
                         },
-                        "prefill_dspark_main_proj",
+                        "prefill_dspark_seed_wkv",
                     )?;
                     check_cuda(
                         #[expect(
@@ -2577,132 +2785,68 @@ impl Gb300ModelRunner {
                         )]
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_rmsnorm_bf16(
-                                prefill.sub_out.as_ptr().add(so * d_u),
-                                dsp.main_norm.as_ptr(),
-                                prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                            ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                                prefill.comp_latent.as_ptr(),
+                                count_i32(ds41::HEAD_DIM),
+                                dlayer.kv_norm.as_ptr(),
+                                self.rope_cos_sin_sw.as_ptr(),
+                                in_bank.d_pos_ids.as_ptr().add(dspark_tail_off + so),
+                                prefill.d_zero_slots.as_ptr(),
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(PREFILL_WIN_RING),
                                 count_i32(sub_m),
-                                d,
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "prefill_dspark_main_norm",
+                        "prefill_dspark_kv_scatter",
                     )?;
                     so += sub_m;
                 }
-                for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_bytes;
-                    let mtp_slot_ptr =
-                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_prefill_window_kv_prepare_mxfp8(
-                                mtp_slot_ptr,
-                                prefill.prefill_win_kv.as_ptr().cast_mut(),
-                                count_i32(start_pos + dspark_tail_off),
-                                count_i32(ds41::SLIDING_WINDOW),
-                                count_i32(WINDOW_RING_CAP),
-                                count_i32(PREFILL_WIN_RING),
-                                s,
-                            )
-                        },
-                        "prefill_dspark_win_prepare",
-                    )?;
-                    let mut so = 0usize;
-                    while so < dspark_tail_m {
-                        let sub_m = (dspark_tail_m - so).min(strip_m);
-                        check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
-                            )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                    prefill.h_norm.as_ptr().add(so * d_u),
-                                    dlayer.wkv.weight.as_ptr(),
-                                    dlayer.wkv.scale_swizzled.as_ptr(),
-                                    prefill.comp_latent.as_ptr().cast_mut(),
-                                    count_i32(sub_m),
-                                    count_i32(dlayer.wkv.n),
-                                    count_i32(dlayer.wkv.k),
-                                    s,
-                                )
-                            },
-                            "prefill_dspark_seed_wkv",
-                        )?;
-                        check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                            )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
-                                    prefill.comp_latent.as_ptr(),
-                                    count_i32(ds41::HEAD_DIM),
-                                    dlayer.kv_norm.as_ptr(),
-                                    self.rope_cos_sin_sw.as_ptr(),
-                                    in_bank.d_pos_ids.as_ptr().add(dspark_tail_off + so),
-                                    prefill.d_zero_slots.as_ptr(),
-                                    prefill.prefill_win_kv.as_ptr().cast_mut(),
-                                    count_i32(PREFILL_WIN_RING),
-                                    count_i32(sub_m),
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "prefill_dspark_kv_scatter",
-                        )?;
-                        so += sub_m;
-                    }
-                    check_cuda(
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_prefill_window_kv_commit_mxfp8(
-                                prefill.prefill_win_kv.as_ptr(),
-                                mtp_slot_ptr,
-                                count_i32(start_pos + dspark_tail_off),
-                                count_i32(dspark_tail_m),
-                                count_i32(PREFILL_WIN_RING),
-                                count_i32(WINDOW_RING_CAP),
-                                s,
-                            )
-                        },
-                        "prefill_dspark_win_commit",
-                    )?;
-                    if !win_bounce_mtp_ptr.is_null() {
-                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
-                            if let Some(ms) = block_mtp_slots[bounce_slot] {
-                                let ring_blk_off =
-                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * WIN_KV_BYTES;
-                                let dst_off = ms * mtp_blk_bytes + m_lid * blk_bytes;
-                                check_cuda(
-                                    #[expect(
-                                        clippy::multiple_unsafe_ops_per_block,
-                                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
-                                    )]
-                                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
-                                    unsafe {
-                                        ffi::ds_cuda_memcpy_d2h(
-                                            win_bounce_mtp_ptr.add(dst_off).cast(),
-                                            prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                            blk_bytes,
-                                            s,
-                                        )
-                                    },
-                                    "prefill_blk_save_mtp_win_kv",
-                                )?;
-                            }
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_prefill_window_kv_commit_mxfp8(
+                            prefill.prefill_win_kv.as_ptr(),
+                            mtp_slot_ptr,
+                            count_i32(start_pos + dspark_tail_off),
+                            count_i32(dspark_tail_m),
+                            count_i32(PREFILL_WIN_RING),
+                            count_i32(WINDOW_RING_CAP),
+                            s,
+                        )
+                    },
+                    "prefill_dspark_win_commit",
+                )?;
+                if !win_bounce_mtp_ptr.is_null() {
+                    for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                        if let Some(ms) = block_mtp_slots[bounce_slot] {
+                            let ring_blk_off =
+                                ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * WIN_KV_BYTES;
+                            let dst_off = ms * mtp_blk_bytes + m_lid * blk_bytes;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                                )]
+                                // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_d2h(
+                                        win_bounce_mtp_ptr.add(dst_off).cast(),
+                                        prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                        blk_bytes,
+                                        s,
+                                    )
+                                },
+                                "prefill_blk_save_mtp_win_kv",
+                            )?;
                         }
                     }
                 }
             }
+        }
 
         // Record completion events on main_stream (all aux_stream WindowBlock D2H copies already
         // joined via ev_join_kv, and DSpark MTP D2H copies ran on main_stream).
@@ -2738,17 +2882,18 @@ impl Gb300ModelRunner {
         if let Some(ref mut ps) = self.prefill_scratch {
             ps.input_banks[in_bank_idx].in_flight = true;
             if let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan
-                && next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire) {
-                    ps.input_banks[nb_idx].in_flight = false;
-                    ps.prefetched_engram = Some(PrefetchedEngram {
-                        bank_idx: nb_idx,
-                        seq_slot,
-                        start_pos: start_pos + k,
-                        len: nt.len(),
-                        init_hist: cur_h,
-                        tokens_hash: n_hash,
-                    });
-                }
+                && next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire)
+            {
+                ps.input_banks[nb_idx].in_flight = false;
+                ps.prefetched_engram = Some(PrefetchedEngram {
+                    bank_idx: nb_idx,
+                    seq_slot,
+                    start_pos: start_pos + k,
+                    len: nt.len(),
+                    init_hist: cur_h,
+                    tokens_hash: n_hash,
+                });
+            }
         }
 
         let mut pred_tok = 0u32;
@@ -2775,12 +2920,15 @@ impl Gb300ModelRunner {
                         let mask_ptr = self.scratch.d_logit_mask.as_ptr();
                         let vocab_i32 = crate::nums::count_i32(ds41::VOCAB_SIZE);
                         // SAFETY: `logits_ptr` holds `[1, VOCAB_SIZE]` F32 on HBM and `mask_ptr` holds `[1, LOGIT_MASK_WORDS]` U32 in Grace UVA.
-                        let rc = unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, 1, vocab_i32, s) };
+                        let rc = unsafe {
+                            ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, 1, vocab_i32, s)
+                        };
                         check_cuda(rc, "prefill_apply_logit_mask_f32")?;
                         if temperature <= 1e-4 {
                             let out_ptr = self.scratch.out_ids.as_mut_ptr();
                             // SAFETY: `logits_ptr` and `out_ptr` are valid for 1 row on `s`.
-                            let rc_am = unsafe { ffi::ds_argmax_f32(logits_ptr, out_ptr, 1, vocab_i32, s) };
+                            let rc_am =
+                                unsafe { ffi::ds_argmax_f32(logits_ptr, out_ptr, 1, vocab_i32, s) };
                             check_cuda(rc_am, "prefill_argmax_masked")?;
                             self.stream.sync()?;
                         }
@@ -2798,7 +2946,10 @@ impl Gb300ModelRunner {
                             &mut sampled,
                         )?;
                         pred_tok = sampled[0];
-                        self.validate_output_tokens("forward_real_prefill_large_sample", &[pred_tok])?;
+                        self.validate_output_tokens(
+                            "forward_real_prefill_large_sample",
+                            &[pred_tok],
+                        )?;
                     }
                 }
             }
@@ -2816,8 +2967,14 @@ impl Gb300ModelRunner {
     /// Worker-rank lockstep execution of `forward_real_prefill_large` for Ranks `1..ep_size`.
     /// Reads Rank 0's portable pinned Engram embeddings directly over PCIe 5.0 and synchronizes
     /// on Rank 0's `[AtomicBool; 2]` ready flags at Layers 1 & 14.
-    #[expect(clippy::too_many_arguments, reason = "mirrors ForwardRealPrefillLarge command fields")]
-    #[expect(clippy::too_many_lines, reason = "mirrors the exact layer-loop order of forward_real_prefill_large for deadlock-free P2P lockstep")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ForwardRealPrefillLarge command fields"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors the exact layer-loop order of forward_real_prefill_large for deadlock-free P2P lockstep"
+    )]
     pub(super) fn worker_forward_real_prefill_large(
         &mut self,
         seq_slot: i32,
@@ -2857,11 +3014,22 @@ impl Gb300ModelRunner {
         let dspark_cap = if yoco.dec_k > 0 { yoco.dec_k } else { k };
         let dspark_tail_m = dspark_cap.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
-        let enc_min_win_pos = self.slot_enc_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
-        let dec_min_win_pos = self.slot_dec_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
+        let enc_min_win_pos = self
+            .slot_enc_min_win_pos
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(0);
+        let dec_min_win_pos = self
+            .slot_dec_min_win_pos
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(0);
 
         let in_bank_idx = {
-            let prefill = self.prefill_scratch.as_mut().expect("worker prefill_scratch");
+            let prefill = self
+                .prefill_scratch
+                .as_mut()
+                .expect("worker prefill_scratch");
             let idx = prefill.input_bank_idx;
             prefill.input_bank_idx = idx ^ 1;
             let bank = &mut prefill.input_banks[idx];
@@ -2901,7 +3069,10 @@ impl Gb300ModelRunner {
         pre_err?;
         warm_res?;
 
-        let prefill = self.prefill_scratch.as_ref().expect("worker prefill_scratch");
+        let prefill = self
+            .prefill_scratch
+            .as_ref()
+            .expect("worker prefill_scratch");
         let in_bank = &prefill.input_banks[in_bank_idx];
         let s = self.stream.raw();
         let aux = self.aux_stream.raw();
@@ -2945,7 +3116,11 @@ impl Gb300ModelRunner {
             let pos_l = unsafe { in_bank.d_pos_ids.as_ptr().add(l_off) };
             let slot_l = unsafe { in_bank.d_seq_slots.as_ptr().add(l_off) };
             let cand_l = unsafe {
-                prefill.cand_blocks.as_ptr().cast_mut().add(l_off * ds41::CANDIDATE_TOPK_BLOCKS)
+                prefill
+                    .cand_blocks
+                    .as_ptr()
+                    .cast_mut()
+                    .add(l_off * ds41::CANDIDATE_TOPK_BLOCKS)
             };
             let rope_ptr = if layer.compress_ratio == 0 {
                 self.rope_cos_sin_sw.as_ptr()
@@ -2984,7 +3159,9 @@ impl Gb300ModelRunner {
                 if !encoded_images.is_empty()
                     && let Some(ref vis) = self.vision
                 {
-                    unsafe { vis.inject_into_chunk(encoded_images, start_pos, k, h_a, &self.stream)? };
+                    unsafe {
+                        vis.inject_into_chunk(encoded_images, start_pos, k, h_a, &self.stream)?
+                    };
                 }
             }
 
@@ -3049,8 +3226,11 @@ impl Gb300ModelRunner {
             }
 
             let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_bytes;
-            let win_slot_ptr = unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
-            let copy_prev = l_start_pos.saturating_sub(l_min_win_pos).min(ds41::SLIDING_WINDOW);
+            let win_slot_ptr =
+                unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
+            let copy_prev = l_start_pos
+                .saturating_sub(l_min_win_pos)
+                .min(ds41::SLIDING_WINDOW);
             if copy_prev > 0 {
                 check_cuda(
                     unsafe {
@@ -3177,7 +3357,11 @@ impl Gb300ModelRunner {
                 let pos_strip = unsafe { pos_l.add(so) };
                 let slot_s = unsafe { slot_l.add(so) };
                 let topk_s = unsafe {
-                    prefill.d_active_topk_idxs.as_ptr().cast_mut().add((l_off + so) * topk_row)
+                    prefill
+                        .d_active_topk_idxs
+                        .as_ptr()
+                        .cast_mut()
+                        .add((l_off + so) * topk_row)
                 };
                 let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
 
@@ -3264,8 +3448,12 @@ impl Gb300ModelRunner {
                             )?;
                             (
                                 prefill.comp_sc_f32.as_ptr(),
-                                self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
-                                self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                                self.scratch.comp_kv_state[comp.kv_src_idx]
+                                    .as_ptr()
+                                    .cast_mut(),
+                                self.scratch.comp_sc_state[comp.kv_src_idx]
+                                    .as_ptr()
+                                    .cast_mut(),
                             )
                         } else {
                             (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
@@ -3347,38 +3535,80 @@ impl Gb300ModelRunner {
                         },
                         "w_prefill_indexer_weights_proj",
                     )?;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                prefill.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                layer.wq_b.weight.as_ptr(),
-                                layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_bf16_ptr(),
-                                sm,
-                                count_i32(layer.wq_b.n),
-                                count_i32(layer.wq_b.k),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "w_prefill_q_norm_wq_b",
-                    )?;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                                idx.wq_b.weight.as_ptr(),
-                                idx.wq_b.scale_swizzled.as_ptr(),
-                                prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                sm,
-                                count_i32(idx.wq_b.n),
-                                count_i32(idx.wq_b.k),
-                                s,
-                            )
-                        },
-                        "w_prefill_idx_wq_b",
-                    )?;
+                    if let Some(nv) = layer.wq_b.nvfp4_for_m(sub_m) {
+                        check_cuda(
+                            // SAFETY: live device buffers sized for `sub_m` on stream `s`.
+                            unsafe {
+                                ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    prefill.q_bf16_ptr(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    nv.alpha,
+                                    s,
+                                )
+                            },
+                            "w_prefill_q_norm_wq_b_wht16_nvfp4",
+                        )?;
+                        check_cuda(
+                            // SAFETY: `prefill.qr` and `layer.q_norm` remain intact; keep indexer scores bit-identical to MXFP8.
+                            unsafe {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    idx.wq_b.weight.as_ptr(),
+                                    idx.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(idx.wq_b.n),
+                                    count_i32(idx.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "w_prefill_idx_wq_b_strided",
+                        )?;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    layer.wq_b.weight.as_ptr(),
+                                    layer.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.q_bf16_ptr(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "w_prefill_q_norm_wq_b",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                    idx.wq_b.weight.as_ptr(),
+                                    idx.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(idx.wq_b.n),
+                                    count_i32(idx.wq_b.k),
+                                    s,
+                                )
+                            },
+                            "w_prefill_idx_wq_b",
+                        )?;
+                    }
                     check_cuda(
                         unsafe {
                             ffi::ds_rope_bf16(
@@ -3405,16 +3635,15 @@ impl Gb300ModelRunner {
                         .max_seq_len
                         .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
                     let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
-                    let (score_stride, cand_block_stride, idx_batch) =
-                        prefill_indexer_compact_plan(
-                            max_pos_in_strip,
-                            sub_m,
-                            idx.ratio,
-                            self.scratch.compress_max_lens[idx.kv_src_idx],
-                            cand_mode,
-                            prefill.idx_score_scratch.len(),
-                            prefill.cand_block_scores.len(),
-                        );
+                    let (score_stride, cand_block_stride, idx_batch) = prefill_indexer_compact_plan(
+                        max_pos_in_strip,
+                        sub_m,
+                        idx.ratio,
+                        self.scratch.compress_max_lens[idx.kv_src_idx],
+                        cand_mode,
+                        prefill.idx_score_scratch.len(),
+                        prefill.cand_block_scores.len(),
+                    );
                     let mut off = 0usize;
                     while off < sub_m {
                         let sub = (sub_m - off).min(idx_batch);
@@ -3457,19 +3686,36 @@ impl Gb300ModelRunner {
                 } else {
                     check_cuda(
                         unsafe {
-                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                prefill.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                layer.wq_b.weight.as_ptr(),
-                                layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_bf16_ptr(),
-                                sm,
-                                count_i32(layer.wq_b.n),
-                                count_i32(layer.wq_b.k),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
+                            if let Some(nv) = layer.wq_b.nvfp4_for_m(sub_m) {
+                                ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    prefill.q_bf16_ptr(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    layer.wq_b.weight.as_ptr(),
+                                    layer.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.q_bf16_ptr(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            }
                         },
                         "w_prefill_q_norm_wq_b_no_idx",
                     )?;
@@ -3551,16 +3797,30 @@ impl Gb300ModelRunner {
                 )?;
                 check_cuda(
                     unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            prefill.o_lora.as_ptr(),
-                            layer.wo_b.weight.as_ptr(),
-                            layer.wo_b.scale_swizzled.as_ptr(),
-                            sub_out_s,
-                            sm,
-                            count_i32(layer.wo_b.n),
-                            count_i32(layer.wo_b.k),
-                            s,
-                        )
+                        if let Some(nv) = layer.wo_b.nvfp4_for_m(sub_m) {
+                            ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                prefill.o_lora.as_ptr(),
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.wo_b.n),
+                                count_i32(layer.wo_b.k),
+                                nv.alpha,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                prefill.o_lora.as_ptr(),
+                                layer.wo_b.weight.as_ptr(),
+                                layer.wo_b.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.wo_b.n),
+                                count_i32(layer.wo_b.k),
+                                s,
+                            )
+                        }
                     },
                     "w_prefill_wo_b",
                 )?;
@@ -3585,6 +3845,8 @@ impl Gb300ModelRunner {
                     },
                     "w_prefill_hc_attn",
                 )?;
+                let w_shared_w13_nv = layer.shared_w13.nvfp4_for_m(sub_m);
+                let w_out_extra_shared = if w_shared_w13_nv.is_some() { 0 } else { 4 };
                 check_cuda(
                     unsafe {
                         ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
@@ -3600,7 +3862,7 @@ impl Gb300ModelRunner {
                             sm,
                             0,
                             0,
-                            4,
+                            w_out_extra_shared,
                             ds41::RMS_NORM_EPS,
                             s,
                         )
@@ -3609,41 +3871,79 @@ impl Gb300ModelRunner {
                 )?;
                 check_cuda(
                     unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                            layer.shared_w13.weight.as_ptr(),
-                            layer.shared_w13.scale_swizzled.as_ptr(),
-                            prefill.ffn_gate.as_ptr().cast_mut(),
-                            sm,
-                            count_i32(layer.shared_w13.n),
-                            count_i32(layer.shared_w13.k),
-                            s,
-                        )
+                        if let Some(nv) = w_shared_w13_nv {
+                            ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                h_norm_s,
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                prefill.ffn_gate.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.shared_w13.n),
+                                count_i32(layer.shared_w13.k),
+                                nv.alpha,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                layer.shared_w13.weight.as_ptr(),
+                                layer.shared_w13.scale_swizzled.as_ptr(),
+                                prefill.ffn_gate.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.shared_w13.n),
+                                count_i32(layer.shared_w13.k),
+                                s,
+                            )
+                        }
                     },
                     "w_prefill_shared_w13",
                 )?;
+                let w_shared_w2_nv = layer.shared_w2.nvfp4_for_m(sub_m);
                 check_cuda(
                     unsafe {
-                        ffi::ds_swiglu_stacked_mxfp8_aux(
-                            prefill.ffn_gate.as_ptr(),
-                            sm,
-                            count_i32(layer.shared_w2.k),
-                            ds41::SWIGLU_LIMIT,
-                            s,
-                        )
+                        if w_shared_w2_nv.is_some() {
+                            ffi::ds_swiglu_stacked_wht16_nvfp4_aux(
+                                prefill.ffn_gate.as_ptr(),
+                                sm,
+                                count_i32(layer.shared_w2.k),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_swiglu_stacked_mxfp8_aux(
+                                prefill.ffn_gate.as_ptr(),
+                                sm,
+                                count_i32(layer.shared_w2.k),
+                                ds41::SWIGLU_LIMIT,
+                                s,
+                            )
+                        }
                     },
                     "w_prefill_shared_swiglu",
                 )?;
                 check_cuda(
                     unsafe {
-                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                            layer.shared_w2.weight.as_ptr(),
-                            layer.shared_w2.scale_swizzled.as_ptr(),
-                            sub_out_s,
-                            sm,
-                            count_i32(layer.shared_w2.n),
-                            count_i32(layer.shared_w2.k),
-                            s,
-                        )
+                        if let Some(nv) = w_shared_w2_nv {
+                            ffi::ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+                                nv.weight.as_ptr(),
+                                nv.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.shared_w2.n),
+                                count_i32(layer.shared_w2.k),
+                                nv.alpha,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                layer.shared_w2.weight.as_ptr(),
+                                layer.shared_w2.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.shared_w2.n),
+                                count_i32(layer.shared_w2.k),
+                                s,
+                            )
+                        }
                     },
                     "w_prefill_shared_w2",
                 )?;
@@ -3719,8 +4019,16 @@ impl Gb300ModelRunner {
                         ffi::ds_moe_gate_topk(
                             prefill.gate_logits.as_ptr(),
                             layer.gate_bias.as_ptr(),
-                            prefill.moe_weights.as_ptr().cast_mut().add(g_so * ds41::NUM_EXPERTS_PER_TOK),
-                            prefill.moe_indices.as_ptr().cast_mut().add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                            prefill
+                                .moe_weights
+                                .as_ptr()
+                                .cast_mut()
+                                .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                            prefill
+                                .moe_indices
+                                .as_ptr()
+                                .cast_mut()
+                                .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
                             count_i32(sub_m),
                             count_i32(ds41::N_ROUTED_EXPERTS),
                             count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -3882,9 +4190,7 @@ impl Gb300ModelRunner {
         }
 
         // Tail-only DSpark KV seeding on worker so worker's `dsp.window_kv` stays 100% synced!
-        if need_dspark_seed
-            && let Some(ref dsp) = self.dspark
-        {
+        if need_dspark_seed && let Some(ref dsp) = self.dspark {
             let mut so = 0usize;
             while so < dspark_tail_m {
                 let sub_m = (dspark_tail_m - so).min(strip_m);
@@ -4044,7 +4350,10 @@ impl Gb300ModelRunner {
         rng_state: &mut u64,
     ) -> Result<(Option<u32>, [i64; 3])> {
         let g_count = chunk_lens.len();
-        ensure!(g_count > 0, "forward_real_prefill_group requires >= 1 chunk");
+        ensure!(
+            g_count > 0,
+            "forward_real_prefill_group requires >= 1 chunk"
+        );
         let total_k: usize = chunk_lens.iter().sum();
         ensure!(
             total_k == tokens.len(),
@@ -4152,7 +4461,10 @@ impl Gb300ModelRunner {
         let mut dspark_chunk_idx: Option<usize> = None;
 
         for (g, &k) in chunk_lens.iter().enumerate() {
-            ensure!(k >= 64 && k <= max_m, "group chunk[{g}] k={k} must be in 64..={max_m}");
+            ensure!(
+                k >= 64 && k <= max_m,
+                "group chunk[{g}] k={k} must be in 64..={max_m}"
+            );
             let is_final_g = (g + 1 == g_count) && final_chunk_is_terminal;
             let yoco = prefill_yoco_decoder_window(
                 cur_pos,
@@ -4247,8 +4559,16 @@ impl Gb300ModelRunner {
             .count();
         let use_uva_cand_blocks = n_dec_chunks > 1;
 
-        let enc_min_win_pos = self.slot_enc_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
-        let dec_min_win_pos = self.slot_dec_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
+        let enc_min_win_pos = self
+            .slot_enc_min_win_pos
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(0);
+        let dec_min_win_pos = self
+            .slot_dec_min_win_pos
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(0);
 
         // Claim reusable pinned bounce bank and drain its older DMA.
         let wb_bank_idx = if all_block_ids.is_empty() {
@@ -4378,8 +4698,7 @@ impl Gb300ModelRunner {
                 let next_done_ev = next_prefetch_plan.map(|(nb_idx, need_sync, _, _, _)| {
                     (need_sync, &prefill.input_banks[nb_idx].done_ev)
                 });
-                let next_job =
-                    next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
+                let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
                 scope.spawn(move || {
                     // Gather eng_idx=0 (Layer 1) for all G chunks first, then eng_idx=1 (Layer 14).
                     for eng_idx in 0..2 {
@@ -4401,7 +4720,8 @@ impl Gb300ModelRunner {
                             // SAFETY: pinned UVA buffer owned by group_slots[g].input_bank for this scope.
                             let out_bf16: &mut [bf16] = unsafe {
                                 std::slice::from_raw_parts_mut(
-                                    addr_ptr_mut::<u16>(engram_dst_addrs[g][eng_idx]).cast::<bf16>(),
+                                    addr_ptr_mut::<u16>(engram_dst_addrs[g][eng_idx])
+                                        .cast::<bf16>(),
                                     elems,
                                 )
                             };
@@ -4416,8 +4736,7 @@ impl Gb300ModelRunner {
                                 *err_ref.lock() = Some(e);
                             }
                             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                            ready_ref[g][eng_idx]
-                                .store(true, std::sync::atomic::Ordering::Release);
+                            ready_ref[g][eng_idx].store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
                     if let Some((n_ptrs, nt, init_nh)) = next_job {
@@ -4458,12 +4777,7 @@ impl Gb300ModelRunner {
                             };
                             if hasher
                                 .hash_and_gather_dequant_bf16(
-                                    eng_idx,
-                                    nt,
-                                    &nhists,
-                                    w_bytes,
-                                    s_bytes,
-                                    out_bf16,
+                                    eng_idx, nt, &nhists, w_bytes, s_bytes, out_bf16,
                                 )
                                 .is_err()
                             {
@@ -4493,7 +4807,8 @@ impl Gb300ModelRunner {
                 };
                 let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_bytes;
                 // SAFETY: fixed offset stays inside window_kv allocation.
-                let win_slot_ptr = unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
+                let win_slot_ptr =
+                    unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
                 let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk_i32) =
                     if let Some(src) = layer.kv_src_idx {
                         let clen = self.scratch.compress_max_lens[src];
@@ -4663,7 +4978,10 @@ impl Gb300ModelRunner {
                     }
 
                     if chunk_need_dspark[g] && (37..=39).contains(&lid) {
-                        debug_assert!(layer.indexer.is_none(), "L37..L39 must not read cand_blocks");
+                        debug_assert!(
+                            layer.indexer.is_none(),
+                            "L37..L39 must not read cand_blocks"
+                        );
                         let dsp_tail_m = chunk_dspark_tail_m[g];
                         let dsp_rel_off = l_k - dsp_tail_m;
                         check_cuda(
@@ -4689,8 +5007,9 @@ impl Gb300ModelRunner {
                     }
 
                     // Stage prior sliding window from window_kv[lid, seq_slot] (updated by chunk g-1!).
-                    let copy_prev =
-                        l_start_pos.saturating_sub(l_min_win_pos).min(ds41::SLIDING_WINDOW);
+                    let copy_prev = l_start_pos
+                        .saturating_sub(l_min_win_pos)
+                        .min(ds41::SLIDING_WINDOW);
                     if copy_prev > 0 {
                         check_cuda(
                             // SAFETY: live HBM window ring buffers on stream s.
@@ -4808,7 +5127,8 @@ impl Gb300ModelRunner {
                         // SAFETY: so + sub_m <= l_k keeps every strip pointer in bounds.
                         let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(so * d_u) };
                         // SAFETY: so + sub_m <= l_k keeps every strip pointer in bounds.
-                        let sub_out_s = unsafe { prefill.sub_out.as_ptr().cast_mut().add(so * d_u) };
+                        let sub_out_s =
+                            unsafe { prefill.sub_out.as_ptr().cast_mut().add(so * d_u) };
                         if aux_d2h_pending {
                             self.ev_join_kv.wait_on(&self.stream)?;
                             aux_d2h_pending = false;
@@ -4910,7 +5230,9 @@ impl Gb300ModelRunner {
                                     },
                                     "prefill_group_comp_wkv",
                                 )?;
-                                let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
+                                let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) =
+                                    comp.wgate
+                                {
                                     check_cuda(
                                         // SAFETY: live HBM buffers on stream s.
                                         unsafe {
@@ -4960,7 +5282,8 @@ impl Gb300ModelRunner {
                                     "prefill_group_compressor_pool_norm",
                                 )?;
                                 let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
-                                let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
+                                let kn =
+                                    idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
                                 check_cuda(
                                     // SAFETY: live HBM buffers on stream s.
                                     unsafe {
@@ -4991,7 +5314,9 @@ impl Gb300ModelRunner {
                                             pkv.compress_kv_pool.as_ptr().cast_mut(),
                                             pkv.page_table.as_ptr(),
                                             pkv.max_pages_i32(),
-                                            count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[comp.kv_src_idx],
+                                            ),
                                             sm,
                                             count_i32(comp.ratio),
                                             count_i32(ds41::HEAD_DIM),
@@ -5019,40 +5344,82 @@ impl Gb300ModelRunner {
                                 },
                                 "prefill_group_indexer_weights_proj",
                             )?;
-                            check_cuda(
-                                // SAFETY: live HBM buffers on stream s.
-                                unsafe {
-                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                        prefill.qr.as_ptr(),
-                                        qr_kv_stride,
-                                        layer.q_norm.as_ptr(),
-                                        layer.wq_b.weight.as_ptr(),
-                                        layer.wq_b.scale_swizzled.as_ptr(),
-                                        prefill.q_bf16_ptr(),
-                                        sm,
-                                        count_i32(layer.wq_b.n),
-                                        count_i32(layer.wq_b.k),
-                                        ds41::RMS_NORM_EPS,
-                                        s,
-                                    )
-                                },
-                                "prefill_group_q_norm_wq_b_idx_fused",
-                            )?;
-                            check_cuda(
-                                // SAFETY: live HBM buffers on stream s.
-                                unsafe {
-                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                                        idx.wq_b.weight.as_ptr(),
-                                        idx.wq_b.scale_swizzled.as_ptr(),
-                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
-                                        sm,
-                                        count_i32(idx.wq_b.n),
-                                        count_i32(idx.wq_b.k),
-                                        s,
-                                    )
-                                },
-                                "prefill_group_indexer_wq_b_prequant",
-                            )?;
+                            if let Some(nv) = layer.wq_b.nvfp4_for_m(sub_m) {
+                                check_cuda(
+                                    // SAFETY: live HBM buffers on stream s.
+                                    unsafe {
+                                        ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                            prefill.qr.as_ptr(),
+                                            qr_kv_stride,
+                                            layer.q_norm.as_ptr(),
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            prefill.q_bf16_ptr(),
+                                            sm,
+                                            count_i32(layer.wq_b.n),
+                                            count_i32(layer.wq_b.k),
+                                            ds41::RMS_NORM_EPS,
+                                            nv.alpha,
+                                            s,
+                                        )
+                                    },
+                                    "prefill_group_q_norm_wq_b_wht16_nvfp4_idx",
+                                )?;
+                                check_cuda(
+                                    // SAFETY: `prefill.qr` and `layer.q_norm` remain intact; keep indexer scores bit-identical to MXFP8.
+                                    unsafe {
+                                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                            prefill.qr.as_ptr(),
+                                            qr_kv_stride,
+                                            layer.q_norm.as_ptr(),
+                                            idx.wq_b.weight.as_ptr(),
+                                            idx.wq_b.scale_swizzled.as_ptr(),
+                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(idx.wq_b.n),
+                                            count_i32(idx.wq_b.k),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    },
+                                    "prefill_group_indexer_wq_b_strided",
+                                )?;
+                            } else {
+                                check_cuda(
+                                    // SAFETY: live HBM buffers on stream s.
+                                    unsafe {
+                                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                            prefill.qr.as_ptr(),
+                                            qr_kv_stride,
+                                            layer.q_norm.as_ptr(),
+                                            layer.wq_b.weight.as_ptr(),
+                                            layer.wq_b.scale_swizzled.as_ptr(),
+                                            prefill.q_bf16_ptr(),
+                                            sm,
+                                            count_i32(layer.wq_b.n),
+                                            count_i32(layer.wq_b.k),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    },
+                                    "prefill_group_q_norm_wq_b_idx_fused",
+                                )?;
+                                check_cuda(
+                                    // SAFETY: live HBM buffers on stream s.
+                                    unsafe {
+                                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                            idx.wq_b.weight.as_ptr(),
+                                            idx.wq_b.scale_swizzled.as_ptr(),
+                                            prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(idx.wq_b.n),
+                                            count_i32(idx.wq_b.k),
+                                            s,
+                                        )
+                                    },
+                                    "prefill_group_indexer_wq_b_prequant",
+                                )?;
+                            }
                             check_cuda(
                                 // SAFETY: live HBM/UVA buffers on stream s.
                                 unsafe {
@@ -5121,7 +5488,9 @@ impl Gb300ModelRunner {
                                             count_i32(PREFILL_WIN_RING),
                                             count_i32(ds41::INDEX_TOPK),
                                             count_i32(idx.ratio),
-                                            count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                            ),
                                             count_i32(score_stride),
                                             count_i32(max_cand_blocks),
                                             count_i32(cand_block_stride),
@@ -5141,19 +5510,36 @@ impl Gb300ModelRunner {
                             check_cuda(
                                 // SAFETY: live HBM buffers on stream s.
                                 unsafe {
-                                    ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                        prefill.qr.as_ptr(),
-                                        qr_kv_stride,
-                                        layer.q_norm.as_ptr(),
-                                        layer.wq_b.weight.as_ptr(),
-                                        layer.wq_b.scale_swizzled.as_ptr(),
-                                        prefill.q_bf16_ptr(),
-                                        sm,
-                                        count_i32(layer.wq_b.n),
-                                        count_i32(layer.wq_b.k),
-                                        ds41::RMS_NORM_EPS,
-                                        s,
-                                    )
+                                    if let Some(nv) = layer.wq_b.nvfp4_for_m(sub_m) {
+                                        ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                            prefill.qr.as_ptr(),
+                                            qr_kv_stride,
+                                            layer.q_norm.as_ptr(),
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            prefill.q_bf16_ptr(),
+                                            sm,
+                                            count_i32(layer.wq_b.n),
+                                            count_i32(layer.wq_b.k),
+                                            ds41::RMS_NORM_EPS,
+                                            nv.alpha,
+                                            s,
+                                        )
+                                    } else {
+                                        ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                            prefill.qr.as_ptr(),
+                                            qr_kv_stride,
+                                            layer.q_norm.as_ptr(),
+                                            layer.wq_b.weight.as_ptr(),
+                                            layer.wq_b.scale_swizzled.as_ptr(),
+                                            prefill.q_bf16_ptr(),
+                                            sm,
+                                            count_i32(layer.wq_b.n),
+                                            count_i32(layer.wq_b.k),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    }
                                 },
                                 "prefill_group_q_norm_wq_b",
                             )?;
@@ -5242,16 +5628,30 @@ impl Gb300ModelRunner {
                         check_cuda(
                             // SAFETY: live HBM buffers on stream s.
                             unsafe {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                    prefill.o_lora.as_ptr(),
-                                    layer.wo_b.weight.as_ptr(),
-                                    layer.wo_b.scale_swizzled.as_ptr(),
-                                    sub_out_s,
-                                    sm,
-                                    count_i32(layer.wo_b.n),
-                                    count_i32(layer.wo_b.k),
-                                    s,
-                                )
+                                if let Some(nv) = layer.wo_b.nvfp4_for_m(sub_m) {
+                                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                        prefill.o_lora.as_ptr(),
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        sub_out_s,
+                                        sm,
+                                        count_i32(layer.wo_b.n),
+                                        count_i32(layer.wo_b.k),
+                                        nv.alpha,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                        prefill.o_lora.as_ptr(),
+                                        layer.wo_b.weight.as_ptr(),
+                                        layer.wo_b.scale_swizzled.as_ptr(),
+                                        sub_out_s,
+                                        sm,
+                                        count_i32(layer.wo_b.n),
+                                        count_i32(layer.wo_b.k),
+                                        s,
+                                    )
+                                }
                             },
                             "prefill_group_wo_b",
                         )?;
@@ -5277,6 +5677,8 @@ impl Gb300ModelRunner {
                             },
                             "prefill_group_hc_attn_mixes",
                         )?;
+                        let grp_shared_w13_nv = layer.shared_w13.nvfp4_for_m(sub_m);
+                        let grp_out_extra_shared = if grp_shared_w13_nv.is_some() { 0 } else { 4 };
                         check_cuda(
                             // SAFETY: live HBM buffers on stream s.
                             unsafe {
@@ -5293,7 +5695,7 @@ impl Gb300ModelRunner {
                                     sm,
                                     0,
                                     0,
-                                    4,
+                                    grp_out_extra_shared,
                                     ds41::RMS_NORM_EPS,
                                     s,
                                 )
@@ -5303,43 +5705,81 @@ impl Gb300ModelRunner {
                         check_cuda(
                             // SAFETY: live HBM buffers on stream s.
                             unsafe {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                    layer.shared_w13.weight.as_ptr(),
-                                    layer.shared_w13.scale_swizzled.as_ptr(),
-                                    prefill.ffn_gate.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(layer.shared_w13.n),
-                                    count_i32(layer.shared_w13.k),
-                                    s,
-                                )
+                                if let Some(nv) = grp_shared_w13_nv {
+                                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                        h_norm_s,
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        prefill.ffn_gate.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(layer.shared_w13.n),
+                                        count_i32(layer.shared_w13.k),
+                                        nv.alpha,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                        layer.shared_w13.weight.as_ptr(),
+                                        layer.shared_w13.scale_swizzled.as_ptr(),
+                                        prefill.ffn_gate.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(layer.shared_w13.n),
+                                        count_i32(layer.shared_w13.k),
+                                        s,
+                                    )
+                                }
                             },
                             "prefill_group_shared_w13",
                         )?;
+                        let grp_shared_w2_nv = layer.shared_w2.nvfp4_for_m(sub_m);
                         check_cuda(
                             // SAFETY: live HBM buffers on stream s.
                             unsafe {
-                                ffi::ds_swiglu_stacked_mxfp8_aux(
-                                    prefill.ffn_gate.as_ptr(),
-                                    sm,
-                                    count_i32(layer.shared_w2.k),
-                                    ds41::SWIGLU_LIMIT,
-                                    s,
-                                )
+                                if grp_shared_w2_nv.is_some() {
+                                    ffi::ds_swiglu_stacked_wht16_nvfp4_aux(
+                                        prefill.ffn_gate.as_ptr(),
+                                        sm,
+                                        count_i32(layer.shared_w2.k),
+                                        ds41::SWIGLU_LIMIT,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_swiglu_stacked_mxfp8_aux(
+                                        prefill.ffn_gate.as_ptr(),
+                                        sm,
+                                        count_i32(layer.shared_w2.k),
+                                        ds41::SWIGLU_LIMIT,
+                                        s,
+                                    )
+                                }
                             },
                             "prefill_group_shared_swiglu",
                         )?;
                         check_cuda(
                             // SAFETY: live HBM buffers on stream s.
                             unsafe {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                    layer.shared_w2.weight.as_ptr(),
-                                    layer.shared_w2.scale_swizzled.as_ptr(),
-                                    sub_out_s,
-                                    sm,
-                                    count_i32(layer.shared_w2.n),
-                                    count_i32(layer.shared_w2.k),
-                                    s,
-                                )
+                                if let Some(nv) = grp_shared_w2_nv {
+                                    ffi::ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+                                        nv.weight.as_ptr(),
+                                        nv.scale_swizzled.as_ptr(),
+                                        sub_out_s,
+                                        sm,
+                                        count_i32(layer.shared_w2.n),
+                                        count_i32(layer.shared_w2.k),
+                                        nv.alpha,
+                                        s,
+                                    )
+                                } else {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                        layer.shared_w2.weight.as_ptr(),
+                                        layer.shared_w2.scale_swizzled.as_ptr(),
+                                        sub_out_s,
+                                        sm,
+                                        count_i32(layer.shared_w2.n),
+                                        count_i32(layer.shared_w2.k),
+                                        s,
+                                    )
+                                }
                             },
                             "prefill_group_shared_w2",
                         )?;
@@ -5356,9 +5796,9 @@ impl Gb300ModelRunner {
                                         self.ev_fork_attn.wait_on(&self.aux_stream)?;
                                         launched_any = true;
                                     }
-                                    let ring_blk_off =
-                                        ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING)
-                                            * WIN_KV_BYTES;
+                                    let ring_blk_off = ((b_idx * PREFIX_WIN_BLOCK)
+                                        % PREFILL_WIN_RING)
+                                        * WIN_KV_BYTES;
                                     let dst_off =
                                         (b_base + local_slot) * win_blk_bytes + lid * blk_bytes;
                                     check_cuda(
@@ -5570,12 +6010,12 @@ impl Gb300ModelRunner {
                     merge_cold_expert_routes(&cold_meta_slices, ds41::N_ROUTED_EXPERTS);
 
                 if !union_cold.is_empty() {
-                    if let (Some(stage_slab), Some(uva_slab)) =
-                        (prefill.cold_stage_slab.as_ref(), layer.uva_expert_slab.as_ref())
-                    {
+                    if let (Some(stage_slab), Some(uva_slab)) = (
+                        prefill.cold_stage_slab.as_ref(),
+                        layer.uva_expert_slab.as_ref(),
+                    ) {
                         let num_banks = prefill.cold_stage_banks;
-                        let per_bank =
-                            prefill.cold_stage_per_bank.min(PREFILL_STAGE_MAX_PER_BANK);
+                        let per_bank = prefill.cold_stage_per_bank.min(PREFILL_STAGE_MAX_PER_BANK);
                         let mut u_idx = 0usize;
                         while u_idx < union_cold.len() {
                             let b_end = (u_idx + per_bank).min(union_cold.len());
@@ -5611,8 +6051,7 @@ impl Gb300ModelRunner {
                                 };
                                 for (j, uva_slot) in uva_slots[..b_len].iter().enumerate() {
                                     // SAFETY: j < per_bank keeps dst_p inside bank_base.
-                                    let dst_p =
-                                        unsafe { bank_base.cast_mut().add(j * exp_stride) };
+                                    let dst_p = unsafe { bank_base.cast_mut().add(j * exp_stride) };
                                     // SAFETY: uva_slot is a valid index in uva_slab.
                                     let src_p = unsafe {
                                         uva_slab.as_ptr().add(dim_usize(*uva_slot) * exp_stride)
@@ -5763,7 +6202,8 @@ impl Gb300ModelRunner {
                     let l_k = if is_dec { yoco.dec_k } else { chunk_lens[g] };
                     let l_m = count_i32(l_k);
                     // SAFETY: l_off <= k <= max_m keeps all sliced pointers in bounds.
-                    let h_slot_l = unsafe { slot.hc_buf.as_ptr().cast_mut().add(l_off * hc_u * d_u) };
+                    let h_slot_l =
+                        unsafe { slot.hc_buf.as_ptr().cast_mut().add(l_off * hc_u * d_u) };
                     // SAFETY: l_off <= k <= max_m keeps all sliced pointers in bounds.
                     let pm_slot_l = unsafe { slot.pre_mix.as_ptr().add(l_off * hc_u) };
                     if is_last {
@@ -5825,9 +6265,7 @@ impl Gb300ModelRunner {
         })?;
 
         // 3. Final-token-only LM head (skipped on intermediate groups!).
-        if final_chunk_is_terminal
-            && let Some(ref head) = self.head_weight
-        {
+        if final_chunk_is_terminal && let Some(ref head) = self.head_weight {
             check_cuda(
                 // SAFETY: live HBM buffers on stream s.
                 unsafe {
@@ -5911,8 +6349,7 @@ impl Gb300ModelRunner {
             for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
                 let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_bytes;
                 // SAFETY: fixed offset stays inside dsp.window_kv.
-                let mtp_slot_ptr =
-                    unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
+                let mtp_slot_ptr = unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
                 check_cuda(
                     // SAFETY: live HBM window ring buffers on stream s.
                     unsafe {
@@ -6093,8 +6530,9 @@ impl Gb300ModelRunner {
                     let mask_ptr = self.scratch.d_logit_mask.as_ptr();
                     let vocab_i32 = count_i32(ds41::VOCAB_SIZE);
                     // SAFETY: live HBM/UVA logits and mask buffers on stream s.
-                    let rc =
-                        unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, 1, vocab_i32, s) };
+                    let rc = unsafe {
+                        ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, 1, vocab_i32, s)
+                    };
                     check_cuda(rc, "prefill_group_apply_logit_mask_f32")?;
                     if temperature <= 1e-4 {
                         let out_ptr = self.scratch.out_ids.as_mut_ptr();
@@ -6302,7 +6740,8 @@ impl Gb300ModelRunner {
         let mut wide_draft = [0u32; crate::suffix_draft::MAX_COPY_DRAFT_K];
         let (chosen_k, pld_ngram_chosen) = match choice {
             crate::dspark_control::B1DraftChoice::Plain => {
-                let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, 1);
+                let flight =
+                    FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, 1);
                 let t_plain = Instant::now();
                 let cid = self
                     .engram_hasher
@@ -6321,7 +6760,8 @@ impl Gb300ModelRunner {
                 let plain_us = total_u64(t_plain.elapsed().as_micros());
                 drop(flight);
                 self.dspark_controller.observe_plain_step(plain_us);
-                item.lane_accept_ewma = (0.95 * item.lane_accept_ewma + 0.05 * 0.50).clamp(0.0, 1.0);
+                item.lane_accept_ewma =
+                    (0.95 * item.lane_accept_ewma + 0.05 * 0.50).clamp(0.0, 1.0);
                 return Ok((vec![preds[0]], after_hist, 0, [0, plain_us, 0]));
             }
             crate::dspark_control::B1DraftChoice::Pld { k } => {
@@ -6352,7 +6792,11 @@ impl Gb300ModelRunner {
             && self.head_weight.is_some()
             && self.dp_prob_dspark_max_streams() >= 1;
 
-        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, chosen_k + 1);
+        let flight = FlightGuard::enter(
+            self.metrics.as_ref(),
+            FlightPhase::DecodeDspark,
+            chosen_k + 1,
+        );
         let (raw_confs, draft_us) = if pld_ngram_chosen.is_some() {
             // Zero-GPU-cost CPU suffix / Copy-Draft (`draft_us = 0`)!
             flight.set_subop(FlightSubop::DsparkVerify);
@@ -6603,7 +7047,12 @@ impl Gb300ModelRunner {
         }
         let consumed = emitted.len();
         // DSpark KV for all accepted positions already seeded on aux_stream behind Layer 39 lm_head!
-        Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
+        Ok((
+            emitted,
+            after_hists[consumed - 1],
+            n_accepted,
+            [draft_us, verify_us, 0],
+        ))
     }
 
     /// Batched multi-stream speculative decode for `B in 2..=8` competing zero-GPU-cost CPU PLD
@@ -6699,9 +7148,11 @@ impl Gb300ModelRunner {
         let probe_step = crate::dspark_control::cumq_probe_step_env();
         if probe_step > 0
             && self.dspark_controller.dp_cb_steps(dp_ctx_b) == probe_step
-            && target_buckets
-                .first()
-                .is_some_and(|&(b, _)| !self.dspark_controller.has_dp_step_bucket_sample(b, dp_ctx_b))
+            && target_buckets.first().is_some_and(|&(b, _)| {
+                !self
+                    .dspark_controller
+                    .has_dp_step_bucket_sample(b, dp_ctx_b)
+            })
         {
             let probe_params = crate::dspark_control::CumQPruneParams {
                 min_gain_ratio: 0.96,
@@ -6748,7 +7199,10 @@ impl Gb300ModelRunner {
         } else {
             super::DSPARK_MAX_PROB_BATCH_STREAMS
         };
-        ensure!((2..=max_nb).contains(&nb), "dspark batch size {nb} must be in 2..={max_nb}");
+        ensure!(
+            (2..=max_nb).contains(&nb),
+            "dspark batch size {nb} must be in 2..={max_nb}"
+        );
         let per_rank_cap: usize = if self.dp_attn_enabled {
             self.dp_scratch
                 .as_ref()
@@ -6791,7 +7245,11 @@ impl Gb300ModelRunner {
         ensure!(total_budget <= max_cap);
         self.flush_async_prefill()?;
         self.last_decode_drafter = super::LastDecodeDrafter::PlainOrDspark;
-        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_budget);
+        let flight = FlightGuard::enter(
+            self.metrics.as_ref(),
+            FlightPhase::DecodeDspark,
+            total_budget,
+        );
 
         let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
         let mut max_extra_chained: Vec<usize> = Vec::with_capacity(nb);
@@ -6834,7 +7292,10 @@ impl Gb300ModelRunner {
             && self.dp_attn_enabled
             && self.ep_size > 1
             && self.head_weight.is_some()
-            && self.dspark.as_ref().is_some_and(|d| d.dp_prob_max_streams >= 1);
+            && self
+                .dspark
+                .as_ref()
+                .is_some_and(|d| d.dp_prob_max_streams >= 1);
         let valid_pld_matches: Vec<Option<crate::suffix_draft::SuffixMatch>> = items
             .iter()
             .enumerate()
@@ -7012,8 +7473,8 @@ impl Gb300ModelRunner {
                             let (dp_rank, _) = self.dp_slot_owner(idx_usize(items[s].seq_slot));
                             let dk_s = vl_base[s].saturating_sub(1);
                             let sa_room = max_extra_chained[s].saturating_sub(dk_s);
-                            let (sa_chain_k, sa_ngram_len) = sa_matches[s]
-                                .map_or((0, 0), |m| (m.len.min(sa_room), m.ngram_len));
+                            let (sa_chain_k, sa_ngram_len) =
+                                sa_matches[s].map_or((0, 0), |m| (m.len.min(sa_room), m.ngram_len));
                             echo_lanes.push(crate::dspark_control::EchoLaneSpec {
                                 dp_rank,
                                 max_extra: max_extra_chained[s],
@@ -7322,15 +7783,14 @@ impl Gb300ModelRunner {
                 .iter()
                 .enumerate()
                 .any(|(i, &vl)| vl == 1 && items[i].temperature > 1e-4);
-            if any_vlen1_stochastic
-                && let Some(first) = items.first_mut()
-            {
+            if any_vlen1_stochastic && let Some(first) = items.first_mut() {
                 first.rng_state = step_rng;
             }
             (None, preds)
         };
 
-        let any_pm_stream = (0..nb).any(|s_idx| verify_lens[s_idx] > 1 && dspark_k_limits[s_idx] == 0);
+        let any_pm_stream =
+            (0..nb).any(|s_idx| verify_lens[s_idx] > 1 && dspark_k_limits[s_idx] == 0);
         let mut results = Vec::with_capacity(nb);
         let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld || any_pm_stream {
             Vec::with_capacity(nb)
@@ -7369,7 +7829,8 @@ impl Gb300ModelRunner {
                     let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, vlen);
                     let mut toks = [0u32; MAX_K + 1];
                     toks.copy_from_slice(
-                        &dsp.d_reject_tokens.as_slice()[s_idx * (MAX_K + 1)..(s_idx + 1) * (MAX_K + 1)],
+                        &dsp.d_reject_tokens.as_slice()
+                            [s_idx * (MAX_K + 1)..(s_idx + 1) * (MAX_K + 1)],
                     );
                     (cnt, toks)
                 };
@@ -7422,16 +7883,22 @@ impl Gb300ModelRunner {
                 it.lane_accept_ewma = (0.95 * it.lane_accept_ewma + 0.05 * 0.50).clamp(0.0, 1.0);
             }
             let consumed = emitted.len();
-            results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
+            results.push((
+                emitted,
+                after_hists[s_idx][consumed - 1],
+                n_accepted,
+                [draft_us, 0, 0],
+            ));
         }
         let verify_us = total_u64(t1.elapsed().as_micros());
         if let Some(chosen_k) = dp_chosen_k {
             if chosen_k > 0 && !dp_accepted_batch.is_empty() {
-                self.dspark_controller.observe_dp_batch_acceptance_varlen_cb(
-                    &dp_accepted_batch,
-                    dp_ctx_b,
-                    is_stochastic,
-                );
+                self.dspark_controller
+                    .observe_dp_batch_acceptance_varlen_cb(
+                        &dp_accepted_batch,
+                        dp_ctx_b,
+                        is_stochastic,
+                    );
             }
             if draft_us > 0 && chosen_k > 0 {
                 let draft_block = crate::dspark_control::dspark_dp_block_for_k(nb, chosen_k);
@@ -7448,7 +7915,9 @@ impl Gb300ModelRunner {
                         items
                             .iter()
                             .enumerate()
-                            .filter(|&(_, it)| self.dp_slot_owner(idx_usize(it.seq_slot)).0 == owner)
+                            .filter(|&(_, it)| {
+                                self.dp_slot_owner(idx_usize(it.seq_slot)).0 == owner
+                            })
                             .map(|(si, _)| verify_lens[si])
                             .sum::<usize>()
                     })
@@ -7476,5 +7945,4 @@ impl Gb300ModelRunner {
         }
         Ok(results)
     }
-
 }

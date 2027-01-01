@@ -1995,6 +1995,12 @@ int ds_swiglu_stacked_mxfp8_aux(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream);
+int ds_swiglu_stacked_wht16_nvfp4_aux(
+    const uint16_t* w13_out,
+    int m,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
 int ds_cublaslt_init(void);
 void ds_cublaslt_set_allow_autotune(int allow);
 size_t ds_fp8_swizzled_scale_bytes(int n, int k);
@@ -2208,6 +2214,24 @@ int ds_cublaslt_wht16_nvfp4_gemm_bf16(
     ds_stream_t stream);
 int ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
     const uint16_t* a_bf16,
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
+    ds_stream_t stream);
+int ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+    const uint8_t* b_fp4_wht16,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float alpha,
+    ds_stream_t stream);
+int ds_cublaslt_wht16_nvfp4_gemm_bf16_moe_prequant_aux(
     const uint8_t* b_fp4_wht16,
     const uint8_t* b_scale_ue4m3_swizzled,
     uint16_t* c_bf16,

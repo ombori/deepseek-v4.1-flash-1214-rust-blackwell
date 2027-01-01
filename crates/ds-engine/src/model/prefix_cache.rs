@@ -1,6 +1,6 @@
-use crate::prefix_policy::PrefixView;
 use crate::alined::{alined_slice, alined_slice_mut};
-use crate::nums::{count_i32};
+use crate::nums::count_i32;
+use crate::prefix_policy::PrefixView;
 
 use super::{
     Arc, COMP_KV_BYTES, COMP_STATE_RING, Context, ENC_SWA_LAYERS, FlightGuard, FlightPhase,
@@ -106,8 +106,7 @@ impl DpL1PrefixIndex {
     #[inline]
     pub(crate) fn update_free_pages(&self, rank: usize, free_pages: usize, total_pages: usize) {
         if rank < 16 {
-            self.rank_free_pages[rank]
-                .store(free_pages, std::sync::atomic::Ordering::Relaxed);
+            self.rank_free_pages[rank].store(free_pages, std::sync::atomic::Ordering::Relaxed);
             if total_pages > 0 {
                 self.rank_total_pages[rank]
                     .store(total_pages, std::sync::atomic::Ordering::Relaxed);
@@ -256,14 +255,14 @@ fn unpack_prefix_bounce_snapshot(
     let st_bytes = st_elems * 4;
     let st_base = win_total + mtp_slot_bytes;
     let window_kv = u8_copy_alloc_thp(&bounce_sl[..win_total]);
-    let mtp_window_kv = mtp_total.map(|len| u8_copy_alloc_thp(&bounce_sl[win_total..win_total + len]));
+    let mtp_window_kv =
+        mtp_total.map(|len| u8_copy_alloc_thp(&bounce_sl[win_total..win_total + len]));
     let mut comp_kv_state = Vec::with_capacity(3);
     let mut comp_sc_state = Vec::with_capacity(3);
     for src in 0..3 {
-        let kv_u8 = &bounce_sl
-            [st_base + (2 * src) * st_bytes..st_base + (2 * src + 1) * st_bytes];
-        let sc_u8 = &bounce_sl
-            [st_base + (2 * src + 1) * st_bytes..st_base + (2 * src + 2) * st_bytes];
+        let kv_u8 = &bounce_sl[st_base + (2 * src) * st_bytes..st_base + (2 * src + 1) * st_bytes];
+        let sc_u8 =
+            &bounce_sl[st_base + (2 * src + 1) * st_bytes..st_base + (2 * src + 2) * st_bytes];
         let mut kvs = vec![0.0f32; st_elems];
         let mut scs = vec![0.0f32; st_elems];
         kvs.copy_from_slice(
@@ -370,8 +369,9 @@ impl RestoreBounceRing {
 fn restore_bounce_ring_slot(
     rank: usize,
 ) -> Option<&'static parking_lot::Mutex<Option<RestoreBounceRing>>> {
-    static RINGS: std::sync::OnceLock<[parking_lot::Mutex<Option<RestoreBounceRing>>; MAX_DP_RANKS]> =
-        std::sync::OnceLock::new();
+    static RINGS: std::sync::OnceLock<
+        [parking_lot::Mutex<Option<RestoreBounceRing>>; MAX_DP_RANKS],
+    > = std::sync::OnceLock::new();
     RINGS
         .get_or_init(|| std::array::from_fn(|_| parking_lot::Mutex::new(None)))
         .get(rank)
@@ -562,7 +562,10 @@ fn extract_cacheslide_window_tail(
         );
     }
 
-    (super::cacheslide::CacheSlideWindowTail::BoundedReplayOnly, 0)
+    (
+        super::cacheslide::CacheSlideWindowTail::BoundedReplayOnly,
+        0,
+    )
 }
 
 /// Uploads a chronologically packed `[n_layers, n_tokens, WIN_KV_BYTES]` host buffer into
@@ -652,22 +655,18 @@ impl Gb300ModelRunner {
                 Some(ds) => {
                     let total_ds = ds.total_experts_per_layer;
                     let hbm_ds = (ds.hbm_experts_per_layer * self.ep_size).min(total_ds);
-                    (
-                        true,
-                        hbm_ds,
-                        total_ds,
-                        ds.confidence_weight.is_some(),
-                    )
+                    (true, hbm_ds, total_ds, ds.confidence_weight.is_some())
                 }
                 None => (false, 0, ds41::DSPARK_N_ROUTED_EXPERTS, false),
             };
         let prefill_max_m = self.prefill_scratch.as_ref().map_or(16, |p| p.max_m);
-        let (hbm_free_after_load_bytes, hbm_total_bytes) = self.device.mem_info().map_or((0, 0), |(f, t)| {
-            (
-                u64::try_from(f).unwrap_or(u64::MAX),
-                u64::try_from(t).unwrap_or(u64::MAX),
-            )
-        });
+        let (hbm_free_after_load_bytes, hbm_total_bytes) =
+            self.device.mem_info().map_or((0, 0), |(f, t)| {
+                (
+                    u64::try_from(f).unwrap_or(u64::MAX),
+                    u64::try_from(t).unwrap_or(u64::MAX),
+                )
+            });
         let prefill_max_m_target = std::env::var("SAGE_PREFILL_MAX_M")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -923,19 +922,17 @@ impl Gb300ModelRunner {
                 return Err(err);
             }
         };
-        let window_blocks: Vec<Arc<WindowBlock>> = self
-            .slot_win_blocks
-            .get(p.seq_slot)
-            .map_or_default(|v| {
+        let window_blocks: Vec<Arc<WindowBlock>> =
+            self.slot_win_blocks.get(p.seq_slot).map_or_default(|v| {
                 if v.len() >= p.want_blocks {
                     v[..p.want_blocks].to_vec()
                 } else {
                     v.clone()
                 }
             });
-        let approx_bytes = window_blocks
-            .iter()
-            .fold(p.base_approx_bytes, |acc, blk| acc.saturating_add(blk.approx_bytes));
+        let approx_bytes = window_blocks.iter().fold(p.base_approx_bytes, |acc, blk| {
+            acc.saturating_add(blk.approx_bytes)
+        });
         self.prefix_cache_clock += 1;
         while !self.prefix_cache.is_empty()
             && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
@@ -969,8 +966,8 @@ impl Gb300ModelRunner {
                 let mut export_ok = true;
                 for src in 0..self.scratch.paged_kv.len().min(4) {
                     let ratio = if src < 3 { 2 } else { 1 };
-                    let clen = (p.prefix_tokens.len() / ratio)
-                        .min(self.scratch.compress_max_lens[src]);
+                    let clen =
+                        (p.prefix_tokens.len() / ratio).min(self.scratch.compress_max_lens[src]);
                     comp_lens[src] = clen;
                     if clen > 0 {
                         match self.scratch.paged_kv[src]
@@ -984,9 +981,7 @@ impl Gb300ModelRunner {
                         }
                     }
                 }
-                if export_ok
-                    && let Some(ref l3) = self.kvpark_l3
-                {
+                if export_ok && let Some(ref l3) = self.kvpark_l3 {
                     l3.enqueue_save(super::kvpark_l3::KvParkPayload {
                         prefix_tokens: p.prefix_tokens.clone(),
                         cache_salt: p.cache_salt.clone(),
@@ -1029,7 +1024,10 @@ impl Gb300ModelRunner {
     /// Total 128-token `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
     #[inline]
     pub(super) fn slot_total_win_blocks(&self, seq_slot: usize) -> usize {
-        let committed = self.slot_win_blocks.get(seq_slot).map_or(0, std::vec::Vec::len);
+        let committed = self
+            .slot_win_blocks
+            .get(seq_slot)
+            .map_or(0, std::vec::Vec::len);
         let pending = self
             .win_bounce
             .as_ref()
@@ -1051,11 +1049,7 @@ impl Gb300ModelRunner {
         if self.prefix_cache.is_empty() {
             return false;
         }
-        let views: Vec<_> = self
-            .prefix_cache
-            .iter()
-            .map(PrefixSnapshot::view)
-            .collect();
+        let views: Vec<_> = self.prefix_cache.iter().map(PrefixSnapshot::view).collect();
         let ancestors = crate::prefix_policy::compute_shorter_ancestors(&views);
         let metas: Vec<crate::prefix_policy::SnapshotMeta> = self
             .prefix_cache
@@ -1197,7 +1191,12 @@ impl Gb300ModelRunner {
                 } else {
                     KV_PAGE_SIZE
                 };
-                while !self.scratch.paged_kv[src].ensure_writable_page(slot, lp, copy_entries, &self.stream)? {
+                while !self.scratch.paged_kv[src].ensure_writable_page(
+                    slot,
+                    lp,
+                    copy_entries,
+                    &self.stream,
+                )? {
                     if !self.evict_one_prefix_snapshot() {
                         anyhow::bail!(
                             "paged KV pool exhausted for src={src} slot={slot} logical_page={lp}"
@@ -1253,7 +1252,12 @@ impl Gb300ModelRunner {
                     } else {
                         0
                     };
-                    while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries, &self.stream)? {
+                    while !self.scratch.paged_kv[src].ensure_writable_page(
+                        seq_slot,
+                        lp,
+                        copy_entries,
+                        &self.stream,
+                    )? {
                         if !self.evict_one_prefix_snapshot() {
                             anyhow::bail!(
                                 "paged KV pool exhausted for src={src} slot={seq_slot} logical_page={lp}"
@@ -1283,7 +1287,12 @@ impl Gb300ModelRunner {
                 } else {
                     0
                 };
-                while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries, &self.stream)? {
+                while !self.scratch.paged_kv[src].ensure_writable_page(
+                    seq_slot,
+                    lp,
+                    copy_entries,
+                    &self.stream,
+                )? {
                     if !self.evict_one_prefix_snapshot() {
                         anyhow::bail!(
                             "paged KV pool exhausted for src={src} slot={seq_slot} logical_page={lp}"
@@ -1428,7 +1437,9 @@ impl Gb300ModelRunner {
                 if let Some(ref mut pool) = self.ep_pool {
                     let _ = pool.run_one_sync(
                         owner - 1,
-                        super::ep_mesh::EpCommand::KvReleaseSlot { seq_slot: local_slot },
+                        super::ep_mesh::EpCommand::KvReleaseSlot {
+                            seq_slot: local_slot,
+                        },
                     );
                 }
                 return;
@@ -1521,7 +1532,8 @@ impl Gb300ModelRunner {
             .expect("win_bounce checked Some")
             .banks[bank_idx]
             .window_kv
-            .as_ptr().cast_mut();
+            .as_ptr()
+            .cast_mut();
         for lid in 0..n_layers {
             let slot_base = (lid * max_b + seq_slot) * ring_bytes;
             let dst_off = lid * blk_bytes;
@@ -1534,7 +1546,11 @@ impl Gb300ModelRunner {
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
                         win_dst.add(dst_off).cast(),
-                        self.scratch.window_kv.as_ptr().add(slot_base + r0_off).cast(),
+                        self.scratch
+                            .window_kv
+                            .as_ptr()
+                            .add(slot_base + r0_off)
+                            .cast(),
                         b1,
                         s,
                     )
@@ -1569,7 +1585,8 @@ impl Gb300ModelRunner {
                 .expect("win_bounce checked Some")
                 .banks[bank_idx]
                 .mtp_window_kv
-                .as_ptr().cast_mut();
+                .as_ptr()
+                .cast_mut();
             for m_lid in 0..ds41::NUM_MTP_LAYERS {
                 let slot_base = (m_lid * max_b + seq_slot) * ring_bytes;
                 let dst_off = m_lid * blk_bytes;
@@ -2089,8 +2106,7 @@ impl Gb300ModelRunner {
             }
             return Ok(out);
         }
-        let mut ring_guard =
-            restore_bounce_ring_slot(self.ep_rank).map(parking_lot::Mutex::lock);
+        let mut ring_guard = restore_bounce_ring_slot(self.ep_rank).map(parking_lot::Mutex::lock);
         let mut bctx = BatchRestoreCtx {
             ring_slot: ring_guard.as_deref_mut(),
             ring_alloc_failed: false,
@@ -2311,10 +2327,12 @@ impl Gb300ModelRunner {
                                     && let Some(ref mut pool) = self.ep_pool
                                 {
                                     if pool
-                                        .run_sync(|_| super::ep_mesh::EpCommand::KvParkUploadPages {
-                                            comp_ptrs,
-                                            idx_ptrs,
-                                            n_pages: need_pages,
+                                        .run_sync(|_| {
+                                            super::ep_mesh::EpCommand::KvParkUploadPages {
+                                                comp_ptrs,
+                                                idx_ptrs,
+                                                n_pages: need_pages,
+                                            }
                                         })
                                         .is_ok()
                                     {
@@ -2392,9 +2410,7 @@ impl Gb300ModelRunner {
                                 if local_synced {
                                     self.release_kv_pages(&kv_pages);
                                 }
-                                if workers_uploaded
-                                    && let Some(ref mut pool) = self.ep_pool
-                                {
+                                if workers_uploaded && let Some(ref mut pool) = self.ep_pool {
                                     let _ = pool.run_sync(|_| {
                                         super::ep_mesh::EpCommand::KvReleaseSnapshotPages {
                                             kv_pages: kv_pages.clone(),
@@ -2525,9 +2541,7 @@ impl Gb300ModelRunner {
                         "prefix_restore_win_kv_d2d",
                     )?;
                 }
-                if dspark_restored
-                    && let Some(ref mut dsp) = self.dspark
-                {
+                if dspark_restored && let Some(ref mut dsp) = self.dspark {
                     let mtp_base = dsp.window_kv.as_mut_ptr();
                     for m_lid in 0..ds41::NUM_MTP_LAYERS {
                         let dst_off = (m_lid * max_b + seq_slot) * win_bytes;
@@ -2677,9 +2691,7 @@ impl Gb300ModelRunner {
                         "prefix_restore_win_kv",
                     )?;
                 }
-                if dspark_restored
-                    && let Some(ref mut dsp) = self.dspark
-                {
+                if dspark_restored && let Some(ref mut dsp) = self.dspark {
                     for m_lid in 0..ds41::NUM_MTP_LAYERS {
                         let dst_off = (m_lid * max_b + seq_slot) * win_bytes;
                         let src_off = win_total + m_lid * win_bytes;
@@ -2713,7 +2725,10 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
-                                self.scratch.comp_kv_state[src].as_mut_ptr().add(st_off).cast(),
+                                self.scratch.comp_kv_state[src]
+                                    .as_mut_ptr()
+                                    .add(st_off)
+                                    .cast(),
                                 ptr.add(st_base + (2 * src) * st_bytes).cast(),
                                 st_bytes,
                                 s,
@@ -2729,7 +2744,10 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
-                                self.scratch.comp_sc_state[src].as_mut_ptr().add(st_off).cast(),
+                                self.scratch.comp_sc_state[src]
+                                    .as_mut_ptr()
+                                    .add(st_off)
+                                    .cast(),
                                 ptr.add(st_base + (2 * src + 1) * st_bytes).cast(),
                                 st_bytes,
                                 s,
@@ -2782,8 +2800,8 @@ impl Gb300ModelRunner {
                     let blk = &snap.window_blocks[b_idx];
 
                     for lid in 0..enc_layers {
-                        let dst_off = (lid * max_b + seq_slot) * win_bytes
-                            + dst_ring_off * WIN_KV_BYTES;
+                        let dst_off =
+                            (lid * max_b + seq_slot) * win_bytes + dst_ring_off * WIN_KV_BYTES;
                         let src_off = lid * blk_bytes + src_tok_off * WIN_KV_BYTES;
                         if ep_need_payload {
                             // SAFETY: `blk` is kept alive inside `self.prefix_cache[idx]` until after `wait_all()`.
@@ -2884,8 +2902,7 @@ impl Gb300ModelRunner {
         // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) so any further
         // prefill on this slot seamlessly extends the 128-token block chain.
         let keep_blocks = (best_len / PREFIX_WIN_BLOCK).min(snap.window_blocks.len());
-        let inherited: Vec<Arc<WindowBlock>> =
-            snap.window_blocks[..keep_blocks].to_vec();
+        let inherited: Vec<Arc<WindowBlock>> = snap.window_blocks[..keep_blocks].to_vec();
         if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
             *slot_v = inherited;
         }
@@ -3069,9 +3086,8 @@ impl Gb300ModelRunner {
                 }
                 m.suffix_end -= need_backoff;
                 m.old_suffix_end -= need_backoff;
-                mode_rank = u8::from(
-                    m.old_suffix_end >= PREFIX_WIN_BLOCK && m.old_suffix_end <= blk_cov,
-                );
+                mode_rank =
+                    u8::from(m.old_suffix_end >= PREFIX_WIN_BLOCK && m.old_suffix_end <= blk_cov);
             }
         }
         Some((m, mode_rank))
@@ -3245,8 +3261,7 @@ impl Gb300ModelRunner {
                 for &p in &src_kv_pages[src] {
                     src_pages_i32.push(i32::try_from(p).context("physical KV page fits i32")?);
                 }
-                let src_pages_dev =
-                    ds_cuda::DeviceBuf::from_slice(&src_pages_i32, &self.stream)?;
+                let src_pages_dev = ds_cuda::DeviceBuf::from_slice(&src_pages_i32, &self.stream)?;
                 let pkv = &mut self.scratch.paged_kv[src];
                 check_cuda(
                     // SAFETY: `src_pages_dev` stays alive in `src_page_bufs` until `stream.sync()`
@@ -3596,8 +3611,14 @@ impl Gb300ModelRunner {
                     )?;
                     if self.dspark.is_some() && max_b >= 6 {
                         let _ = self.dspark_draft_5(slot, 0, ds41::BOS_TOKEN_ID)?;
-                        let _ =
-                            self.dspark_draft_5_prob(slot, 0, ds41::BOS_TOKEN_ID, 0.6, 0.95, &mut rng)?;
+                        let _ = self.dspark_draft_5_prob(
+                            slot,
+                            0,
+                            ds41::BOS_TOKEN_ID,
+                            0.6,
+                            0.95,
+                            &mut rng,
+                        )?;
                         let _ = self.forward_real_verify_prob_b6(
                             &[ds41::BOS_TOKEN_ID; 6],
                             &[1, 2, 3, 4, 5, 6],
@@ -3647,23 +3668,10 @@ impl Gb300ModelRunner {
                                     None,
                                 )?;
                                 let _ = self.forward_real_verify_prob_k(
-                                    k_w,
-                                    &tids,
-                                    &pos,
-                                    &slots,
-                                    &hists,
-                                    1.0,
-                                    1.0,
-                                    &mut rng,
+                                    k_w, &tids, &pos, &slots, &hists, 1.0, 1.0, &mut rng,
                                 )?;
                                 let _ = self.forward_real_step(
-                                    &tids,
-                                    &pos,
-                                    &slots,
-                                    &hists,
-                                    &temps,
-                                    &top_ps,
-                                    &mut rng,
+                                    &tids, &pos, &slots, &hists, &temps, &top_ps, &mut rng,
                                 )?;
                             }
                         }
@@ -3746,23 +3754,10 @@ impl Gb300ModelRunner {
                                 None,
                             )?;
                             let _ = self.forward_real_verify_prob_k(
-                                k_w,
-                                &tids,
-                                &pos,
-                                &slots,
-                                &hists,
-                                1.0,
-                                1.0,
-                                &mut rng,
+                                k_w, &tids, &pos, &slots, &hists, 1.0, 1.0, &mut rng,
                             )?;
                             let _ = self.forward_real_step(
-                                &tids,
-                                &pos,
-                                &slots,
-                                &hists,
-                                &temps,
-                                &top_ps,
-                                &mut rng,
+                                &tids, &pos, &slots, &hists, &temps, &top_ps, &mut rng,
                             )?;
                         }
                     }
@@ -3790,8 +3785,12 @@ impl Gb300ModelRunner {
                 dsp.window_kv.zero_async(&self.stream)?;
             }
             self.scratch.window_kv.zero_async(&self.stream)?;
-            for buf in &mut self.scratch.comp_kv_state { buf.zero_async(&self.stream)?; }
-            for buf in &mut self.scratch.comp_sc_state { buf.zero_async(&self.stream)?; }
+            for buf in &mut self.scratch.comp_kv_state {
+                buf.zero_async(&self.stream)?;
+            }
+            for buf in &mut self.scratch.comp_sc_state {
+                buf.zero_async(&self.stream)?;
+            }
             self.stream.sync()?;
             return Ok(());
         }
@@ -3849,15 +3848,20 @@ impl Gb300ModelRunner {
         }
         self.scratch.window_kv.zero_async(&self.stream)?;
         // Demand-paged ATS compress_kv / index_k are strictly write-before-read from pos=0.
-        for buf in &mut self.scratch.comp_kv_state { buf.zero_async(&self.stream)?; }
-        for buf in &mut self.scratch.comp_sc_state { buf.zero_async(&self.stream)?; }
+        for buf in &mut self.scratch.comp_kv_state {
+            buf.zero_async(&self.stream)?;
+        }
+        for buf in &mut self.scratch.comp_sc_state {
+            buf.zero_async(&self.stream)?;
+        }
         self.stream.sync()?;
         Ok(())
     }
 
     #[inline]
     /// Reports whether a deferred post-boot graph warmup item is still queued.
-    pub fn has_pending_idle_warmup(&self) -> bool {        !self.idle_warmup_queue.is_empty()
+    pub fn has_pending_idle_warmup(&self) -> bool {
+        !self.idle_warmup_queue.is_empty()
     }
 
     /// Execute ONE deferred post-boot warmup item (~25-40 ms) while the scheduler is idle.
@@ -3948,7 +3952,8 @@ impl Gb300ModelRunner {
     /// # Panics
     ///
     /// Panics when `b` leaves `1..=max_batch`, or when the runner was not fully loaded.
-    pub fn profile_layer0(&mut self, b: usize) -> Result<Vec<(&'static str, f64)>> {        let tids = vec![100u32; b];
+    pub fn profile_layer0(&mut self, b: usize) -> Result<Vec<(&'static str, f64)>> {
+        let tids = vec![100u32; b];
         let pos = vec![64i32; b];
         // Warmup once
         let _ = self.forward_step(&tids, &pos)?;
@@ -4037,19 +4042,36 @@ impl Gb300ModelRunner {
                 s,
             )
         );
-        time_op!(
-            "wq_b_lt",
-            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                self.scratch.qr.as_ptr(),
-                layer.wq_b.weight.as_ptr(),
-                layer.wq_b.scale_swizzled.as_ptr(),
-                self.scratch.q.as_mut_ptr(),
-                count_i32(b),
-                count_i32(layer.wq_b.n),
-                count_i32(layer.wq_b.k),
-                s,
-            )
-        );
+        if let Some(nv) = layer.wq_b.nvfp4_for_m(b) {
+            time_op!(
+                "wq_b_lt",
+                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                    self.scratch.qr.as_ptr(),
+                    nv.weight.as_ptr(),
+                    nv.scale_swizzled.as_ptr(),
+                    self.scratch.q.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.wq_b.n),
+                    count_i32(layer.wq_b.k),
+                    nv.alpha,
+                    s,
+                )
+            );
+        } else {
+            time_op!(
+                "wq_b_lt",
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.qr.as_ptr(),
+                    layer.wq_b.weight.as_ptr(),
+                    layer.wq_b.scale_swizzled.as_ptr(),
+                    self.scratch.q.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.wq_b.n),
+                    count_i32(layer.wq_b.k),
+                    s,
+                )
+            );
+        }
         time_op!(
             "sparse_mla_8",
             ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16(
@@ -4087,19 +4109,36 @@ impl Gb300ModelRunner {
                 s,
             )
         );
-        time_op!(
-            "wo_b_lt",
-            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                self.scratch.o_lora.as_ptr(),
-                layer.wo_b.weight.as_ptr(),
-                layer.wo_b.scale_swizzled.as_ptr(),
-                self.scratch.sub_out.as_mut_ptr(),
-                count_i32(b),
-                count_i32(layer.wo_b.n),
-                count_i32(layer.wo_b.k),
-                s,
-            )
-        );
+        if let Some(nv) = layer.wo_b.nvfp4_for_m(b) {
+            time_op!(
+                "wo_b_lt",
+                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                    self.scratch.o_lora.as_ptr(),
+                    nv.weight.as_ptr(),
+                    nv.scale_swizzled.as_ptr(),
+                    self.scratch.sub_out.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.wo_b.n),
+                    count_i32(layer.wo_b.k),
+                    nv.alpha,
+                    s,
+                )
+            );
+        } else {
+            time_op!(
+                "wo_b_lt",
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.o_lora.as_ptr(),
+                    layer.wo_b.weight.as_ptr(),
+                    layer.wo_b.scale_swizzled.as_ptr(),
+                    self.scratch.sub_out.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.wo_b.n),
+                    count_i32(layer.wo_b.k),
+                    s,
+                )
+            );
+        }
         time_op!(
             "hc_post",
             ffi::ds_hc_post_bf16(
@@ -4126,32 +4165,66 @@ impl Gb300ModelRunner {
                 s,
             )
         );
-        time_op!(
-            "shared_w13_lt",
-            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                self.scratch.h_norm.as_ptr(),
-                layer.shared_w13.weight.as_ptr(),
-                layer.shared_w13.scale_swizzled.as_ptr(),
-                self.scratch.ffn_gate.as_mut_ptr(),
-                count_i32(b),
-                count_i32(layer.shared_w13.n),
-                count_i32(layer.shared_w13.k),
-                s,
-            )
-        );
-        time_op!(
-            "shared_w2_lt",
-            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                self.scratch.ffn_act.as_ptr(),
-                layer.shared_w2.weight.as_ptr(),
-                layer.shared_w2.scale_swizzled.as_ptr(),
-                self.scratch.sub_out.as_mut_ptr(),
-                count_i32(b),
-                count_i32(layer.shared_w2.n),
-                count_i32(layer.shared_w2.k),
-                s,
-            )
-        );
+        if let Some(nv) = layer.shared_w13.nvfp4_for_m(b) {
+            time_op!(
+                "shared_w13_lt",
+                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                    self.scratch.h_norm.as_ptr(),
+                    nv.weight.as_ptr(),
+                    nv.scale_swizzled.as_ptr(),
+                    self.scratch.ffn_gate.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.shared_w13.n),
+                    count_i32(layer.shared_w13.k),
+                    nv.alpha,
+                    s,
+                )
+            );
+        } else {
+            time_op!(
+                "shared_w13_lt",
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.h_norm.as_ptr(),
+                    layer.shared_w13.weight.as_ptr(),
+                    layer.shared_w13.scale_swizzled.as_ptr(),
+                    self.scratch.ffn_gate.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.shared_w13.n),
+                    count_i32(layer.shared_w13.k),
+                    s,
+                )
+            );
+        }
+        if let Some(nv) = layer.shared_w2.nvfp4_for_m(b) {
+            time_op!(
+                "shared_w2_lt",
+                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                    self.scratch.ffn_act.as_ptr(),
+                    nv.weight.as_ptr(),
+                    nv.scale_swizzled.as_ptr(),
+                    self.scratch.sub_out.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.shared_w2.n),
+                    count_i32(layer.shared_w2.k),
+                    nv.alpha,
+                    s,
+                )
+            );
+        } else {
+            time_op!(
+                "shared_w2_lt",
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    self.scratch.ffn_act.as_ptr(),
+                    layer.shared_w2.weight.as_ptr(),
+                    layer.shared_w2.scale_swizzled.as_ptr(),
+                    self.scratch.sub_out.as_mut_ptr(),
+                    count_i32(b),
+                    count_i32(layer.shared_w2.n),
+                    count_i32(layer.shared_w2.k),
+                    s,
+                )
+            );
+        }
         let n_loaded = count_i32(layer.n_routed_experts);
         time_op!(
             "moe_grouped_mxfp4",
@@ -4283,7 +4356,8 @@ mod tests {
             let kv_sl = alined_slice_mut(kv_raw).expect("aligned kv");
             let sc_sl = alined_slice_mut(scale_raw).expect("aligned sc");
             for i in 0..st_elems {
-                let s_val = f32::from(seed) + f32::from(u16::try_from(src * 100 + i).expect("small"));
+                let s_val =
+                    f32::from(seed) + f32::from(u16::try_from(src * 100 + i).expect("small"));
                 kv_sl[i] = s_val * 0.25;
                 sc_sl[i] = -s_val * 0.125;
             }
@@ -4501,7 +4575,10 @@ mod tests {
         assert!(h.pending.is_some());
         assert_eq!(h.cache.len(), 0);
         assert_eq!(h.cache_len(), 1);
-        assert!(!h.poll_pending(), "poll must not block while D2H is in flight");
+        assert!(
+            !h.poll_pending(),
+            "poll must not block while D2H is in flight"
+        );
 
         // 2. Different slot executing on `self.stream` does NOT wait; same slot waits ONCE.
         h.wait_stream_for_slot(1);
@@ -4532,7 +4609,10 @@ mod tests {
         assert_eq!(hit.prefix_tokens, prefix_a);
         assert_eq!(hit.kv_pages, vec![p0]);
         assert_eq!(hit.window_kv.as_slice(), &expected_bounce_a[..128]);
-        assert_eq!(hit.mtp_window_kv.as_deref(), Some(&expected_bounce_a[128..192]));
+        assert_eq!(
+            hit.mtp_window_kv.as_deref(),
+            Some(&expected_bounce_a[128..192])
+        );
         assert_eq!(hit.comp_kv_state.len(), 3);
         assert_eq!(hit.comp_sc_state.len(), 3);
         assert_eq!(h.flushes, 1);
@@ -4551,9 +4631,15 @@ mod tests {
         // 6. Resetting a DIFFERENT slot does NOT prematurely flush slot 0's pending save;
         //    resetting slot 0 DOES flush slot 0's pending save before releasing its pages.
         h.reset_slot(1);
-        assert!(h.pending.is_some(), "resetting slot 1 must not flush slot 0");
+        assert!(
+            h.pending.is_some(),
+            "resetting slot 1 must not flush slot 0"
+        );
         h.reset_slot(0);
-        assert!(h.pending.is_none(), "resetting slot 0 must flush its pending save");
+        assert!(
+            h.pending.is_none(),
+            "resetting slot 0 must flush its pending save"
+        );
         assert_eq!(h.flushes, 3);
         assert_eq!(h.cache.len(), 3);
         assert_eq!(h.cache[2].prefix_tokens, prefix_c);
