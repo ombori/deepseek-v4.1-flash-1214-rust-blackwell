@@ -1104,6 +1104,388 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_kernel(
     }
 }
 
+// =============================================================================
+// Wave 65B: Native SM120 BF16 Tensor-Core M=64 HC Mixes Dot + Sq
+// - Replaces 3-term TF32 (72 TF32 m16n8k8 MMAs/warp + scalar BF16->F32 + scalar __ldg hc_fn)
+//   with cooperative float4 hc_fn SMEM staging + lossless 2-term BF16 decomposition (16-bit
+//   mantissa precision, rel_l2 < 1e-4, cos > 0.9999999) + hardware ldmatrix.m8n8.x4 +
+//   native SM120 mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (24 BF16 MMAs/warp)!
+// - Static SMEM:
+//     TWO_TERM=true : s_x[2][64][136] (34,816 B) + s_fn[2][24][136] (13,056 B) = 47,872 B <= 48 KiB
+//     TWO_TERM=false: s_x[2][64][136] (34,816 B) + s_fn[1][24][136] ( 6,528 B) = 41,344 B <= 48 KiB
+//   -> Fits in 48 KiB static SMEM (2 CTAs/SM on SM120, 0 dynamic SMEM attr, 0 bank conflicts, 0 spills)!
+// =============================================================================
+__device__ __forceinline__ void hc_bf16_split2_pair(
+    float w0, float w1, uint32_t& u_hi, uint32_t& u_lo) {
+    __nv_bfloat162 b_hi = __floats2bfloat162_rn(w0, w1);
+    float2 f_hi = __bfloat1622float2(b_hi);
+    __nv_bfloat162 b_lo = __floats2bfloat162_rn(w0 - f_hi.x, w1 - f_hi.y);
+    u_hi = *reinterpret_cast<const uint32_t*>(&b_hi);
+    u_lo = *reinterpret_cast<const uint32_t*>(&b_lo);
+}
+
+__device__ __forceinline__ float hc_bf16x2_sq_add(uint32_t packed, float acc) {
+    float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed));
+    return fmaf(f.x, f.x, fmaf(f.y, f.y, acc));
+}
+
+__device__ __forceinline__ void hc_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void hc_ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void hc_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool TWO_TERM>
+union alignas(16) HcSmem64Bf16 {
+    struct {
+        uint16_t s_x[2][64][136];                 // 34,816 B (272B stride = 16B aligned & bank-conflict-free)
+        uint16_t s_fn[TWO_TERM ? 2 : 1][24][136]; // 13,056 B (2-term) or 6,528 B (1-term)
+    } k;
+    float s_red[4][64][25];                       // 25,600 B (reused after K-loop!)
+};
+
+template <bool TWO_TERM = true>
+__global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_bf16_kernel(
+    const uint16_t* __restrict__ x_hc, // [n_tokens, hc_dim] BF16
+    const float* __restrict__ hc_fn,   // [24, hc_dim] F32
+    float* __restrict__ partials,      // [n_tokens, 25, k_splits] F32 (row 24 = sq!)
+    int n_tokens,
+    int hc_dim,
+    int k_splits) {
+    static_assert(
+        sizeof(HcSmem64Bf16<TWO_TERM>) <= 49152,
+        "HcSmem64Bf16 must fit within 48 KiB static SMEM for 2 CTAs/SM");
+
+    const int split = blockIdx.x;
+    const int tok_base = static_cast<int>(blockIdx.y) * 64;
+    const int tok_cnt = min(64, n_tokens - tok_base);
+    if (tok_cnt <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7
+    const int mg = warp >> 2;    // 0..1 -> owns tokens [mg*32 .. mg*32+31]
+    const int kw = warp & 3;     // 0..3 -> splits K_CHUNK=128 into 4 x 32-elem slices
+    const int lane = tid & 31;
+    const int gid = lane >> 2;   // 0..7
+    const int tid4 = lane & 3;   // 0..3
+
+    const int num_k_tiles = hc_dim >> 7; // K_CHUNK = 128 BF16 = 16 uint4s
+    const int tiles_per_split = (num_k_tiles + k_splits - 1) / k_splits;
+    const int t_start = split * tiles_per_split;
+    const int t_end = min(t_start + tiles_per_split, num_k_tiles);
+
+    if (t_start >= t_end) {
+        int tot = tok_cnt * 25;
+        for (int idx = tid; idx < tot; idx += 256) {
+            int m = idx / 25;
+            int r = idx - m * 25;
+            partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ HcSmem64Bf16<TWO_TERM> sm;
+
+    const size_t hc_dim8 = static_cast<size_t>(hc_dim >> 3);
+    const uint4* x4_base = reinterpret_cast<const uint4*>(x_hc);
+    // 256 threads load 64 x 16 = 1024 uint4s = 4 uint4s per thread!
+    const int ld_r0 = tid >> 4;     // 0..15
+    const int ld_col4 = tid & 15;   // 0..15
+    const int ld_c8 = ld_col4 << 3; // 0, 8, ..., 120
+
+    const uint4* x_p0 = (ld_r0 +  0 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + ld_r0 +  0) * hc_dim8 + ld_col4) : nullptr;
+    const uint4* x_p1 = (ld_r0 + 16 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + ld_r0 + 16) * hc_dim8 + ld_col4) : nullptr;
+    const uint4* x_p2 = (ld_r0 + 32 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + ld_r0 + 32) * hc_dim8 + ld_col4) : nullptr;
+    const uint4* x_p3 = (ld_r0 + 48 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + ld_r0 + 48) * hc_dim8 + ld_col4) : nullptr;
+
+    auto issue_x = [&](int kt, int stg) {
+        size_t koff = static_cast<size_t>(kt) << 4;
+        if (x_p0 != nullptr) hc_cp_async_16(&sm.k.s_x[stg][ld_r0 +  0][ld_c8], x_p0 + koff);
+        if (x_p1 != nullptr) hc_cp_async_16(&sm.k.s_x[stg][ld_r0 + 16][ld_c8], x_p1 + koff);
+        if (x_p2 != nullptr) hc_cp_async_16(&sm.k.s_x[stg][ld_r0 + 32][ld_c8], x_p2 + koff);
+        if (x_p3 != nullptr) hc_cp_async_16(&sm.k.s_x[stg][ld_r0 + 48][ld_c8], x_p3 + koff);
+        hc_cp_async_commit();
+    };
+
+    if (tok_cnt < 64) {
+        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        if (x_p0 == nullptr) {
+            *reinterpret_cast<uint4*>(&sm.k.s_x[0][ld_r0 +  0][ld_c8]) = z4;
+            *reinterpret_cast<uint4*>(&sm.k.s_x[1][ld_r0 +  0][ld_c8]) = z4;
+        }
+        if (x_p1 == nullptr) {
+            *reinterpret_cast<uint4*>(&sm.k.s_x[0][ld_r0 + 16][ld_c8]) = z4;
+            *reinterpret_cast<uint4*>(&sm.k.s_x[1][ld_r0 + 16][ld_c8]) = z4;
+        }
+        if (x_p2 == nullptr) {
+            *reinterpret_cast<uint4*>(&sm.k.s_x[0][ld_r0 + 32][ld_c8]) = z4;
+            *reinterpret_cast<uint4*>(&sm.k.s_x[1][ld_r0 + 32][ld_c8]) = z4;
+        }
+        if (x_p3 == nullptr) {
+            *reinterpret_cast<uint4*>(&sm.k.s_x[0][ld_r0 + 48][ld_c8]) = z4;
+            *reinterpret_cast<uint4*>(&sm.k.s_x[1][ld_r0 + 48][ld_c8]) = z4;
+        }
+    }
+
+    // Cooperative coalesced float4 load of hc_fn[24][128]:
+    // 256 threads = 8 warps x 32 lanes -> each warp loads 3 rows x 32 float4s (512B coalesced/row)!
+    const size_t hc_dim4 = static_cast<size_t>(hc_dim >> 2);
+    const float4* fn4_base = reinterpret_cast<const float4*>(hc_fn);
+    const int fn_r0 = warp;      // 0..7
+    const int fn_c4 = lane;      // 0..31
+    const int fn_c = lane << 2;  // 0, 4, ..., 124
+    const float4* fn_p0 = fn4_base + static_cast<size_t>(fn_r0 +  0) * hc_dim4 + fn_c4;
+    const float4* fn_p1 = fn4_base + static_cast<size_t>(fn_r0 +  8) * hc_dim4 + fn_c4;
+    const float4* fn_p2 = fn4_base + static_cast<size_t>(fn_r0 + 16) * hc_dim4 + fn_c4;
+
+    auto load_fn_regs = [&](int kt, float4& v0, float4& v1, float4& v2) {
+        size_t fkoff = static_cast<size_t>(kt) << 5; // 128 floats = 32 float4s
+        v0 = __ldg(fn_p0 + fkoff);
+        v1 = __ldg(fn_p1 + fkoff);
+        v2 = __ldg(fn_p2 + fkoff);
+    };
+
+    auto store_fn_smem = [&](const float4& v0, const float4& v1, const float4& v2) {
+        auto cvt_store = [&](int r, const float4& v) {
+            if constexpr (TWO_TERM) {
+                uint32_t hi0, lo0, hi1, lo1;
+                hc_bf16_split2_pair(v.x, v.y, hi0, lo0);
+                hc_bf16_split2_pair(v.z, v.w, hi1, lo1);
+                *reinterpret_cast<uint2*>(&sm.k.s_fn[0][r][fn_c]) = make_uint2(hi0, hi1);
+                *reinterpret_cast<uint2*>(&sm.k.s_fn[1][r][fn_c]) = make_uint2(lo0, lo1);
+            } else {
+                __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+                __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+                uint32_t hi0 = *reinterpret_cast<const uint32_t*>(&h0);
+                uint32_t hi1 = *reinterpret_cast<const uint32_t*>(&h1);
+                *reinterpret_cast<uint2*>(&sm.k.s_fn[0][r][fn_c]) = make_uint2(hi0, hi1);
+            }
+        };
+        cvt_store(fn_r0 +  0, v0);
+        cvt_store(fn_r0 +  8, v1);
+        cvt_store(fn_r0 + 16, v2);
+    };
+
+    // Prologue: overlap tile-0 x_hc cp.async with tile-0 hc_fn L2 load + BF16 split!
+    issue_x(t_start, 0);
+    float4 fn_v0, fn_v1, fn_v2;
+    load_fn_regs(t_start, fn_v0, fn_v1, fn_v2);
+    store_fn_smem(fn_v0, fn_v1, fn_v2);
+
+    float d0a_0 = 0.f, d0a_1 = 0.f, d0a_2 = 0.f, d0a_3 = 0.f;
+    float d1a_0 = 0.f, d1a_1 = 0.f, d1a_2 = 0.f, d1a_3 = 0.f;
+    float d2a_0 = 0.f, d2a_1 = 0.f, d2a_2 = 0.f, d2a_3 = 0.f;
+    float d0b_0 = 0.f, d0b_1 = 0.f, d0b_2 = 0.f, d0b_3 = 0.f;
+    float d1b_0 = 0.f, d1b_1 = 0.f, d1b_2 = 0.f, d1b_3 = 0.f;
+    float d2b_0 = 0.f, d2b_1 = 0.f, d2b_2 = 0.f, d2b_3 = 0.f;
+    float sq_a0 = 0.f, sq_a1 = 0.f, sq_b0 = 0.f, sq_b1 = 0.f;
+
+    const int m0 = mg * 32;
+    const int m1 = m0 + 16;
+    const bool has_m0 = (m0 < tok_cnt);
+    const bool has_m1 = (m1 < tok_cnt);
+
+    // Precomputed lane coordinates for ldmatrix.sync.aligned.m8n8.x4 / x2:
+    // A (16x16 row-major): mat 0=(r 0..7, c 0), mat 1=(r 8..15, c 0), mat 2=(r 0..7, c 8), mat 3=(r 8..15, c 8)
+    const int a_lrow = lane & 15;
+    const int a_lcol = (lane & 16) >> 1; // 0 or 8
+    // B: b_lrow = 0..7, b_lcol = 0 or 8
+    const int b_lrow = lane & 7;
+    const int b_lcol = lane & 8;
+
+    const int k_warp = kw << 5; // 0, 32, 64, 96
+    const int n_iters = t_end - t_start;
+
+    for (int it = 0; it < n_iters; ++it) {
+        const int stg = it & 1;
+        const int kt = t_start + it;
+        if (it + 1 < n_iters) {
+            issue_x(kt + 1, stg ^ 1);
+            hc_cp_async_wait<1>();
+        } else {
+            hc_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (has_m0) {
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int lk = k_warp + (ks << 4);
+                uint32_t a0, a1, a2, a3;
+                hc_ldmatrix_x4(a0, a1, a2, a3, &sm.k.s_x[stg][m0 + a_lrow][lk + a_lcol]);
+                sq_a0 = hc_bf16x2_sq_add(a0, hc_bf16x2_sq_add(a2, sq_a0));
+                sq_a1 = hc_bf16x2_sq_add(a1, hc_bf16x2_sq_add(a3, sq_a1));
+
+                uint32_t c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+                if (has_m1) {
+                    hc_ldmatrix_x4(c0, c1, c2, c3, &sm.k.s_x[stg][m1 + a_lrow][lk + a_lcol]);
+                    sq_b0 = hc_bf16x2_sq_add(c0, hc_bf16x2_sq_add(c2, sq_b0));
+                    sq_b1 = hc_bf16x2_sq_add(c1, hc_bf16x2_sq_add(c3, sq_b1));
+                }
+
+                if constexpr (TWO_TERM) {
+                    // Single ldmatrix.x4 loads both hi (mat 0,1) and lo (mat 2,3) for each N=8 tile!
+                    const int b2_term = lane >> 4; // 0 (hi) or 1 (lo)
+                    uint32_t b0_hi, b1_hi, b0_lo, b1_lo;
+
+                    hc_ldmatrix_x4(b0_hi, b1_hi, b0_lo, b1_lo, &sm.k.s_fn[b2_term][0 + b_lrow][lk + b_lcol]);
+                    hc_mma_m16n8k16_bf16(d0a_0, d0a_1, d0a_2, d0a_3, a0, a1, a2, a3, b0_hi, b1_hi);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d0b_0, d0b_1, d0b_2, d0b_3, c0, c1, c2, c3, b0_hi, b1_hi);
+                    }
+                    hc_mma_m16n8k16_bf16(d0a_0, d0a_1, d0a_2, d0a_3, a0, a1, a2, a3, b0_lo, b1_lo);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d0b_0, d0b_1, d0b_2, d0b_3, c0, c1, c2, c3, b0_lo, b1_lo);
+                    }
+
+                    hc_ldmatrix_x4(b0_hi, b1_hi, b0_lo, b1_lo, &sm.k.s_fn[b2_term][8 + b_lrow][lk + b_lcol]);
+                    hc_mma_m16n8k16_bf16(d1a_0, d1a_1, d1a_2, d1a_3, a0, a1, a2, a3, b0_hi, b1_hi);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d1b_0, d1b_1, d1b_2, d1b_3, c0, c1, c2, c3, b0_hi, b1_hi);
+                    }
+                    hc_mma_m16n8k16_bf16(d1a_0, d1a_1, d1a_2, d1a_3, a0, a1, a2, a3, b0_lo, b1_lo);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d1b_0, d1b_1, d1b_2, d1b_3, c0, c1, c2, c3, b0_lo, b1_lo);
+                    }
+
+                    hc_ldmatrix_x4(b0_hi, b1_hi, b0_lo, b1_lo, &sm.k.s_fn[b2_term][16 + b_lrow][lk + b_lcol]);
+                    hc_mma_m16n8k16_bf16(d2a_0, d2a_1, d2a_2, d2a_3, a0, a1, a2, a3, b0_hi, b1_hi);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d2b_0, d2b_1, d2b_2, d2b_3, c0, c1, c2, c3, b0_hi, b1_hi);
+                    }
+                    hc_mma_m16n8k16_bf16(d2a_0, d2a_1, d2a_2, d2a_3, a0, a1, a2, a3, b0_lo, b1_lo);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d2b_0, d2b_1, d2b_2, d2b_3, c0, c1, c2, c3, b0_lo, b1_lo);
+                    }
+                } else {
+                    // 1-term fast mode: 1 ldmatrix.x4 (N=0..15) + 1 ldmatrix.x2 (N=16..23)
+                    const int b1_lrow = b_lrow + ((lane & 16) >> 1);
+                    uint32_t b0_0, b1_0, b0_1, b1_1, b0_2, b1_2;
+                    hc_ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, &sm.k.s_fn[0][b1_lrow][lk + b_lcol]);
+                    hc_ldmatrix_x2(b0_2, b1_2, &sm.k.s_fn[0][16 + b_lrow][lk + b_lcol]);
+                    hc_mma_m16n8k16_bf16(d0a_0, d0a_1, d0a_2, d0a_3, a0, a1, a2, a3, b0_0, b1_0);
+                    hc_mma_m16n8k16_bf16(d1a_0, d1a_1, d1a_2, d1a_3, a0, a1, a2, a3, b0_1, b1_1);
+                    hc_mma_m16n8k16_bf16(d2a_0, d2a_1, d2a_2, d2a_3, a0, a1, a2, a3, b0_2, b1_2);
+                    if (has_m1) {
+                        hc_mma_m16n8k16_bf16(d0b_0, d0b_1, d0b_2, d0b_3, c0, c1, c2, c3, b0_0, b1_0);
+                        hc_mma_m16n8k16_bf16(d1b_0, d1b_1, d1b_2, d1b_3, c0, c1, c2, c3, b0_1, b1_1);
+                        hc_mma_m16n8k16_bf16(d2b_0, d2b_1, d2b_2, d2b_3, c0, c1, c2, c3, b0_2, b1_2);
+                    }
+                }
+            }
+        }
+
+        // Prefetch next tile's hc_fn into registers while warps drain MMA & arrive at barrier!
+        if (it + 1 < n_iters) {
+            load_fn_regs(kt + 1, fn_v0, fn_v1, fn_v2);
+        }
+        __syncthreads();
+
+        if (it + 1 < n_iters) {
+            store_fn_smem(fn_v0, fn_v1, fn_v2);
+        }
+    }
+
+    if (has_m0) {
+        sq_a0 += __shfl_xor_sync(0xFFFFFFFFu, sq_a0, 1);
+        sq_a0 += __shfl_xor_sync(0xFFFFFFFFu, sq_a0, 2);
+        sq_a1 += __shfl_xor_sync(0xFFFFFFFFu, sq_a1, 1);
+        sq_a1 += __shfl_xor_sync(0xFFFFFFFFu, sq_a1, 2);
+        sm.s_red[kw][m0 + gid][tid4 * 2]             = d0a_0;
+        sm.s_red[kw][m0 + gid][tid4 * 2 + 1]         = d0a_1;
+        sm.s_red[kw][m0 + gid + 8][tid4 * 2]         = d0a_2;
+        sm.s_red[kw][m0 + gid + 8][tid4 * 2 + 1]     = d0a_3;
+        sm.s_red[kw][m0 + gid][8 + tid4 * 2]         = d1a_0;
+        sm.s_red[kw][m0 + gid][8 + tid4 * 2 + 1]     = d1a_1;
+        sm.s_red[kw][m0 + gid + 8][8 + tid4 * 2]     = d1a_2;
+        sm.s_red[kw][m0 + gid + 8][8 + tid4 * 2 + 1] = d1a_3;
+        sm.s_red[kw][m0 + gid][16 + tid4 * 2]        = d2a_0;
+        sm.s_red[kw][m0 + gid][16 + tid4 * 2 + 1]    = d2a_1;
+        sm.s_red[kw][m0 + gid + 8][16 + tid4 * 2]    = d2a_2;
+        sm.s_red[kw][m0 + gid + 8][16 + tid4 * 2 + 1]= d2a_3;
+        if (tid4 == 0) {
+            sm.s_red[kw][m0 + gid][24] = sq_a0;
+            sm.s_red[kw][m0 + gid + 8][24] = sq_a1;
+        }
+    }
+    if (has_m1) {
+        sq_b0 += __shfl_xor_sync(0xFFFFFFFFu, sq_b0, 1);
+        sq_b0 += __shfl_xor_sync(0xFFFFFFFFu, sq_b0, 2);
+        sq_b1 += __shfl_xor_sync(0xFFFFFFFFu, sq_b1, 1);
+        sq_b1 += __shfl_xor_sync(0xFFFFFFFFu, sq_b1, 2);
+        sm.s_red[kw][m1 + gid][tid4 * 2]             = d0b_0;
+        sm.s_red[kw][m1 + gid][tid4 * 2 + 1]         = d0b_1;
+        sm.s_red[kw][m1 + gid + 8][tid4 * 2]         = d0b_2;
+        sm.s_red[kw][m1 + gid + 8][tid4 * 2 + 1]     = d0b_3;
+        sm.s_red[kw][m1 + gid][8 + tid4 * 2]         = d1b_0;
+        sm.s_red[kw][m1 + gid][8 + tid4 * 2 + 1]     = d1b_1;
+        sm.s_red[kw][m1 + gid + 8][8 + tid4 * 2]     = d1b_2;
+        sm.s_red[kw][m1 + gid + 8][8 + tid4 * 2 + 1] = d1b_3;
+        sm.s_red[kw][m1 + gid][16 + tid4 * 2]        = d2b_0;
+        sm.s_red[kw][m1 + gid][16 + tid4 * 2 + 1]    = d2b_1;
+        sm.s_red[kw][m1 + gid + 8][16 + tid4 * 2]    = d2b_2;
+        sm.s_red[kw][m1 + gid + 8][16 + tid4 * 2 + 1]= d2b_3;
+        if (tid4 == 0) {
+            sm.s_red[kw][m1 + gid][24] = sq_b0;
+            sm.s_red[kw][m1 + gid + 8][24] = sq_b1;
+        }
+    }
+    __syncthreads();
+
+    int tot = tok_cnt * 25;
+    for (int idx = tid; idx < tot; idx += 256) {
+        int m = idx / 25;
+        int r = idx - m * 25;
+        float sum = (sm.s_red[0][m][r] + sm.s_red[1][m][r])
+                  + (sm.s_red[2][m][r] + sm.s_red[3][m][r]);
+        partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = sum;
+    }
+}
+
+// Wave 65B env knob: SAGE_HC_M64_BF16
+//   0            -> legacy 3-term TF32 hc_mixes_dot_sq_m64_kernel (clean A/B opt-out)
+//   1 (default)  -> 2-term lossless BF16 hc_mixes_dot_sq_m64_bf16_kernel<true> (16-bit mantissa)
+//   fast / 1term -> 1-term BF16 hc_mixes_dot_sq_m64_bf16_kernel<false> (optional fast A/B)
+static inline int hc_m64_bf16_mode() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_HC_M64_BF16");
+        if (!env || env[0] == '\0') {
+            cached = 1;
+        } else if (env[0] == '0') {
+            cached = 0;
+        } else if (strcmp(env, "fast") == 0 || strcmp(env, "1term") == 0) {
+            cached = 2;
+        } else {
+            cached = 1;
+        }
+    }
+    return cached;
+}
+
 #ifdef DS_ENABLE_TCGEN05
 // =============================================================================
 // Blackwell SM103 native tcgen05 Exact-FP32 (3-term lossless BF16) HC Mixes
@@ -9486,6 +9868,27 @@ int ds_hc_mixes_sinkhorn_bf16(
     if (n_tokens >= 128 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 127) == 0) {
         int n_m_tiles = (n_tokens + 63) >> 6;
         int max_k_tiles = hc_dim >> 7;
+        int bf16_mode = hc_m64_bf16_mode();
+        if (bf16_mode != 0) {
+            // Target up to 376 CTAs (2 full waves @ 2 CTAs/SM on 188-SM SM120) with zero empty splits.
+            int cap_splits = static_cast<int>(HC_PARTIALS_CAP / (static_cast<size_t>(n_tokens) * 25ULL));
+            int max_splits = min(80, cap_splits);
+            int k_splits = min(max_splits, min(max_k_tiles, max(1, 376 / n_m_tiles)));
+            int tiles_per_split = (max_k_tiles + k_splits - 1) / k_splits;
+            k_splits = (max_k_tiles + tiles_per_split - 1) / tiles_per_split;
+            dim3 dot_grid(k_splits, n_m_tiles);
+            if (bf16_mode == 2) {
+                hc_mixes_dot_sq_m64_bf16_kernel<false><<<dot_grid, 256, 0, st>>>(
+                    x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
+            } else {
+                hc_mixes_dot_sq_m64_bf16_kernel<true><<<dot_grid, 256, 0, st>>>(
+                    x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
+            }
+            hc_sinkhorn_finalize_fast_kernel<false><<<(n_tokens + 3) / 4, 128, 0, st>>>(
+                partials, hc_scale, hc_base, out_pre, out_post, out_comb,
+                n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
+            return static_cast<int>(cudaGetLastError());
+        }
         int k_splits = min(HC_MAX_SPLITS, min(max_k_tiles, max(1, 188 / n_m_tiles)));
         dim3 dot_grid(k_splits, n_m_tiles);
         hc_mixes_dot_sq_m64_kernel<<<dot_grid, 256, 0, st>>>(

@@ -13062,7 +13062,7 @@ int ds_moe_prefill_mxfp4_forward_prequant(
 // Split W13+SwiGLU + zeroing (Phase 1 of column-split W2/Reduce-Scatter overlap), with explicit
 // `nvf4_mode` (0=W4A8, 1=W13 NVFP4->MXFP8, 2=W13+W2 NVFP4) and `prequant_nvfp4` (1 when caller
 // unpacked NVFP4 directly into `get_moe_a_f16()` via `ds_moe_unpack_nvfp4_routes`).
-int ds_moe_prefill_mxfp4_w13_prequant_mode(
+static int ds_moe_prefill_mxfp4_w13_prequant_mode_impl(
     const DsMxfp4ExpertPtrs* experts,
     const int32_t* moe_indices,
     const float* moe_weights,
@@ -13076,6 +13076,7 @@ int ds_moe_prefill_mxfp4_w13_prequant_mode(
     float swiglu_limit,
     int nvf4_mode,
     int prequant_nvfp4,
+    int zero_out_f32,
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
@@ -13094,7 +13095,9 @@ int ds_moe_prefill_mxfp4_w13_prequant_mode(
 
 #ifndef DS_ENABLE_TCGEN05
     // Zero sub_out_f32 BEFORE W13 so W13's act_fp8 stays hot in 96 MiB L2 directly into W2!
-    cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    if (zero_out_f32 != 0) {
+        cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    }
     const bool use_swap_ab = (nvf4_mode == 0) && sm120_use_swap_ab(m, topk, n_loaded_experts, hidden_dim, inter_dim);
     const bool use_m128 = (nvf4_mode == 0) && (!use_swap_ab) && (m >= 3072);
     const bool use_mid_m64 = (nvf4_mode == 0) && (!use_swap_ab) && (!use_m128) && sm120_use_mid_m64();
@@ -13161,9 +13164,55 @@ int ds_moe_prefill_mxfp4_w13_prequant_mode(
 #else
     (void)experts; (void)moe_indices; (void)moe_weights; (void)moe_act_f16_ws;
     (void)sub_out_f32; (void)swiglu_limit; (void)nvf4_mode; (void)prequant_nvfp4;
-    (void)st; (void)d_cur; (void)group_ws; (void)a_fp8; (void)a_sf;
+    (void)zero_out_f32; (void)st; (void)d_cur; (void)group_ws; (void)a_fp8; (void)a_sf;
 #endif
     return static_cast<int>(cudaGetLastError());
+}
+
+int ds_moe_prefill_mxfp4_w13_prequant_mode(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int nvf4_mode,
+    int prequant_nvfp4,
+    ds_stream_t stream) {
+    return ds_moe_prefill_mxfp4_w13_prequant_mode_impl(
+        experts, moe_indices, moe_weights, moe_act_f16_ws, sub_out_f32,
+        m, topk, n_loaded_experts, hidden_dim, inter_dim, swiglu_limit,
+        nvf4_mode, prequant_nvfp4, 1, stream);
+}
+
+int ds_moe_prefill_mxfp4_w13_prequant_ex(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int zero_out_f32,
+    ds_stream_t stream) {
+#ifndef DS_ENABLE_TCGEN05
+    const int nvf4_mode = sm120_moe_nvfp4_act_mode();
+#else
+    const int nvf4_mode = 0;
+#endif
+    return ds_moe_prefill_mxfp4_w13_prequant_mode_impl(
+        experts, moe_indices, moe_weights, moe_act_f16_ws, sub_out_f32,
+        m, topk, n_loaded_experts, hidden_dim, inter_dim, swiglu_limit,
+        nvf4_mode, 0, zero_out_f32, stream);
 }
 
 int ds_moe_prefill_mxfp4_w13_prequant(
@@ -13179,15 +13228,10 @@ int ds_moe_prefill_mxfp4_w13_prequant(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream) {
-#ifndef DS_ENABLE_TCGEN05
-    const int nvf4_mode = sm120_moe_nvfp4_act_mode();
-#else
-    const int nvf4_mode = 0;
-#endif
-    return ds_moe_prefill_mxfp4_w13_prequant_mode(
+    return ds_moe_prefill_mxfp4_w13_prequant_ex(
         experts, moe_indices, moe_weights, moe_act_f16_ws, sub_out_f32,
         m, topk, n_loaded_experts, hidden_dim, inter_dim, swiglu_limit,
-        nvf4_mode, 0, stream);
+        1, stream);
 }
 
 // Column-sliced W2 (Phase 2a/2b of column-split W2/Reduce-Scatter overlap — zero extra weight reads!).
@@ -18383,7 +18427,7 @@ int ds_moe_unpack_nvfp4_outlier16_routes(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
+int ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
     const DsMxfp4ExpertPtrs* experts,
     const int32_t* moe_indices,
     const float* moe_weights,
@@ -18395,6 +18439,7 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     int hidden_dim,
     int inter_dim,
     float swiglu_limit,
+    int zero_out_f32,
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
@@ -18404,7 +18449,7 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     }
 #ifdef DS_ENABLE_TCGEN05
     (void)experts; (void)moe_indices; (void)moe_weights; (void)moe_act_f16_ws;
-    (void)sub_out_f32; (void)swiglu_limit; (void)stream;
+    (void)sub_out_f32; (void)swiglu_limit; (void)zero_out_f32; (void)stream;
     return static_cast<int>(cudaErrorNotSupported);
 #else
     auto st = static_cast<cudaStream_t>(stream);
@@ -18420,7 +18465,9 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     if (use_m128) ensure_sm120_m128_smem_attr();
 
     // Zero sub_out_f32 BEFORE W13 so W13's act_fp4 stays hot in 96 MiB L2 directly into W2!
-    cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    if (zero_out_f32 != 0) {
+        cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    }
     sm120_launch_group_routes(
         moe_indices, experts, nullptr, group_ws, nullptr, d_cur,
         m, topk, n_loaded_experts, tile_max, false, st);
@@ -18443,11 +18490,7 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
 #endif
 }
 
-// Wave 63A: Hybrid Outlier-16 Exact-MX W4A4 W13 -> Exact MXFP8 (E4M3 + UE8M0) SwiGLU
-// into `moe_act_f16_ws` (identical layout AND identical `use_swap_ab`/`use_m128`/`tile_max`
-// grouping as `ds_moe_prefill_mxfp4_w2_colslice_prequant` so W2 consumes `group_ws` +
-// `(act_fp8, act_sf)` directly with 100% agreement across every `(m, topk, E)`!).
-int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     const DsMxfp4ExpertPtrs* experts,
     const int32_t* moe_indices,
     const float* moe_weights,
@@ -18460,6 +18503,30 @@ int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream) {
+    return ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
+        experts, moe_indices, moe_weights, moe_act_f16_ws, sub_out_f32,
+        m, topk, n_loaded_experts, hidden_dim, inter_dim, swiglu_limit,
+        1, stream);
+}
+
+// Wave 63A: Hybrid Outlier-16 Exact-MX W4A4 W13 -> Exact MXFP8 (E4M3 + UE8M0) SwiGLU
+// into `moe_act_f16_ws` (identical layout AND identical `use_swap_ab`/`use_m128`/`tile_max`
+// grouping as `ds_moe_prefill_mxfp4_w2_colslice_prequant` so W2 consumes `group_ws` +
+// `(act_fp8, act_sf)` directly with 100% agreement across every `(m, topk, E)`!).
+int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant_ex(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int zero_out_f32,
+    ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
     if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
         hidden_dim <= 0 || (hidden_dim & 127) != 0 || hidden_dim > 16384 ||
@@ -18468,7 +18535,7 @@ int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
     }
 #ifdef DS_ENABLE_TCGEN05
     (void)experts; (void)moe_indices; (void)moe_weights; (void)moe_act_f16_ws;
-    (void)sub_out_f32; (void)swiglu_limit; (void)stream;
+    (void)sub_out_f32; (void)swiglu_limit; (void)zero_out_f32; (void)stream;
     return static_cast<int>(cudaErrorNotSupported);
 #else
     const int nvf4_mode = ((inter_dim & 127) != 0) ? 0 : sm120_moe_nvfp4_act_mode();
@@ -18492,7 +18559,9 @@ int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
     if (use_m128) ensure_sm120_m128_smem_attr();
 
     // Zero sub_out_f32 BEFORE W13 so W13's act_fp8 stays hot in 96 MiB L2 directly into W2!
-    cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    if (zero_out_f32 != 0) {
+        cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    }
     sm120_launch_group_routes(
         moe_indices, experts, nullptr, group_ws, nullptr, d_cur,
         m, topk, n_loaded_experts, tile_max, false, st);
@@ -18513,6 +18582,25 @@ int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
     }
     return static_cast<int>(cudaGetLastError());
 #endif
+}
+
+int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream) {
+    return ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant_ex(
+        experts, moe_indices, moe_weights, moe_act_f16_ws, sub_out_f32,
+        m, topk, n_loaded_experts, hidden_dim, inter_dim, swiglu_limit,
+        1, stream);
 }
 
 int ds_moe_prefill_nvfp4_outlier16_w2_colslice_prequant(

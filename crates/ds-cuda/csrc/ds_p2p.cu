@@ -4525,9 +4525,31 @@ __device__ __forceinline__ uint4 bf16_add_f32_u4(uint4 bv, float* src_f32, int i
         *reinterpret_cast<const uint32_t*>(&r3));
 }
 
+__device__ __forceinline__ void p2p_add_bf16_u4_to_f32x8(
+    uint4 sv,
+    float2& a0,
+    float2& a1,
+    float2& a2,
+    float2& a3) {
+    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    const float2 sh0 = __bfloat1622float2(s2[0]);
+    const float2 sh1 = __bfloat1622float2(s2[1]);
+    const float2 sh2 = __bfloat1622float2(s2[2]);
+    const float2 sh3 = __bfloat1622float2(s2[3]);
+    a0.x += sh0.x; a0.y += sh0.y;
+    a1.x += sh1.x; a1.y += sh1.y;
+    a2.x += sh2.x; a2.y += sh2.y;
+    a3.x += sh3.x; a3.y += sh3.y;
+}
+
 template <bool ZERO_SRC_F32 = false>
 __device__ __forceinline__ uint4 bf16_add_bf16_opt_f32_u4(
-    uint4 lv, uint4 pv, float* src_f32, int idx_u4) {
+    uint4 lv,
+    uint4 pv,
+    float* src_f32,
+    int idx_u4,
+    const uint16_t* local_shared_bf16 = nullptr,
+    int shared_idx_u4 = 0) {
     const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
     const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pv);
     float2 a0 = __bfloat1622float2(l2[0]); float2 b0 = __bfloat1622float2(p2[0]);
@@ -4550,6 +4572,16 @@ __device__ __forceinline__ uint4 bf16_add_bf16_opt_f32_u4(
         x0 += f0.x; y0 += f0.y; x1 += f0.z; y1 += f0.w;
         x2 += f1.x; y2 += f1.y; x3 += f1.z; y3 += f1.w;
     }
+    if (local_shared_bf16 != nullptr) {
+        const uint4 sv = reinterpret_cast<const uint4*>(local_shared_bf16)[shared_idx_u4];
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+        const float2 sh0 = __bfloat1622float2(s2[0]);
+        const float2 sh1 = __bfloat1622float2(s2[1]);
+        const float2 sh2 = __bfloat1622float2(s2[2]);
+        const float2 sh3 = __bfloat1622float2(s2[3]);
+        x0 += sh0.x; y0 += sh0.y; x1 += sh1.x; y1 += sh1.y;
+        x2 += sh2.x; y2 += sh2.y; x3 += sh3.x; y3 += sh3.y;
+    }
     __nv_bfloat162 o0 = __floats2bfloat162_rn(x0, y0);
     __nv_bfloat162 o1 = __floats2bfloat162_rn(x1, y1);
     __nv_bfloat162 o2 = __floats2bfloat162_rn(x2, y2);
@@ -4565,6 +4597,7 @@ template <bool ZERO_SRC_F32>
 __global__ void p2p_single_gpu_add_f32_to_bf16_kernel(
     uint16_t* __restrict__ work_bf16,
     float* __restrict__ src_f32,
+    const uint16_t* __restrict__ local_shared_bf16,
     uint16_t* __restrict__ local_dst,
     int n_rows,
     int row_n8,
@@ -4580,8 +4613,9 @@ __global__ void p2p_single_gpu_add_f32_to_bf16_kernel(
     uint4* d4 = (local_dst != nullptr) ? reinterpret_cast<uint4*>(local_dst) : w4;
     if (d4 == nullptr) return;
     uint4 bv = (w4 != nullptr) ? w4[idx] : make_uint4(0u, 0u, 0u, 0u);
-    if (src_f32 != nullptr) {
-        d4[idx] = bf16_add_f32_u4<ZERO_SRC_F32>(bv, src_f32, idx);
+    if (src_f32 != nullptr || local_shared_bf16 != nullptr) {
+        d4[idx] = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(
+            bv, make_uint4(0u, 0u, 0u, 0u), src_f32, idx, local_shared_bf16, idx);
     } else if (d4 != w4) {
         d4[idx] = bv;
     }
@@ -5346,6 +5380,7 @@ template <bool ZERO_SRC_F32 = false, bool HAS_WORK = true>
 __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_add_f32_to_bf16_kernel(
     uint16_t* __restrict__ work_bf16,
     float* __restrict__ src_f32,
+    const uint16_t* __restrict__ local_shared_bf16,
     uint16_t* __restrict__ local_dst,
     int row_n8,
     int col_off_n8,
@@ -5516,6 +5551,7 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_ad
                     ? reinterpret_cast<uint4*>(local_dst)
                     : my_recv_mut;
             }
+            const uint16_t* final_shared = is_final_step ? local_shared_bf16 : nullptr;
             const int dst_tok_base = (is_final_step && local_dst != nullptr) ? 0 : recv_tok_off;
             const int chunk = (recv_len + n_blks - 1) / n_blks;
             const int c_start = bid * chunk;
@@ -5542,10 +5578,14 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_ad
                     l2 = make_uint4(0u, 0u, 0u, 0u);
                     l3 = make_uint4(0u, 0u, 0u, 0u);
                 }
-                uint4 o0 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(l0, my_recv_mut[i], src_f32, idx0);
-                uint4 o1 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(l1, my_recv_mut[i + 256], src_f32, idx1);
-                uint4 o2 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(l2, my_recv_mut[i + 512], src_f32, idx2);
-                uint4 o3 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(l3, my_recv_mut[i + 768], src_f32, idx3);
+                uint4 o0 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(
+                    l0, my_recv_mut[i], src_f32, idx0, final_shared, r0 * row_n8 + col_off_n8 + c0);
+                uint4 o1 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(
+                    l1, my_recv_mut[i + 256], src_f32, idx1, final_shared, r1 * row_n8 + col_off_n8 + c1);
+                uint4 o2 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(
+                    l2, my_recv_mut[i + 512], src_f32, idx2, final_shared, r2 * row_n8 + col_off_n8 + c2);
+                uint4 o3 = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(
+                    l3, my_recv_mut[i + 768], src_f32, idx3, final_shared, r3 * row_n8 + col_off_n8 + c3);
                 if constexpr (HAS_WORK) {
                     out4[(dst_tok_base + r0) * row_n8 + col_off_n8 + c0] = o0;
                     out4[(dst_tok_base + r1) * row_n8 + col_off_n8 + c1] = o1;
@@ -5574,7 +5614,8 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_ad
                 } else {
                     lv = make_uint4(0u, 0u, 0u, 0u);
                 }
-                uint4 ov = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(lv, my_recv_mut[i], src_f32, idx);
+                uint4 ov = bf16_add_bf16_opt_f32_u4<ZERO_SRC_F32>(
+                    lv, my_recv_mut[i], src_f32, idx, final_shared, r * row_n8 + col_off_n8 + c);
                 if constexpr (HAS_WORK) {
                     out4[(dst_tok_base + r) * row_n8 + col_off_n8 + c] = ov;
                 } else {
@@ -5658,6 +5699,7 @@ template <bool ZERO_SRC_F32 = false, bool HAS_WORK = true>
 __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel(
     uint16_t* __restrict__ work_bf16,
     float* __restrict__ src_f32,
+    const uint16_t* __restrict__ local_shared_bf16,
     uint16_t* __restrict__ local_dst,
     int hidden_dim,
     int col_off,
@@ -5983,6 +6025,13 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_q8
                                 a0.x += f0.x; a0.y += f0.y; a1.x += f0.z; a1.y += f0.w;
                                 a2.x += f1.x; a2.y += f1.y; a3.x += f1.z; a3.y += f1.w;
                             }
+                            if (is_final_step && local_shared_bf16 != nullptr) {
+                                const size_t sh_u4 = static_cast<size_t>(r_cur) * row_n8
+                                    + col_off_n8 + (cb_cur << 2) + slane;
+                                p2p_add_bf16_u4_to_f32x8(
+                                    reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                                    a0, a1, a2, a3);
+                            }
                             __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
                             __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
                             __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
@@ -6038,26 +6087,8 @@ __global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_q8
 }
 
 // =============================================================================
-// Wave 61B: Low-CTA Pipelined 1-Hop Copy-Engine Reduce-Scatter (`CE-RS`: BF16 / Q8 / INT6)
+// Wave 65A: Ring Reduce-Scatter INT6 (6.5 b/elem, -23.5% bytes) & NVFP4 (4.5 b/elem, -47.1% bytes)
 // =============================================================================
-// Offloads PCIe 5.0 P2P transfers to hardware Copy Engines (~50 GB/s full-duplex, 0 SMs, ~5W)
-// using 1-hop staggered permutation DMA over existing `recv_buf[r][0..1]` (zero extra VRAM!).
-// Pack/accum kernels are strictly capped to `SAGE_CE_RS_CTAS` (default 12 <= 6.4% of 188 SMs)
-// so concurrent `W2` GEMMs retain >= 93.6% of SMs (fixing the Wave 57A 188-CTA SM-starvation bug).
-//
-// `SAGE_CE_RS` modes:
-//   0 / unset / false : OFF (default; keeps existing SM Ring Q8 RS unchanged until benchmarked)
-//   1 / bf16          : Low-CTA 1-hop BF16 CE-RS (10,240 B/tok, bit-exact)
-//   2 / q8 / int8     : Low-CTA 1-hop Block-32 Q8 CE-RS (34 B/32 elems = 5,440 B/tok, 1.88x vs BF16, 1x quant)
-//   3 / int6 / q6     : Low-CTA 1-hop Block-32 INT6 CE-RS (26 B/32 elems = 4,160 B/tok, -23.5% vs Q8, 2.46x vs BF16)
-//   auto              : Low-CTA 1-hop Block-32 Q8 CE-RS for cur_tok >= 512
-enum CeRsMode : int {
-    CE_RS_OFF  = 0,
-    CE_RS_BF16 = 1,
-    CE_RS_Q8   = 2,
-    CE_RS_INT6 = 3,
-};
-
 static inline bool ce_rs_str_eq_ci(const char* a, const char* b) {
     while (*a && *b) {
         char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
@@ -6069,8 +6100,914 @@ static inline bool ce_rs_str_eq_ci(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
+enum RingRsFmt : int {
+    RING_RS_Q8   = 0,
+    RING_RS_INT6 = 1,
+    RING_RS_FP4  = 2,
+};
+
+static int g_ce_rs_override = -1;       // -1 = env var, 0..4 = explicit CeRsMode (silicon tests)
+static int g_ring_rs_fmt_override = -1; // -1 = env var, 0..2 = explicit RingRsFmt (silicon tests)
+
+static inline RingRsFmt ring_reducescatter_fmt() {
+    if (g_ring_rs_fmt_override >= 0) {
+        return static_cast<RingRsFmt>(g_ring_rs_fmt_override);
+    }
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("SAGE_RING_RS_FMT");
+        if (!env || env[0] == '\0' || ce_rs_str_eq_ci(env, "q8") ||
+            ce_rs_str_eq_ci(env, "int8") || ce_rs_str_eq_ci(env, "8")) {
+            cached = RING_RS_Q8;
+        } else if (ce_rs_str_eq_ci(env, "int6") || ce_rs_str_eq_ci(env, "q6") ||
+                   ce_rs_str_eq_ci(env, "6")) {
+            cached = RING_RS_INT6;
+        } else if (ce_rs_str_eq_ci(env, "fp4") || ce_rs_str_eq_ci(env, "nvfp4") ||
+                   ce_rs_str_eq_ci(env, "e2m1") || ce_rs_str_eq_ci(env, "4")) {
+            cached = RING_RS_FP4;
+        } else {
+            cached = RING_RS_Q8;
+        }
+    }
+    return static_cast<RingRsFmt>(cached);
+}
+
+// Symmetric INT6 [-31..+31] biased by +31 into unsigned [0..62] (6 bits/val -> 4 vals in 24 low bits).
+__device__ __forceinline__ uint32_t pack_u6x4(float a, float b, float c, float d, float inv_s) {
+    const uint32_t u0 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(a * inv_s))) + 31);
+    const uint32_t u1 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(b * inv_s))) + 31);
+    const uint32_t u2 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(c * inv_s))) + 31);
+    const uint32_t u3 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(d * inv_s))) + 31);
+    return u0 | (u1 << 6) | (u2 << 12) | (u3 << 18);
+}
+
+// NVFP4 (E2M1 + UE4M3 block-16) helpers using SM120 native hardware `cvt.rn.satfinite.e2m1x2.f32`
+// and `cvt.rn.f16x2.e2m1x2` (`ds_f32x2_to_fp4x2` / `fp4x2_e2m1_to_float2` in `ds_common.cuh`).
+__device__ __forceinline__ uint8_t p2p_fp4_ue4m3_scale(float amax) {
+    if (!(amax > 0.0f)) return 0u;
+    uint8_t sc = ds_f32_to_fp8_e4m3(amax * (1.0f / 6.0f));
+    if (sc == 0u) sc = 1u;
+    return sc;
+}
+
+__device__ __forceinline__ uint32_t pack_fp4x8_e2m1(
+    float2 c0, float2 c1, float2 c2, float2 c3, float inv_s) {
+    const uint32_t b0 = static_cast<uint32_t>(ds_f32x2_to_fp4x2(c0.x * inv_s, c0.y * inv_s));
+    const uint32_t b1 = static_cast<uint32_t>(ds_f32x2_to_fp4x2(c1.x * inv_s, c1.y * inv_s));
+    const uint32_t b2 = static_cast<uint32_t>(ds_f32x2_to_fp4x2(c2.x * inv_s, c2.y * inv_s));
+    const uint32_t b3 = static_cast<uint32_t>(ds_f32x2_to_fp4x2(c3.x * inv_s, c3.y * inv_s));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void unpack_fp4x8_e2m1_scaled(
+    uint32_t p8,
+    float sc,
+    float2& a0,
+    float2& a1,
+    float2& a2,
+    float2& a3) {
+    const float2 d0 = fp4x2_e2m1_to_float2(static_cast<uint8_t>(p8 & 0xFFu));
+    const float2 d1 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> 8) & 0xFFu));
+    const float2 d2 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> 16) & 0xFFu));
+    const float2 d3 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> 24) & 0xFFu));
+    a0 = make_float2(d0.x * sc, d0.y * sc);
+    a1 = make_float2(d1.x * sc, d1.y * sc);
+    a2 = make_float2(d2.x * sc, d2.y * sc);
+    a3 = make_float2(d3.x * sc, d3.y * sc);
+}
+
+__device__ __forceinline__ void unpack_fp4x8_e2m1_fma(
+    uint32_t p8,
+    float sc,
+    float2& a0,
+    float2& a1,
+    float2& a2,
+    float2& a3) {
+    const float2 d0 = fp4x2_e2m1_to_float2(static_cast<uint8_t>(p8 & 0xFFu));
+    const float2 d1 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> 8) & 0xFFu));
+    const float2 d2 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> 16) & 0xFFu));
+    const float2 d3 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> 24) & 0xFFu));
+    a0.x = fmaf(d0.x, sc, a0.x); a0.y = fmaf(d0.y, sc, a0.y);
+    a1.x = fmaf(d1.x, sc, a1.x); a1.y = fmaf(d1.y, sc, a1.y);
+    a2.x = fmaf(d2.x, sc, a2.x); a2.y = fmaf(d2.y, sc, a2.y);
+    a3.x = fmaf(d3.x, sc, a3.x); a3.y = fmaf(d3.y, sc, a3.y);
+}
+
+// INT6 packet: 256 blocks x (24B packed u6 + 2B BF16 scale) = 6,144 B + 512 B = 6,656 B = 416 uint4 (-23.5% vs Q8).
+// Double-buffered SMEM = 2 * 6,656 B = 13.0 KiB (<= 18 KiB co-residency with W2_m128).
+static constexpr int INT6_PKT_BLKS    = 256;
+static constexpr int INT6_PKT_DATA_U4 = 384; // 256 * 24 B = 6,144 B = 384 uint4
+static constexpr int INT6_PKT_SC_U4   = 32;  // 256 *  2 B =   512 B =  32 uint4
+static constexpr int INT6_PKT_U4      = INT6_PKT_DATA_U4 + INT6_PKT_SC_U4; // 416 uint4 = 6,656 B
+
+// FP4 packet: 256 blocks x (16B E2M1 + 2B UE4M3 scales) = 4,096 B + 512 B = 4,608 B = 288 uint4 (-47.1% vs Q8).
+// Double-buffered SMEM = 2 * 4,608 B = 9.0 KiB (<= 18 KiB co-residency with W2_m128).
+static constexpr int FP4_PKT_BLKS    = 256;
+static constexpr int FP4_PKT_DATA_U4 = 256; // 256 * 16 B = 4,096 B = 256 uint4
+static constexpr int FP4_PKT_SC_U4   = 32;  // 256 *  2 B =   512 B =  32 uint4
+static constexpr int FP4_PKT_U4      = FP4_PKT_DATA_U4 + FP4_PKT_SC_U4; // 288 uint4 = 4,608 B
+
+template <bool ZERO_SRC_F32 = false, bool HAS_WORK = true>
+__global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    const uint16_t* __restrict__ local_shared_bf16,
+    uint16_t* __restrict__ local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int n_blks = gridDim.x;
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int pair = slane >> 1;
+    const int is_odd = slane & 1;
+    const int lane_w_off = pair * 3 + is_odd;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const int next = (rank + 1 == n_gpus) ? 0 : (rank + 1);
+    const int prev = (rank == 0) ? (n_gpus - 1) : (rank - 1);
+    const int row_n8 = hidden_dim >> 3;
+    const int col_off_n8 = col_off >> 3;
+    const int blks_per_row = col_len >> 5;
+
+    __shared__ uint32_t s_base_epoch;
+    __shared__ uint32_t s_bar_gen;
+    __shared__ uint4 s_pkt[2][INT6_PKT_U4]; // 13.0 KiB total
+    if (tid == 0) {
+        s_base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[6]);
+    }
+    __syncthreads();
+    uint32_t base_epoch = s_base_epoch;
+    uint32_t bar_gen = s_bar_gen;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    (void)work4;
+
+    const int total_steps = n_gpus - 1;
+    for (int s = 0; s < total_steps; ++s) {
+        const int send_owner = (rank - 1 - s + 2 * n_gpus) % n_gpus;
+        const int recv_owner = (rank - 2 - s + 2 * n_gpus) % n_gpus;
+        const int send_tok_off = tok_sl.offsets[send_owner];
+        const int send_blks = tok_sl.lens[send_owner] * blks_per_row;
+        const int recv_tok_off = tok_sl.offsets[recv_owner];
+        const int recv_blks = tok_sl.lens[recv_owner] * blks_per_row;
+
+        const uint32_t step_epoch = base_epoch + static_cast<uint32_t>(s + 1);
+        const uint32_t slot = step_epoch & 1u;
+
+        // 1. Pack & push contiguous 6,656 B (416 uint4) INT6 packets over PCIe 5.0 BAR1.
+        if (send_blks > 0) {
+            uint4* next_pkt4 = reinterpret_cast<uint4*>(args.peer_recv[next][slot]);
+            const int n_pkts = (send_blks + INT6_PKT_BLKS - 1) / INT6_PKT_BLKS;
+            const int p_start = (n_pkts * bid) / n_blks;
+            const int p_end   = (n_pkts * (bid + 1)) / n_blks;
+            if constexpr (!HAS_WORK) {
+                if (s > 0) {
+                    const uint4* src_pkt4 = reinterpret_cast<const uint4*>(args.peer_recv[rank][slot ^ 1u]);
+                    for (int p = p_start; p < p_end; ++p) {
+                        const size_t off = static_cast<size_t>(p) * INT6_PKT_U4;
+                        const uint4* sp = src_pkt4 + off;
+                        uint4* dp = next_pkt4 + off;
+                        dp[tid] = sp[tid];
+                        if (tid < 160) dp[256 + tid] = sp[256 + tid];
+                    }
+                }
+            }
+            if (HAS_WORK || s == 0) {
+                const bool add_f32 = (s == 0 && src_f32 != nullptr);
+                const int r_step = 64 / blks_per_row;
+                const int cb_step = 64 - r_step * blks_per_row;
+
+                for (int p = p_start; p < p_end; ++p) {
+                    const int cur_buf = (p - p_start) & 1;
+                    uint32_t* s_u32 = reinterpret_cast<uint32_t*>(s_pkt[cur_buf]);
+                    uint16_t* s_sc_bf16 = reinterpret_cast<uint16_t*>(s_pkt[cur_buf] + INT6_PKT_DATA_U4);
+                    const int b0 = p * INT6_PKT_BLKS;
+                    const int cnt = min(INT6_PKT_BLKS, send_blks - b0);
+                    int b_init = b0 + sw;
+                    int r_cur = b_init / blks_per_row;
+                    int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int lb = (sub << 6) + sw;
+                        if (lb < cnt) {
+                            int idx_u4 = (send_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+                            float2 c0, c1, c2, c3;
+                            if constexpr (HAS_WORK) {
+                                uint4 bv = work4[idx_u4];
+                                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+                                c0 = __bfloat1622float2(b2[0]);
+                                c1 = __bfloat1622float2(b2[1]);
+                                c2 = __bfloat1622float2(b2[2]);
+                                c3 = __bfloat1622float2(b2[3]);
+                            } else {
+                                c0 = make_float2(0.0f, 0.0f);
+                                c1 = make_float2(0.0f, 0.0f);
+                                c2 = make_float2(0.0f, 0.0f);
+                                c3 = make_float2(0.0f, 0.0f);
+                            }
+                            if (add_f32) {
+                                float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                float4 f0 = f4[idx_u4 * 2];
+                                float4 f1 = f4[idx_u4 * 2 + 1];
+                                if constexpr (ZERO_SRC_F32) {
+                                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    f4[idx_u4 * 2] = z4;
+                                    f4[idx_u4 * 2 + 1] = z4;
+                                }
+                                c0.x += f0.x; c0.y += f0.y; c1.x += f0.z; c1.y += f0.w;
+                                c2.x += f1.x; c2.y += f1.y; c3.x += f1.z; c3.y += f1.w;
+                            }
+                            float amax = fmaxf(
+                                fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
+                                fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c3.x), fabsf(c3.y))));
+                            unsigned mask = __activemask();
+                            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+                            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+
+                            float scale = (amax > 0.0f) ? (amax * (1.0f / 31.0f)) : 0.0f;
+                            uint16_t sc_bf = f32_to_bf16(scale);
+                            float sc_exact = bf16_to_f32(sc_bf);
+                            float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+
+                            const uint32_t p_lo = pack_u6x4(c0.x, c0.y, c1.x, c1.y, inv_s);
+                            const uint32_t p_hi = pack_u6x4(c2.x, c2.y, c3.x, c3.y, inv_s);
+                            const uint32_t partner_lo = __shfl_xor_sync(mask, p_lo, 1);
+
+                            const int w_base = lb * 6 + pair * 3;
+                            if (!is_odd) {
+                                s_u32[w_base + 0] = p_lo | (p_hi << 24);
+                                s_u32[w_base + 1] = (p_hi >> 8) | (partner_lo << 16);
+                            } else {
+                                s_u32[w_base + 2] = (p_lo >> 16) | (p_hi << 8);
+                            }
+                            if (slane == 0) s_sc_bf16[lb] = sc_bf;
+
+                            r_cur += r_step;
+                            cb_cur += cb_step;
+                            if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                        }
+                    }
+                    __syncthreads();
+                    uint4* dst_p = next_pkt4 + static_cast<size_t>(p) * INT6_PKT_U4;
+                    dst_p[tid] = s_pkt[cur_buf][tid];
+                    if (tid < 160) dst_p[256 + tid] = s_pkt[cur_buf][256 + tid];
+                }
+            }
+        }
+
+        // 2. System fence -> signal `next` -> wait for `prev`.
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            uint32_t next_gen = bar_gen + 1u;
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+            if (done == static_cast<uint32_t>(n_blks)) {
+                args.my_ctrl[5] = 0u;
+                if constexpr (!HAS_WORK) {
+                    if (s > 0) {
+                        st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch - 1u);
+                    }
+                }
+                st_release_sys_u32(&args.peer_flags[next][DS_MAX_GPUS], step_epoch);
+                while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS]) < step_epoch) {}
+                st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+            } else {
+                while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+            }
+            bar_gen = next_gen;
+        }
+        __syncthreads();
+
+        // 3. Dequantize INT6 + FP32 accumulate + BF16 store (or in-place INT6 re-pack when !HAS_WORK).
+        if (recv_blks > 0) {
+            uint4* recv_pkt4_mut = reinterpret_cast<uint4*>(args.peer_recv[rank][slot]);
+            const bool is_final_step = (s + 1 == total_steps);
+            const int n_pkts = (recv_blks + INT6_PKT_BLKS - 1) / INT6_PKT_BLKS;
+            const int p_start = (n_pkts * bid) / n_blks;
+            const int p_end   = (n_pkts * (bid + 1)) / n_blks;
+            const int r_step = 64 / blks_per_row;
+            const int cb_step = 64 - r_step * blks_per_row;
+
+            if constexpr (!HAS_WORK) {
+                if (!is_final_step) {
+                    for (int p = p_start; p < p_end; ++p) {
+                        const int cur_buf = (p - p_start) & 1;
+                        uint32_t* s_u32 = reinterpret_cast<uint32_t*>(s_pkt[cur_buf]);
+                        uint16_t* s_sc_bf16 = reinterpret_cast<uint16_t*>(s_pkt[cur_buf] + INT6_PKT_DATA_U4);
+                        uint4* pkt = recv_pkt4_mut + static_cast<size_t>(p) * INT6_PKT_U4;
+                        const uint32_t* pkt_u32 = reinterpret_cast<const uint32_t*>(pkt);
+                        const uint16_t* pkt_sc = reinterpret_cast<const uint16_t*>(pkt + INT6_PKT_DATA_U4);
+                        const int b0 = p * INT6_PKT_BLKS;
+                        const int cnt = min(INT6_PKT_BLKS, recv_blks - b0);
+                        int b_init = b0 + sw;
+                        int r_cur = b_init / blks_per_row;
+                        int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const int lb = (sub << 6) + sw;
+                            if (lb < cnt) {
+                                int src_u4 = (recv_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+
+                                const int w_idx = lb * 6 + lane_w_off;
+                                const uint32_t x0 = pkt_u32[w_idx];
+                                const uint32_t x1 = pkt_u32[w_idx + 1];
+                                const float sc = bf16_to_f32(pkt_sc[lb]);
+                                const uint32_t u_lo = is_odd ? __funnelshift_r(x0, x1, 16) : x0;
+                                const uint32_t u_hi = is_odd ? (x1 >> 8) : __funnelshift_r(x0, x1, 24);
+
+                                float2 a0 = make_float2(
+                                    static_cast<float>(static_cast<int>(u_lo & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_lo >> 6) & 0x3Fu) - 31) * sc);
+                                float2 a1 = make_float2(
+                                    static_cast<float>(static_cast<int>((u_lo >> 12) & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_lo >> 18) & 0x3Fu) - 31) * sc);
+                                float2 a2 = make_float2(
+                                    static_cast<float>(static_cast<int>(u_hi & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_hi >> 6) & 0x3Fu) - 31) * sc);
+                                float2 a3 = make_float2(
+                                    static_cast<float>(static_cast<int>((u_hi >> 12) & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_hi >> 18) & 0x3Fu) - 31) * sc);
+                                if (src_f32 != nullptr) {
+                                    float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                    float4 f0 = f4[src_u4 * 2];
+                                    float4 f1 = f4[src_u4 * 2 + 1];
+                                    if constexpr (ZERO_SRC_F32) {
+                                        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                        f4[src_u4 * 2] = z4;
+                                        f4[src_u4 * 2 + 1] = z4;
+                                    }
+                                    a0.x += f0.x; a0.y += f0.y; a1.x += f0.z; a1.y += f0.w;
+                                    a2.x += f1.x; a2.y += f1.y; a3.x += f1.z; a3.y += f1.w;
+                                }
+                                float amax = fmaxf(
+                                    fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a1.x), fabsf(a1.y))),
+                                    fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a3.x), fabsf(a3.y))));
+                                unsigned mask = __activemask();
+                                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+                                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+
+                                float scale = (amax > 0.0f) ? (amax * (1.0f / 31.0f)) : 0.0f;
+                                uint16_t sc_bf = f32_to_bf16(scale);
+                                float sc_exact = bf16_to_f32(sc_bf);
+                                float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+
+                                const uint32_t out_lo = pack_u6x4(a0.x, a0.y, a1.x, a1.y, inv_s);
+                                const uint32_t out_hi = pack_u6x4(a2.x, a2.y, a3.x, a3.y, inv_s);
+                                const uint32_t partner_lo = __shfl_xor_sync(mask, out_lo, 1);
+
+                                const int w_base = lb * 6 + pair * 3;
+                                if (!is_odd) {
+                                    s_u32[w_base + 0] = out_lo | (out_hi << 24);
+                                    s_u32[w_base + 1] = (out_hi >> 8) | (partner_lo << 16);
+                                } else {
+                                    s_u32[w_base + 2] = (out_lo >> 16) | (out_hi << 8);
+                                }
+                                if (slane == 0) s_sc_bf16[lb] = sc_bf;
+
+                                r_cur += r_step;
+                                cb_cur += cb_step;
+                                if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                            }
+                        }
+                        __syncthreads();
+                        pkt[tid] = s_pkt[cur_buf][tid];
+                        if (tid < 160) pkt[256 + tid] = s_pkt[cur_buf][256 + tid];
+                    }
+                }
+            }
+            if (HAS_WORK || is_final_step) {
+                uint4* out4;
+                int dst_tok_base;
+                if constexpr (HAS_WORK) {
+                    out4 = (is_final_step && local_dst != nullptr)
+                        ? reinterpret_cast<uint4*>(local_dst)
+                        : work4;
+                    dst_tok_base = (is_final_step && local_dst != nullptr) ? 0 : recv_tok_off;
+                } else {
+                    out4 = reinterpret_cast<uint4*>(local_dst);
+                    dst_tok_base = 0;
+                }
+
+                for (int p = p_start; p < p_end; ++p) {
+                    const uint4* pkt = recv_pkt4_mut + static_cast<size_t>(p) * INT6_PKT_U4;
+                    const uint32_t* pkt_u32 = reinterpret_cast<const uint32_t*>(pkt);
+                    const uint16_t* pkt_sc = reinterpret_cast<const uint16_t*>(pkt + INT6_PKT_DATA_U4);
+                    const int b0 = p * INT6_PKT_BLKS;
+                    const int cnt = min(INT6_PKT_BLKS, recv_blks - b0);
+                    int b_init = b0 + sw;
+                    int r_cur = b_init / blks_per_row;
+                    int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int lb = (sub << 6) + sw;
+                        if (lb < cnt) {
+                            int src_u4 = (recv_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+                            int dst_u4 = (dst_tok_base + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+
+                            const int w_idx = lb * 6 + lane_w_off;
+                            const uint32_t x0 = pkt_u32[w_idx];
+                            const uint32_t x1 = pkt_u32[w_idx + 1];
+                            const float sc = bf16_to_f32(pkt_sc[lb]);
+                            const uint32_t u_lo = is_odd ? __funnelshift_r(x0, x1, 16) : x0;
+                            const uint32_t u_hi = is_odd ? (x1 >> 8) : __funnelshift_r(x0, x1, 24);
+
+                            float2 a0, a1, a2, a3;
+                            if constexpr (HAS_WORK) {
+                                uint4 lv = work4[src_u4];
+                                const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+                                a0 = __bfloat1622float2(l2[0]);
+                                a1 = __bfloat1622float2(l2[1]);
+                                a2 = __bfloat1622float2(l2[2]);
+                                a3 = __bfloat1622float2(l2[3]);
+                                a0.x = fmaf(static_cast<float>(static_cast<int>(u_lo & 0x3Fu) - 31), sc, a0.x);
+                                a0.y = fmaf(static_cast<float>(static_cast<int>((u_lo >> 6) & 0x3Fu) - 31), sc, a0.y);
+                                a1.x = fmaf(static_cast<float>(static_cast<int>((u_lo >> 12) & 0x3Fu) - 31), sc, a1.x);
+                                a1.y = fmaf(static_cast<float>(static_cast<int>((u_lo >> 18) & 0x3Fu) - 31), sc, a1.y);
+                                a2.x = fmaf(static_cast<float>(static_cast<int>(u_hi & 0x3Fu) - 31), sc, a2.x);
+                                a2.y = fmaf(static_cast<float>(static_cast<int>((u_hi >> 6) & 0x3Fu) - 31), sc, a2.y);
+                                a3.x = fmaf(static_cast<float>(static_cast<int>((u_hi >> 12) & 0x3Fu) - 31), sc, a3.x);
+                                a3.y = fmaf(static_cast<float>(static_cast<int>((u_hi >> 18) & 0x3Fu) - 31), sc, a3.y);
+                            } else {
+                                a0 = make_float2(
+                                    static_cast<float>(static_cast<int>(u_lo & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_lo >> 6) & 0x3Fu) - 31) * sc);
+                                a1 = make_float2(
+                                    static_cast<float>(static_cast<int>((u_lo >> 12) & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_lo >> 18) & 0x3Fu) - 31) * sc);
+                                a2 = make_float2(
+                                    static_cast<float>(static_cast<int>(u_hi & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_hi >> 6) & 0x3Fu) - 31) * sc);
+                                a3 = make_float2(
+                                    static_cast<float>(static_cast<int>((u_hi >> 12) & 0x3Fu) - 31) * sc,
+                                    static_cast<float>(static_cast<int>((u_hi >> 18) & 0x3Fu) - 31) * sc);
+                            }
+                            if (src_f32 != nullptr) {
+                                float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                float4 f0 = f4[src_u4 * 2];
+                                float4 f1 = f4[src_u4 * 2 + 1];
+                                if constexpr (ZERO_SRC_F32) {
+                                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    f4[src_u4 * 2] = z4;
+                                    f4[src_u4 * 2 + 1] = z4;
+                                }
+                                a0.x += f0.x; a0.y += f0.y; a1.x += f0.z; a1.y += f0.w;
+                                a2.x += f1.x; a2.y += f1.y; a3.x += f1.z; a3.y += f1.w;
+                            }
+                            if (is_final_step && local_shared_bf16 != nullptr) {
+                                const size_t sh_u4 = static_cast<size_t>(r_cur) * row_n8
+                                    + col_off_n8 + (cb_cur << 2) + slane;
+                                p2p_add_bf16_u4_to_f32x8(
+                                    reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                                    a0, a1, a2, a3);
+                            }
+                            __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+                            __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+                            __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+                            __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+                            out4[dst_u4] = make_uint4(
+                                *reinterpret_cast<const uint32_t*>(&o0),
+                                *reinterpret_cast<const uint32_t*>(&o1),
+                                *reinterpret_cast<const uint32_t*>(&o2),
+                                *reinterpret_cast<const uint32_t*>(&o3));
+
+                            r_cur += r_step;
+                            cb_cur += cb_step;
+                            if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Barrier + ACK `prev` that slot is free.
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            uint32_t next_gen = bar_gen + 1u;
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+            if (done == static_cast<uint32_t>(n_blks)) {
+                args.my_ctrl[5] = 0u;
+                if constexpr (HAS_WORK) {
+                    st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+                    if (s + 1 < total_steps) {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) + 2u < step_epoch + 1u) {}
+                    } else {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch) {}
+                        st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+                    }
+                } else {
+                    if (s + 1 == total_steps) {
+                        st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch) {}
+                        st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+                    } else if (s > 0) {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch - 1u) {}
+                    }
+                }
+                st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+            } else {
+                while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+            }
+            bar_gen = next_gen;
+        }
+        __syncthreads();
+    }
+}
+
+template <bool ZERO_SRC_F32 = false, bool HAS_WORK = true>
+__global__ void __launch_bounds__(256, 2) p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    const uint16_t* __restrict__ local_shared_bf16,
+    uint16_t* __restrict__ local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int n_blks = gridDim.x;
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int sub16 = slane >> 1;      // 0 for lanes 0..1 (elems 0..15), 1 for lanes 2..3 (elems 16..31)
+    const int is_sub_lead = (slane & 1) == 0;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const int next = (rank + 1 == n_gpus) ? 0 : (rank + 1);
+    const int prev = (rank == 0) ? (n_gpus - 1) : (rank - 1);
+    const int row_n8 = hidden_dim >> 3;
+    const int col_off_n8 = col_off >> 3;
+    const int blks_per_row = col_len >> 5;
+
+    __shared__ uint32_t s_base_epoch;
+    __shared__ uint32_t s_bar_gen;
+    __shared__ uint4 s_pkt[2][FP4_PKT_U4]; // 9.0 KiB total
+    if (tid == 0) {
+        s_base_epoch = ld_acquire_gpu_u32(&args.my_ctrl[4]);
+        s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[6]);
+    }
+    __syncthreads();
+    uint32_t base_epoch = s_base_epoch;
+    uint32_t bar_gen = s_bar_gen;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    (void)work4;
+
+    const int total_steps = n_gpus - 1;
+    for (int s = 0; s < total_steps; ++s) {
+        const int send_owner = (rank - 1 - s + 2 * n_gpus) % n_gpus;
+        const int recv_owner = (rank - 2 - s + 2 * n_gpus) % n_gpus;
+        const int send_tok_off = tok_sl.offsets[send_owner];
+        const int send_blks = tok_sl.lens[send_owner] * blks_per_row;
+        const int recv_tok_off = tok_sl.offsets[recv_owner];
+        const int recv_blks = tok_sl.lens[recv_owner] * blks_per_row;
+
+        const uint32_t step_epoch = base_epoch + static_cast<uint32_t>(s + 1);
+        const uint32_t slot = step_epoch & 1u;
+
+        // 1. Pack & push contiguous 4,608 B (288 uint4) NVFP4 packets over PCIe 5.0 BAR1 (-47.1% vs Q8).
+        if (send_blks > 0) {
+            uint4* next_pkt4 = reinterpret_cast<uint4*>(args.peer_recv[next][slot]);
+            const int n_pkts = (send_blks + FP4_PKT_BLKS - 1) / FP4_PKT_BLKS;
+            const int p_start = (n_pkts * bid) / n_blks;
+            const int p_end   = (n_pkts * (bid + 1)) / n_blks;
+            if constexpr (!HAS_WORK) {
+                if (s > 0) {
+                    const uint4* src_pkt4 = reinterpret_cast<const uint4*>(args.peer_recv[rank][slot ^ 1u]);
+                    for (int p = p_start; p < p_end; ++p) {
+                        const size_t off = static_cast<size_t>(p) * FP4_PKT_U4;
+                        const uint4* sp = src_pkt4 + off;
+                        uint4* dp = next_pkt4 + off;
+                        dp[tid] = sp[tid];
+                        if (tid < 32) dp[256 + tid] = sp[256 + tid];
+                    }
+                }
+            }
+            if (HAS_WORK || s == 0) {
+                const bool add_f32 = (s == 0 && src_f32 != nullptr);
+                const int r_step = 64 / blks_per_row;
+                const int cb_step = 64 - r_step * blks_per_row;
+
+                for (int p = p_start; p < p_end; ++p) {
+                    const int cur_buf = (p - p_start) & 1;
+                    uint32_t* s_u32 = reinterpret_cast<uint32_t*>(s_pkt[cur_buf]);
+                    uint8_t* s_sc_u8 = reinterpret_cast<uint8_t*>(s_pkt[cur_buf] + FP4_PKT_DATA_U4);
+                    const int b0 = p * FP4_PKT_BLKS;
+                    const int cnt = min(FP4_PKT_BLKS, send_blks - b0);
+                    int b_init = b0 + sw;
+                    int r_cur = b_init / blks_per_row;
+                    int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int lb = (sub << 6) + sw;
+                        if (lb < cnt) {
+                            int idx_u4 = (send_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+                            float2 c0, c1, c2, c3;
+                            if constexpr (HAS_WORK) {
+                                uint4 bv = work4[idx_u4];
+                                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+                                c0 = __bfloat1622float2(b2[0]);
+                                c1 = __bfloat1622float2(b2[1]);
+                                c2 = __bfloat1622float2(b2[2]);
+                                c3 = __bfloat1622float2(b2[3]);
+                            } else {
+                                c0 = make_float2(0.0f, 0.0f);
+                                c1 = make_float2(0.0f, 0.0f);
+                                c2 = make_float2(0.0f, 0.0f);
+                                c3 = make_float2(0.0f, 0.0f);
+                            }
+                            if (add_f32) {
+                                float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                float4 f0 = f4[idx_u4 * 2];
+                                float4 f1 = f4[idx_u4 * 2 + 1];
+                                if constexpr (ZERO_SRC_F32) {
+                                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    f4[idx_u4 * 2] = z4;
+                                    f4[idx_u4 * 2 + 1] = z4;
+                                }
+                                c0.x += f0.x; c0.y += f0.y; c1.x += f0.z; c1.y += f0.w;
+                                c2.x += f1.x; c2.y += f1.y; c3.x += f1.z; c3.y += f1.w;
+                            }
+                            float amax = fmaxf(
+                                fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
+                                fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c3.x), fabsf(c3.y))));
+                            unsigned mask = __activemask();
+                            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+
+                            const uint8_t sc_u8 = p2p_fp4_ue4m3_scale(amax);
+                            const float sc_exact = ds_fp8_e4m3_to_f32(sc_u8);
+                            const float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+
+                            s_u32[(lb << 2) + slane] = pack_fp4x8_e2m1(c0, c1, c2, c3, inv_s);
+                            if (is_sub_lead) s_sc_u8[(lb << 1) + sub16] = sc_u8;
+
+                            r_cur += r_step;
+                            cb_cur += cb_step;
+                            if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                        }
+                    }
+                    __syncthreads();
+                    uint4* dst_p = next_pkt4 + static_cast<size_t>(p) * FP4_PKT_U4;
+                    dst_p[tid] = s_pkt[cur_buf][tid];
+                    if (tid < 32) dst_p[256 + tid] = s_pkt[cur_buf][256 + tid];
+                }
+            }
+        }
+
+        // 2. System fence -> signal `next` -> wait for `prev`.
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            uint32_t next_gen = bar_gen + 1u;
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+            if (done == static_cast<uint32_t>(n_blks)) {
+                args.my_ctrl[5] = 0u;
+                if constexpr (!HAS_WORK) {
+                    if (s > 0) {
+                        st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch - 1u);
+                    }
+                }
+                st_release_sys_u32(&args.peer_flags[next][DS_MAX_GPUS], step_epoch);
+                while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS]) < step_epoch) {}
+                st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+            } else {
+                while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+            }
+            bar_gen = next_gen;
+        }
+        __syncthreads();
+
+        // 3. Dequantize NVFP4 + FP32 accumulate + BF16 store (or in-place NVFP4 re-pack when !HAS_WORK).
+        if (recv_blks > 0) {
+            uint4* recv_pkt4_mut = reinterpret_cast<uint4*>(args.peer_recv[rank][slot]);
+            const bool is_final_step = (s + 1 == total_steps);
+            const int n_pkts = (recv_blks + FP4_PKT_BLKS - 1) / FP4_PKT_BLKS;
+            const int p_start = (n_pkts * bid) / n_blks;
+            const int p_end   = (n_pkts * (bid + 1)) / n_blks;
+            const int r_step = 64 / blks_per_row;
+            const int cb_step = 64 - r_step * blks_per_row;
+
+            if constexpr (!HAS_WORK) {
+                if (!is_final_step) {
+                    for (int p = p_start; p < p_end; ++p) {
+                        const int cur_buf = (p - p_start) & 1;
+                        uint32_t* s_u32 = reinterpret_cast<uint32_t*>(s_pkt[cur_buf]);
+                        uint8_t* s_sc_u8 = reinterpret_cast<uint8_t*>(s_pkt[cur_buf] + FP4_PKT_DATA_U4);
+                        uint4* pkt = recv_pkt4_mut + static_cast<size_t>(p) * FP4_PKT_U4;
+                        const uint32_t* pkt_u32 = reinterpret_cast<const uint32_t*>(pkt);
+                        const uint8_t* pkt_sc = reinterpret_cast<const uint8_t*>(pkt + FP4_PKT_DATA_U4);
+                        const int b0 = p * FP4_PKT_BLKS;
+                        const int cnt = min(FP4_PKT_BLKS, recv_blks - b0);
+                        int b_init = b0 + sw;
+                        int r_cur = b_init / blks_per_row;
+                        int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const int lb = (sub << 6) + sw;
+                            if (lb < cnt) {
+                                int src_u4 = (recv_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+
+                                const uint32_t p8 = pkt_u32[(lb << 2) + slane];
+                                const float sc = ds_fp8_e4m3_to_f32(pkt_sc[(lb << 1) + sub16]);
+                                float2 a0, a1, a2, a3;
+                                unpack_fp4x8_e2m1_scaled(p8, sc, a0, a1, a2, a3);
+
+                                if (src_f32 != nullptr) {
+                                    float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                    float4 f0 = f4[src_u4 * 2];
+                                    float4 f1 = f4[src_u4 * 2 + 1];
+                                    if constexpr (ZERO_SRC_F32) {
+                                        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                        f4[src_u4 * 2] = z4;
+                                        f4[src_u4 * 2 + 1] = z4;
+                                    }
+                                    a0.x += f0.x; a0.y += f0.y; a1.x += f0.z; a1.y += f0.w;
+                                    a2.x += f1.x; a2.y += f1.y; a3.x += f1.z; a3.y += f1.w;
+                                }
+                                float amax = fmaxf(
+                                    fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a1.x), fabsf(a1.y))),
+                                    fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a3.x), fabsf(a3.y))));
+                                unsigned mask = __activemask();
+                                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+
+                                const uint8_t sc_u8 = p2p_fp4_ue4m3_scale(amax);
+                                const float sc_exact = ds_fp8_e4m3_to_f32(sc_u8);
+                                const float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+
+                                s_u32[(lb << 2) + slane] = pack_fp4x8_e2m1(a0, a1, a2, a3, inv_s);
+                                if (is_sub_lead) s_sc_u8[(lb << 1) + sub16] = sc_u8;
+
+                                r_cur += r_step;
+                                cb_cur += cb_step;
+                                if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                            }
+                        }
+                        __syncthreads();
+                        pkt[tid] = s_pkt[cur_buf][tid];
+                        if (tid < 32) pkt[256 + tid] = s_pkt[cur_buf][256 + tid];
+                    }
+                }
+            }
+            if (HAS_WORK || is_final_step) {
+                uint4* out4;
+                int dst_tok_base;
+                if constexpr (HAS_WORK) {
+                    out4 = (is_final_step && local_dst != nullptr)
+                        ? reinterpret_cast<uint4*>(local_dst)
+                        : work4;
+                    dst_tok_base = (is_final_step && local_dst != nullptr) ? 0 : recv_tok_off;
+                } else {
+                    out4 = reinterpret_cast<uint4*>(local_dst);
+                    dst_tok_base = 0;
+                }
+
+                for (int p = p_start; p < p_end; ++p) {
+                    const uint4* pkt = recv_pkt4_mut + static_cast<size_t>(p) * FP4_PKT_U4;
+                    const uint32_t* pkt_u32 = reinterpret_cast<const uint32_t*>(pkt);
+                    const uint8_t* pkt_sc = reinterpret_cast<const uint8_t*>(pkt + FP4_PKT_DATA_U4);
+                    const int b0 = p * FP4_PKT_BLKS;
+                    const int cnt = min(FP4_PKT_BLKS, recv_blks - b0);
+                    int b_init = b0 + sw;
+                    int r_cur = b_init / blks_per_row;
+                    int cb_cur = b_init - r_cur * blks_per_row;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const int lb = (sub << 6) + sw;
+                        if (lb < cnt) {
+                            int src_u4 = (recv_tok_off + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+                            int dst_u4 = (dst_tok_base + r_cur) * row_n8 + col_off_n8 + (cb_cur << 2) + slane;
+
+                            const uint32_t p8 = pkt_u32[(lb << 2) + slane];
+                            const float sc = ds_fp8_e4m3_to_f32(pkt_sc[(lb << 1) + sub16]);
+
+                            float2 a0, a1, a2, a3;
+                            if constexpr (HAS_WORK) {
+                                uint4 lv = work4[src_u4];
+                                const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+                                a0 = __bfloat1622float2(l2[0]);
+                                a1 = __bfloat1622float2(l2[1]);
+                                a2 = __bfloat1622float2(l2[2]);
+                                a3 = __bfloat1622float2(l2[3]);
+                                unpack_fp4x8_e2m1_fma(p8, sc, a0, a1, a2, a3);
+                            } else {
+                                unpack_fp4x8_e2m1_scaled(p8, sc, a0, a1, a2, a3);
+                            }
+                            if (src_f32 != nullptr) {
+                                float4* f4 = reinterpret_cast<float4*>(src_f32);
+                                float4 f0 = f4[src_u4 * 2];
+                                float4 f1 = f4[src_u4 * 2 + 1];
+                                if constexpr (ZERO_SRC_F32) {
+                                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    f4[src_u4 * 2] = z4;
+                                    f4[src_u4 * 2 + 1] = z4;
+                                }
+                                a0.x += f0.x; a0.y += f0.y; a1.x += f0.z; a1.y += f0.w;
+                                a2.x += f1.x; a2.y += f1.y; a3.x += f1.z; a3.y += f1.w;
+                            }
+                            if (is_final_step && local_shared_bf16 != nullptr) {
+                                const size_t sh_u4 = static_cast<size_t>(r_cur) * row_n8
+                                    + col_off_n8 + (cb_cur << 2) + slane;
+                                p2p_add_bf16_u4_to_f32x8(
+                                    reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                                    a0, a1, a2, a3);
+                            }
+                            __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+                            __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+                            __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+                            __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+                            out4[dst_u4] = make_uint4(
+                                *reinterpret_cast<const uint32_t*>(&o0),
+                                *reinterpret_cast<const uint32_t*>(&o1),
+                                *reinterpret_cast<const uint32_t*>(&o2),
+                                *reinterpret_cast<const uint32_t*>(&o3));
+
+                            r_cur += r_step;
+                            cb_cur += cb_step;
+                            if (cb_cur >= blks_per_row) { cb_cur -= blks_per_row; ++r_cur; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Barrier + ACK `prev` that slot is free.
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            uint32_t next_gen = bar_gen + 1u;
+            uint32_t done = atom_add_acq_rel_gpu_u32(&args.my_ctrl[5], 1u) + 1u;
+            if (done == static_cast<uint32_t>(n_blks)) {
+                args.my_ctrl[5] = 0u;
+                if constexpr (HAS_WORK) {
+                    st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+                    if (s + 1 < total_steps) {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) + 2u < step_epoch + 1u) {}
+                    } else {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch) {}
+                        st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+                    }
+                } else {
+                    if (s + 1 == total_steps) {
+                        st_release_sys_u32(&args.peer_flags[prev][DS_MAX_GPUS + 1], step_epoch);
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch) {}
+                        st_release_gpu_u32(&args.my_ctrl[4], step_epoch);
+                    } else if (s > 0) {
+                        while (ld_acquire_sys_u32(&args.peer_flags[rank][DS_MAX_GPUS + 1]) < step_epoch - 1u) {}
+                    }
+                }
+                st_release_gpu_u32(&args.my_ctrl[6], next_gen);
+            } else {
+                while (ld_acquire_gpu_u32(&args.my_ctrl[6]) < next_gen) {}
+            }
+            bar_gen = next_gen;
+        }
+        __syncthreads();
+    }
+}
+
+// =============================================================================
+// Wave 61B / 65A: Low-CTA Pipelined 1-Hop Copy-Engine Reduce-Scatter (`CE-RS`: BF16 / Q8 / INT6 / FP4)
+// =============================================================================
+// Offloads PCIe 5.0 P2P transfers to hardware Copy Engines (~50 GB/s full-duplex, 0 SMs, ~5W)
+// using 1-hop staggered permutation DMA over existing `recv_buf[r][0..1]` (zero extra VRAM!).
+// Pack/accum kernels are strictly capped to `SAGE_CE_RS_CTAS` (default 24 <= 12.8% of 188 SMs)
+// so concurrent `W2` GEMMs retain >= 87.2% of SMs while pack/accum keeps Copy Engines fed.
+//
+// `SAGE_CE_RS` modes:
+//   0 / unset / false : OFF (default; keeps existing SM Ring RS unchanged until benchmarked)
+//   1 / bf16          : Low-CTA 1-hop BF16 CE-RS (10,240 B/tok, bit-exact)
+//   2 / q8 / int8     : Low-CTA 1-hop Block-32 Q8 CE-RS (34 B/32 elems = 5,440 B/tok, 1.88x vs BF16, 1x quant)
+//   3 / int6 / q6     : Low-CTA 1-hop Block-32 INT6 CE-RS (26 B/32 elems = 4,160 B/tok, -23.5% vs Q8, 2.46x vs BF16)
+//   4 / fp4 / nvfp4   : Low-CTA 1-hop NVFP4 CE-RS (18 B/32 elems = 2,880 B/tok, -47.1% vs Q8, 3.56x vs BF16)
+//   auto              : Low-CTA 1-hop Block-32 Q8 CE-RS for cur_tok >= 512
+enum CeRsMode : int {
+    CE_RS_OFF  = 0,
+    CE_RS_BF16 = 1,
+    CE_RS_Q8   = 2,
+    CE_RS_INT6 = 3,
+    CE_RS_FP4  = 4,
+};
+
 static inline CeRsMode ce_reducescatter_mode(int cur_tok) {
-    static int cached = -1; // 0=off, 1=bf16, 2=q8, 3=int6, 4=auto(q8@>=512)
+    if (g_ce_rs_override >= 0) {
+        if (g_ce_rs_override == CE_RS_OFF) return CE_RS_OFF;
+        if (cur_tok < 64) return CE_RS_OFF;
+        return static_cast<CeRsMode>(g_ce_rs_override);
+    }
+    static int cached = -1; // 0=off, 1=bf16, 2=q8, 3=int6, 4=fp4, 5=auto(q8@>=512)
     if (cached < 0) {
         const char* env = getenv("SAGE_CE_RS");
         if (!env || env[0] == '\0' || ce_rs_str_eq_ci(env, "0") ||
@@ -6086,14 +7023,17 @@ static inline CeRsMode ce_reducescatter_mode(int cur_tok) {
         } else if (ce_rs_str_eq_ci(env, "3") || ce_rs_str_eq_ci(env, "int6") ||
                    ce_rs_str_eq_ci(env, "q6")) {
             cached = 3;
-        } else if (ce_rs_str_eq_ci(env, "auto")) {
+        } else if (ce_rs_str_eq_ci(env, "4") || ce_rs_str_eq_ci(env, "fp4") ||
+                   ce_rs_str_eq_ci(env, "nvfp4") || ce_rs_str_eq_ci(env, "e2m1")) {
             cached = 4;
+        } else if (ce_rs_str_eq_ci(env, "auto")) {
+            cached = 5;
         } else {
             cached = 0;
         }
     }
     if (cached == 0) return CE_RS_OFF;
-    if (cached == 4) return (cur_tok >= 512) ? CE_RS_Q8 : CE_RS_OFF;
+    if (cached == 5) return (cur_tok >= 512) ? CE_RS_Q8 : CE_RS_OFF;
     if (cur_tok < 64) return CE_RS_OFF;
     return static_cast<CeRsMode>(cached);
 }
@@ -6101,14 +7041,14 @@ static inline CeRsMode ce_reducescatter_mode(int cur_tok) {
 static inline int ce_rs_max_ctas() {
     static int cached = -1;
     if (cached < 0) {
-        int v = 12;
+        int v = 24;
         if (const char* env = getenv("SAGE_CE_RS_CTAS")) {
             if (env[0] != '\0') {
                 v = atoi(env);
             }
         }
         if (v < 1) v = 1;
-        if (v > 32) v = 32;
+        if (v > 64) v = 64;
         cached = v;
     }
     return cached;
@@ -6155,22 +7095,21 @@ static inline size_t p2p_ce_rs_int6_peer_bytes(int n_tok_p, int col_len) {
     return (raw_bytes + 15ULL) & ~15ULL;                         // 16B aligned for optimal DMA bursts
 }
 
+static inline size_t p2p_ce_rs_fp4_peer_bytes(int n_tok_p, int col_len) {
+    if (n_tok_p <= 0 || col_len <= 0) return 0ULL;
+    const size_t n_blks = static_cast<size_t>(n_tok_p) * static_cast<size_t>(col_len >> 5);
+    const size_t raw_bytes = n_blks * 18ULL; // 16B E2M1 data slab + 2B UE4M3 scale slab
+    return (raw_bytes + 15ULL) & ~15ULL;     // 16B aligned for optimal DMA bursts
+}
+
 static inline size_t p2p_ce_rs_peer_bytes(CeRsMode mode, int n_tok_p, int col_len) {
     switch (mode) {
         case CE_RS_BF16: return p2p_ce_rs_bf16_peer_bytes(n_tok_p, col_len);
         case CE_RS_Q8:   return p2p_ce_rs_q8_peer_bytes(n_tok_p, col_len);
         case CE_RS_INT6: return p2p_ce_rs_int6_peer_bytes(n_tok_p, col_len);
+        case CE_RS_FP4:  return p2p_ce_rs_fp4_peer_bytes(n_tok_p, col_len);
         default:         return 0ULL;
     }
-}
-
-// Symmetric INT6 [-31..+31] biased by +31 into unsigned [0..62] (6 bits/val -> 4 vals in 24 low bits).
-__device__ __forceinline__ uint32_t pack_u6x4(float a, float b, float c, float d, float inv_s) {
-    const uint32_t u0 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(a * inv_s))) + 31);
-    const uint32_t u1 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(b * inv_s))) + 31);
-    const uint32_t u2 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(c * inv_s))) + 31);
-    const uint32_t u3 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(d * inv_s))) + 31);
-    return u0 | (u1 << 6) | (u2 << 12) | (u3 << 18);
 }
 
 // Quiesce any preceding Ring collective before Step 2 DMA writes into recv_buf[peer][0]
@@ -6374,6 +7313,7 @@ __global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_bf16_kernel(
 
 __global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_bf16_kernel(
     uint16_t* __restrict__ out_bf16,
+    const uint16_t* __restrict__ local_shared_bf16,
     int dst_tok_base,
     int n_my_toks,
     int hidden_dim,
@@ -6421,6 +7361,13 @@ __global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_bf16_kernel(
             a1.x += d1.x; a1.y += d1.y;
             a2.x += d2.x; a2.y += d2.y;
             a3.x += d3.x; a3.y += d3.y;
+        }
+        if (local_shared_bf16 != nullptr) {
+            const size_t sh_u4 = static_cast<size_t>(r) * row_n8
+                + col_off_n8 + static_cast<size_t>(c);
+            p2p_add_bf16_u4_to_f32x8(
+                reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                a0, a1, a2, a3);
         }
 
         __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
@@ -6541,6 +7488,7 @@ __global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_kernel(
 
 __global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_kernel(
     uint16_t* __restrict__ out_bf16,
+    const uint16_t* __restrict__ local_shared_bf16,
     int dst_tok_base,
     int n_my_toks,
     int hidden_dim,
@@ -6594,6 +7542,13 @@ __global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_kernel(
             a2.y += static_cast<float>(static_cast<int8_t>((q2.y >> 8) & 0xFFu)) * sc;
             a3.x += static_cast<float>(static_cast<int8_t>((q2.y >> 16) & 0xFFu)) * sc;
             a3.y += static_cast<float>(static_cast<int8_t>((q2.y >> 24) & 0xFFu)) * sc;
+        }
+        if (local_shared_bf16 != nullptr) {
+            const size_t sh_u4 = static_cast<size_t>(r) * row_n8
+                + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+            p2p_add_bf16_u4_to_f32x8(
+                reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                a0, a1, a2, a3);
         }
 
         __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
@@ -6731,6 +7686,7 @@ __global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_int6_kernel(
 
 __global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_int6_kernel(
     uint16_t* __restrict__ out_bf16,
+    const uint16_t* __restrict__ local_shared_bf16,
     int dst_tok_base,
     int n_my_toks,
     int hidden_dim,
@@ -6794,6 +7750,189 @@ __global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_int6_kernel(
             a3.x = fmaf(static_cast<float>(static_cast<int>((p_hi >> 12) & 0x3Fu) - 31), sc, a3.x);
             a3.y = fmaf(static_cast<float>(static_cast<int>((p_hi >> 18) & 0x3Fu) - 31), sc, a3.y);
         }
+        if (local_shared_bf16 != nullptr) {
+            const size_t sh_u4 = static_cast<size_t>(r) * row_n8
+                + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+            p2p_add_bf16_u4_to_f32x8(
+                reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                a0, a1, a2, a3);
+        }
+
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
+        __nv_bfloat162 o2 = __floats2bfloat162_rn(a2.x, a2.y);
+        __nv_bfloat162 o3 = __floats2bfloat162_rn(a3.x, a3.y);
+        out4[dst_u4] = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&o0),
+            *reinterpret_cast<const uint32_t*>(&o1),
+            *reinterpret_cast<const uint32_t*>(&o2),
+            *reinterpret_cast<const uint32_t*>(&o3));
+
+        r += r_step;
+        cb += cb_step;
+        if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+    }
+}
+
+// Wave 65A: NVFP4 (E2M1 + UE4M3 block-16, 18 B/32 elems = 4.5 bits/elem, -47.1% DMA bytes vs Q8).
+// Slab 1: n_blks * 16 B packed E2M1 nibbles (4 x uint32_t per 32-elem block, 16B aligned).
+// Slab 2: n_blks *  2 B UE4M3 scales (2 x uint8_t per 32-elem block, starting at n_blks * 16 B).
+template <bool ZERO_SRC_F32, bool HAS_WORK>
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_pack_local_fp4_kernel(
+    uint16_t* __restrict__ work_bf16,
+    float* __restrict__ src_f32,
+    uint16_t* __restrict__ local_dst,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pVarSlices tok_sl,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int sub16 = slane >> 1;
+    const bool is_sub_lead = (slane & 1) == 0;
+    const int global_sw = bid * 64 + sw;
+    const int stride_sw = static_cast<int>(gridDim.x) * 64;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int blks_per_row = col_len >> 5;
+    const int r_step = stride_sw / blks_per_row;
+    const int cb_step = stride_sw - r_step * blks_per_row;
+
+    uint4* work4 = reinterpret_cast<uint4*>(work_bf16);
+    float4* f4 = reinterpret_cast<float4*>(src_f32);
+    const bool has_f32 = (src_f32 != nullptr);
+
+    for (int owner = 0; owner < n_gpus; ++owner) {
+        const int n_tok_p = tok_sl.lens[owner];
+        if (n_tok_p <= 0) continue;
+        const int tok_base_p = tok_sl.offsets[owner];
+        const int n_blks_p = n_tok_p * blks_per_row;
+
+        int r = global_sw / blks_per_row;
+        int cb = global_sw - r * blks_per_row;
+
+        if (owner == rank) {
+            uint4* my_out4 = (local_dst != nullptr)
+                ? reinterpret_cast<uint4*>(local_dst)
+                : work4;
+            const int my_dst_tok_base = (local_dst != nullptr) ? 0 : tok_base_p;
+            if constexpr (HAS_WORK) {
+                if (my_out4 == work4 && !has_f32) {
+                    continue;
+                }
+            }
+            for (int b = global_sw; b < n_blks_p; b += stride_sw) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+                const size_t dst_u4 = static_cast<size_t>(my_dst_tok_base + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+                my_out4[dst_u4] = p2p_ce_rs_load_bf16_u4<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4);
+
+                r += r_step;
+                cb += cb_step;
+                if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+            }
+        } else {
+            uint8_t* dst_base = args.peer_recv[rank][1]
+                + static_cast<size_t>(owner) * args.peer_stride_bytes;
+            uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst_base);
+            uint8_t* dst_sc = dst_base + static_cast<size_t>(n_blks_p) * 16ULL;
+
+            for (int b = global_sw; b < n_blks_p; b += stride_sw) {
+                const size_t src_u4 = static_cast<size_t>(tok_base_p + r) * row_n8
+                    + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+                float2 c0, c1, c2, c3;
+                p2p_ce_rs_load_f32x8<ZERO_SRC_F32, HAS_WORK>(
+                    work4, f4, has_f32, src_u4, c0, c1, c2, c3);
+
+                float amax = fmaxf(
+                    fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c1.x), fabsf(c1.y))),
+                    fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c3.x), fabsf(c3.y))));
+                unsigned mask = __activemask();
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+
+                const uint8_t sc_u8 = p2p_fp4_ue4m3_scale(amax);
+                const float sc_exact = ds_fp8_e4m3_to_f32(sc_u8);
+                const float inv_s = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+
+                dst_u32[(static_cast<size_t>(b) << 2) + slane] = pack_fp4x8_e2m1(c0, c1, c2, c3, inv_s);
+                if (is_sub_lead) {
+                    dst_sc[(static_cast<size_t>(b) << 1) + sub16] = sc_u8;
+                }
+
+                r += r_step;
+                cb += cb_step;
+                if (cb >= blks_per_row) { cb -= blks_per_row; ++r; }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) p2p_ce_rs_accum_local_fp4_kernel(
+    uint16_t* __restrict__ out_bf16,
+    const uint16_t* __restrict__ local_shared_bf16,
+    int dst_tok_base,
+    int n_my_toks,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    DsP2pKernelArgs args) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int sw = tid >> 2;
+    const int slane = tid & 3;
+    const int sub16 = slane >> 1;
+    const int global_sw = bid * 64 + sw;
+    const int stride_sw = static_cast<int>(gridDim.x) * 64;
+    const int rank = args.rank;
+    const int n_gpus = args.n_gpus;
+    const size_t row_n8 = static_cast<size_t>(hidden_dim >> 3);
+    const size_t col_off_n8 = static_cast<size_t>(col_off >> 3);
+    const int blks_per_row = col_len >> 5;
+    const int n_blks_my = n_my_toks * blks_per_row;
+    const size_t sc_off_bytes = static_cast<size_t>(n_blks_my) * 16ULL;
+    const int r_step = stride_sw / blks_per_row;
+    const int cb_step = stride_sw - r_step * blks_per_row;
+
+    uint4* out4 = reinterpret_cast<uint4*>(out_bf16);
+    int r = global_sw / blks_per_row;
+    int cb = global_sw - r * blks_per_row;
+
+    for (int b = global_sw; b < n_blks_my; b += stride_sw) {
+        const size_t dst_u4 = static_cast<size_t>(dst_tok_base + r) * row_n8
+            + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+
+        uint4 lv = out4[dst_u4];
+        const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        float2 a0 = __bfloat1622float2(l2[0]);
+        float2 a1 = __bfloat1622float2(l2[1]);
+        float2 a2 = __bfloat1622float2(l2[2]);
+        float2 a3 = __bfloat1622float2(l2[3]);
+
+        const size_t p8_idx = (static_cast<size_t>(b) << 2) + slane;
+        const size_t sc_idx = (static_cast<size_t>(b) << 1) + sub16;
+        for (int p = 0; p < n_gpus; ++p) {
+            if (p == rank) continue;
+            const uint8_t* peer_base = args.peer_recv[rank][0]
+                + static_cast<size_t>(p) * args.peer_stride_bytes;
+            const uint32_t p8 = reinterpret_cast<const uint32_t*>(peer_base)[p8_idx];
+            const float sc = ds_fp8_e4m3_to_f32(peer_base[sc_off_bytes + sc_idx]);
+            unpack_fp4x8_e2m1_fma(p8, sc, a0, a1, a2, a3);
+        }
+        if (local_shared_bf16 != nullptr) {
+            const size_t sh_u4 = static_cast<size_t>(r) * row_n8
+                + col_off_n8 + (static_cast<size_t>(cb) << 2) + slane;
+            p2p_add_bf16_u4_to_f32x8(
+                reinterpret_cast<const uint4*>(local_shared_bf16)[sh_u4],
+                a0, a1, a2, a3);
+        }
 
         __nv_bfloat162 o0 = __floats2bfloat162_rn(a0.x, a0.y);
         __nv_bfloat162 o1 = __floats2bfloat162_rn(a1.x, a1.y);
@@ -6816,6 +7955,7 @@ static int p2p_reducescatter_var_colslice_ce(
     CeRsMode mode,
     uint16_t* work_bf16,
     float* src_f32,
+    const uint16_t* local_shared_bf16,
     uint16_t* local_dst,
     int hidden_dim,
     int col_off,
@@ -6840,7 +7980,7 @@ static int p2p_reducescatter_var_colslice_ce(
     p2p_ce_direct_prep_kernel<<<1, 32, 0, st>>>(args);
 
     // Step 1: Local-only pack into recv_buf[rank][1][owner] (and own slice -> local_dst),
-    // strictly capped to `max_ctas` (default 12 / 188 SMs = 6.4%) so W2 GEMMs never starve!
+    // strictly capped to `max_ctas` (default 24) so W2 GEMMs never starve!
     if (mode == CE_RS_BF16) {
         const int col_n8 = col_len >> 3;
         const int max_u4_p = max_tok * col_n8;
@@ -6866,7 +8006,25 @@ static int p2p_reducescatter_var_colslice_ce(
         const int blks_per_row = col_len >> 5;
         const int max_blks_p = max_tok * blks_per_row;
         const int pack_blks = max(1, min(max_ctas, (max_blks_p + 63) / 64));
-        if (mode == CE_RS_INT6) {
+        if (mode == CE_RS_FP4) {
+            if (do_zero) {
+                if (has_work) {
+                    p2p_ce_rs_pack_local_fp4_kernel<true, true><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_ce_rs_pack_local_fp4_kernel<true, false><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_ce_rs_pack_local_fp4_kernel<false, true><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_ce_rs_pack_local_fp4_kernel<false, false><<<pack_blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            }
+        } else if (mode == CE_RS_INT6) {
             if (do_zero) {
                 if (has_work) {
                     p2p_ce_rs_pack_local_int6_kernel<true, true><<<pack_blks, 256, 0, st>>>(
@@ -6925,7 +8083,7 @@ static int p2p_reducescatter_var_colslice_ce(
     // Step 3: 1-warp system-scope arrival barrier across all peers.
     p2p_ce_direct_arrive_kernel<<<1, 32, 0, st>>>(args);
 
-    // Step 4: Low-CTA local-only GDDR7 dequant + FP32 sum into own output slice + tail ACK barrier.
+    // Step 4: Low-CTA local-only GDDR7 dequant + FP32 sum (+ optional local_shared_bf16) into own output slice + tail ACK barrier.
     const int n_my_toks = tok_sl.lens[rank];
     if (n_my_toks > 0) {
         uint16_t* out_bf16 = (local_dst != nullptr) ? local_dst : work_bf16;
@@ -6934,17 +8092,20 @@ static int p2p_reducescatter_var_colslice_ce(
             const int n_u4_my = n_my_toks * (col_len >> 3);
             const int acc_blks = max(1, min(max_ctas, (n_u4_my + 255) / 256));
             p2p_ce_rs_accum_local_bf16_kernel<<<acc_blks, 256, 0, st>>>(
-                out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+                out_bf16, local_shared_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
         } else {
             const int blks_per_row = col_len >> 5;
             const int n_blks_my = n_my_toks * blks_per_row;
             const int acc_blks = max(1, min(max_ctas, (n_blks_my + 63) / 64));
-            if (mode == CE_RS_INT6) {
+            if (mode == CE_RS_FP4) {
+                p2p_ce_rs_accum_local_fp4_kernel<<<acc_blks, 256, 0, st>>>(
+                    out_bf16, local_shared_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+            } else if (mode == CE_RS_INT6) {
                 p2p_ce_rs_accum_local_int6_kernel<<<acc_blks, 256, 0, st>>>(
-                    out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+                    out_bf16, local_shared_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
             } else {
                 p2p_ce_rs_accum_local_kernel<<<acc_blks, 256, 0, st>>>(
-                    out_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
+                    out_bf16, local_shared_bf16, dst_tok_base, n_my_toks, hidden_dim, col_off, col_len, args);
             }
         }
     }
@@ -7521,6 +8682,7 @@ static inline int p2p_reducescatter_var_colslice_impl(
     int rank,
     uint16_t* work_bf16,
     float* src_f32,
+    const uint16_t* local_shared_bf16,
     uint16_t* local_dst,
     const int* rank_token_counts,
     int hidden_dim,
@@ -7546,10 +8708,10 @@ static inline int p2p_reducescatter_var_colslice_impl(
         int blks = (total_u4 + 255) / 256;
         if (zero_src_f32 != 0 && src_f32 != nullptr) {
             p2p_single_gpu_add_f32_to_bf16_kernel<true><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, cnt, row_n8, col_off_n8, col_n8);
+                work_bf16, src_f32, local_shared_bf16, local_dst, cnt, row_n8, col_off_n8, col_n8);
         } else {
             p2p_single_gpu_add_f32_to_bf16_kernel<false><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, cnt, row_n8, col_off_n8, col_n8);
+                work_bf16, src_f32, local_shared_bf16, local_dst, cnt, row_n8, col_off_n8, col_n8);
         }
         return static_cast<int>(cudaGetLastError());
     }
@@ -7572,30 +8734,75 @@ static inline int p2p_reducescatter_var_colslice_impl(
         const size_t max_peer_bytes = p2p_ce_rs_peer_bytes(ce_mode, max_tok, col_len);
         if (max_peer_bytes <= g_p2p.max_bytes_per_peer) {
             return p2p_reducescatter_var_colslice_ce(
-                rank, ce_mode, work_bf16, src_f32, local_dst,
+                rank, ce_mode, work_bf16, src_f32, local_shared_bf16, local_dst,
                 hidden_dim, col_off, col_len, tok_sl, max_tok, do_zero, st);
         }
     }
     if (use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0 && (col_len & 31) == 0) {
-        int max_blks32 = max_tok * (col_len >> 5);
-        int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
+        const RingRsFmt ring_fmt = ring_reducescatter_fmt();
+        const int max_blks32 = max_tok * (col_len >> 5);
         const bool is_final_exposed = (col_off + col_len == hidden_dim);
+        if (ring_fmt == RING_RS_FP4) {
+            int n_pkts = (max_blks32 + FP4_PKT_BLKS - 1) / FP4_PKT_BLKS;
+            int blks = max(1, min(q8_rs_max_blks(cur_tok, is_final_exposed), n_pkts));
+            if (do_zero) {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            }
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (ring_fmt == RING_RS_INT6) {
+            int n_pkts = (max_blks32 + INT6_PKT_BLKS - 1) / INT6_PKT_BLKS;
+            int blks = max(1, min(q8_rs_max_blks(cur_tok, is_final_exposed), n_pkts));
+            if (do_zero) {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                }
+            }
+            return static_cast<int>(cudaGetLastError());
+        }
+        int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
         int blks = max(1, min(q8_rs_max_blks(cur_tok, is_final_exposed), n_pkts));
         if (do_zero) {
             if (has_work) {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                    work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
             } else {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                    work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
             }
         } else {
             if (has_work) {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                    work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
             } else {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
+                    work_bf16, src_f32, local_shared_bf16, local_dst, hidden_dim, col_off, col_len, tok_sl, args);
             }
         }
         return static_cast<int>(cudaGetLastError());
@@ -7608,18 +8815,18 @@ static inline int p2p_reducescatter_var_colslice_impl(
     if (do_zero) {
         if (has_work) {
             p2p_reducescatter_var_ring_colslice_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
+                work_bf16, src_f32, local_shared_bf16, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
         } else {
             p2p_reducescatter_var_ring_colslice_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
+                work_bf16, src_f32, local_shared_bf16, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
         }
     } else {
         if (has_work) {
             p2p_reducescatter_var_ring_colslice_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
+                work_bf16, src_f32, local_shared_bf16, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
         } else {
             p2p_reducescatter_var_ring_colslice_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
+                work_bf16, src_f32, local_shared_bf16, local_dst, row_n8, col_off_n8, col_n8, tok_sl, args);
         }
     }
     return static_cast<int>(cudaGetLastError());
@@ -7636,7 +8843,7 @@ int ds_p2p_reducescatter_var_colslice_add_f32_to_bf16(
     int col_len,
     ds_stream_t stream) {
     return p2p_reducescatter_var_colslice_impl(
-        rank, work_bf16, const_cast<float*>(src_f32), local_dst,
+        rank, work_bf16, const_cast<float*>(src_f32), nullptr, local_dst,
         rank_token_counts, hidden_dim, col_off, col_len, 0, stream);
 }
 
@@ -7652,8 +8859,30 @@ int ds_p2p_reducescatter_var_colslice_add_f32_to_bf16_zero_f32(
     int zero_src_f32,
     ds_stream_t stream) {
     return p2p_reducescatter_var_colslice_impl(
-        rank, work_bf16, src_f32, local_dst,
+        rank, work_bf16, src_f32, nullptr, local_dst,
         rank_token_counts, hidden_dim, col_off, col_len, zero_src_f32, stream);
+}
+
+int ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    const uint16_t* local_shared_bf16,
+    uint16_t* local_dst,
+    const int32_t* rank_token_counts,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    int zero_src_f32,
+    ds_stream_t stream) {
+    return p2p_reducescatter_var_colslice_impl(
+        rank, work_bf16, src_f32, local_shared_bf16, local_dst,
+        rank_token_counts, hidden_dim, col_off, col_len, zero_src_f32, stream);
+}
+
+void ds_p2p_set_rs_mode_override(int ce_mode, int ring_fmt) {
+    g_ce_rs_override = ce_mode;
+    g_ring_rs_fmt_override = ring_fmt;
 }
 
 static inline int p2p_reducescatter_var_full_impl(
@@ -7680,10 +8909,10 @@ static inline int p2p_reducescatter_var_full_impl(
         int blks = (n_u4 + 255) / 256;
         if (do_zero) {
             p2p_single_gpu_add_f32_to_bf16_kernel<true><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, cnt, row_n8, 0, row_n8);
+                work_bf16, src_f32, nullptr, local_dst, cnt, row_n8, 0, row_n8);
         } else {
             p2p_single_gpu_add_f32_to_bf16_kernel<false><<<blks, 256, 0, st>>>(
-                work_bf16, src_f32, local_dst, cnt, row_n8, 0, row_n8);
+                work_bf16, src_f32, nullptr, local_dst, cnt, row_n8, 0, row_n8);
         }
         return static_cast<int>(cudaGetLastError());
     }
@@ -7704,29 +8933,74 @@ static inline int p2p_reducescatter_var_full_impl(
         const size_t max_peer_bytes = p2p_ce_rs_peer_bytes(ce_mode, max_tok, hidden_dim);
         if (max_peer_bytes <= g_p2p.max_bytes_per_peer) {
             return p2p_reducescatter_var_colslice_ce(
-                rank, ce_mode, work_bf16, src_f32, local_dst,
+                rank, ce_mode, work_bf16, src_f32, nullptr, local_dst,
                 hidden_dim, 0, hidden_dim, tok_sl, max_tok, do_zero, st);
         }
     }
     if (allow_q8 && use_q8_reducescatter() && cur_tok >= 64 && (hidden_dim & 31) == 0) {
-        int max_blks32 = max_tok * (hidden_dim >> 5);
+        const RingRsFmt ring_fmt = ring_reducescatter_fmt();
+        const int max_blks32 = max_tok * (hidden_dim >> 5);
+        if (ring_fmt == RING_RS_FP4) {
+            int n_pkts = (max_blks32 + FP4_PKT_BLKS - 1) / FP4_PKT_BLKS;
+            int blks = max(1, min(q8_rs_max_blks(cur_tok, false), n_pkts));
+            if (do_zero) {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_fp4_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                }
+            }
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (ring_fmt == RING_RS_INT6) {
+            int n_pkts = (max_blks32 + INT6_PKT_BLKS - 1) / INT6_PKT_BLKS;
+            int blks = max(1, min(q8_rs_max_blks(cur_tok, false), n_pkts));
+            if (do_zero) {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                }
+            } else {
+                if (has_work) {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                } else {
+                    p2p_reducescatter_var_ring_colslice_int6_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
+                        work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                }
+            }
+            return static_cast<int>(cudaGetLastError());
+        }
         int n_pkts = (max_blks32 + Q8_PKT_BLKS - 1) / Q8_PKT_BLKS;
         int blks = max(1, min(q8_rs_max_blks(cur_tok, false), n_pkts));
         if (do_zero) {
             if (has_work) {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<true, true><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                    work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
             } else {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<true, false><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                    work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
             }
         } else {
             if (has_work) {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<false, true><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                    work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
             } else {
                 p2p_reducescatter_var_ring_colslice_q8_add_f32_to_bf16_kernel<false, false><<<blks, 256, 0, st>>>(
-                    work_bf16, src_f32, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
+                    work_bf16, src_f32, nullptr, local_dst, hidden_dim, 0, hidden_dim, tok_sl, args);
             }
         }
         return static_cast<int>(cudaGetLastError());

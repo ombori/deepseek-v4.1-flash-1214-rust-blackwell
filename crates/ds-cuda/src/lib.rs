@@ -617,6 +617,22 @@ pub mod ffi {
             zero_src_f32: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 65A: Column-sliced Ring/CE Reduce-Scatter with fused `local_shared_bf16` add and optional `src_f32` zero-on-read.
+        pub fn ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
+            rank: i32,
+            work_bf16: *mut u16,
+            src_f32: *mut f32,
+            local_shared_bf16: *const u16,
+            local_dst: *mut u16,
+            rank_token_counts: *const i32,
+            hidden_dim: i32,
+            col_off: i32,
+            col_len: i32,
+            zero_src_f32: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 65A: Test-only override for `CE_RS` mode (`-1`=env, `0`=off, `1`=bf16, `2`=q8, `3`=int6, `4`=fp4) and `Ring` fmt (`-1`=env, `0`=q8, `1`=int6, `2`=fp4).
+        pub fn ds_p2p_set_rs_mode_override(ce_mode: i32, ring_fmt: i32);
         /// Arbitrary-N variable-length Q8/BF16 Ring Reduce-Scatter with fused zero-on-read of `src_f32`.
         pub fn ds_p2p_reducescatter_var_q8_bf16_zero_f32(
             rank: i32,
@@ -2433,6 +2449,22 @@ pub mod ffi {
             topk: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 65A: Phase 1 with explicit `zero_out_f32` toggle (skips per-layer `cudaMemsetAsync` when RS zeroes `sub_out_f32` on read).
+        pub fn ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            zero_out_f32: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 62A: Phase 1 (sub_out_f32 zero + route grouping + M128/M64 Outlier-16 Exact-MX W13+SwiGLU).
         pub fn ds_moe_prefill_nvfp4_outlier16_w13_prequant(
             experts: *const DsMxfp4ExpertPtrs,
@@ -2446,6 +2478,22 @@ pub mod ffi {
             hidden_dim: i32,
             inter_dim: i32,
             swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 65A: Phase 1 Hybrid with explicit `zero_out_f32` toggle.
+        pub fn ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant_ex(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            zero_out_f32: i32,
             stream: DsStream,
         ) -> i32;
         /// Wave 63A: Phase 1 Hybrid (sub_out_f32 zero + W2-matched route grouping + M128/M64 Outlier-16 Exact-MX W13 -> Exact MXFP8 SwiGLU).
@@ -2511,6 +2559,22 @@ pub mod ffi {
             hidden_dim: i32,
             inter_dim: i32,
             swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 65A: Phase 1 (routing + W13+SwiGLU) with explicit `zero_out_f32` toggle.
+        pub fn ds_moe_prefill_mxfp4_w13_prequant_ex(
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            zero_out_f32: i32,
             stream: DsStream,
         ) -> i32;
         /// Phase 1 (routing + W13+SwiGLU + zeroing) of column-split W2/Reduce-Scatter overlap.
@@ -18625,5 +18689,361 @@ mod tests {
                 "Wave 64A CUDA Graph replay mismatch at m={m}: rel_l2={g_rel_l2:.6}, cos={g_cos:.6}"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave 65A 4-GPU silicon verification for Ring INT6/FP4 + CE-RS INT6/FP4 with fused local_shared_bf16, zero_src_f32=1, and CUDA Graph bit-exact replay"
+    )]
+    fn test_sm120_wave65a_ring_int6_fp4_and_ce_fp4_rs_shared_zero() {
+        use half::bf16;
+
+        struct RsModeResetGuard;
+        impl Drop for RsModeResetGuard {
+            fn drop(&mut self) {
+                // SAFETY: resets static test-only RS mode overrides back to env defaults.
+                unsafe { ffi::ds_p2p_set_rs_mode_override(-1, -1) };
+            }
+        }
+        let _reset_guard = RsModeResetGuard;
+
+        let probe = Sm120Mesh::init(None, 8 * 1024 * 1024).expect("SM120 P2P mesh init");
+        let n_gpus = probe.world_size().min(4);
+        if n_gpus < 2 {
+            return;
+        }
+        let mesh = if n_gpus == probe.world_size() {
+            probe
+        } else {
+            drop(probe);
+            Sm120Mesh::init(Some(n_gpus), 8 * 1024 * 1024).expect("SM120 4-GPU P2P mesh init")
+        };
+
+        let d32 = |v: usize| i32::try_from(v).expect("dim fits i32");
+        let hdim = 5120usize;
+        let n_slices = 4usize;
+        let col_len = hdim / n_slices; // 1280
+        let pat: Vec<i32> = match n_gpus {
+            2 => vec![80, 48],
+            3 => vec![48, 32, 64],
+            _ => vec![48, 32, 64, 16],
+        };
+        let b_global: usize = pat
+            .iter()
+            .map(|&c| usize::try_from(c).expect("count non-negative"))
+            .sum();
+        let mut offsets = vec![0usize; n_gpus];
+        let mut cur_tok = 0usize;
+        for (off, &cnt) in offsets.iter_mut().zip(&pat) {
+            *off = cur_tok;
+            cur_tok += usize::try_from(cnt).expect("count non-negative");
+        }
+
+        let f32_of = |v: usize| {
+            let u = u32::try_from(v).expect("index fits u32");
+            f64::from(u)
+        };
+        let mut src_f32_host: Vec<Vec<f32>> = Vec::with_capacity(n_gpus);
+        let mut shared_bf16_host: Vec<Vec<u16>> = Vec::with_capacity(n_gpus);
+        for r in 0..n_gpus {
+            let rf = f32_of(r);
+            let mut f32_v = vec![0.0f32; b_global * hdim];
+            for row in 0..b_global {
+                let rowf = f32_of(row);
+                for col in 0..hdim {
+                    let colf = f32_of(col);
+                    let base_wave = (rowf * 0.17 + colf * 0.031 + rf * 0.45).sin() * 0.65
+                        + (rowf * 0.07 - colf * 0.019 + rf * 0.25).cos() * 0.35;
+                    let val = bf16::from_f64(base_wave).to_f32();
+                    f32_v[row * hdim + col] = val;
+                }
+            }
+            src_f32_host.push(f32_v);
+
+            let lb = usize::try_from(pat[r]).expect("count non-negative");
+            let mut sh_v = vec![0u16; lb * hdim];
+            for row in 0..lb {
+                let rowf = f32_of(row);
+                for col in 0..hdim {
+                    let colf = f32_of(col);
+                    let sv = (rowf * 0.23 - colf * 0.041 + rf * 0.7).sin() * 0.9
+                        + (colf * 0.013 + rf * 0.3).cos() * 0.4;
+                    sh_v[row * hdim + col] = bf16::from_f64(sv).to_bits();
+                }
+            }
+            shared_bf16_host.push(sh_v);
+        }
+
+        // Exact FP32 reference per rank: sum_{p=0..n_gpus-1} src_f32[p][my_rows] + local_shared[r].
+        let mut ref_host: Vec<Vec<f32>> = Vec::with_capacity(n_gpus);
+        for r in 0..n_gpus {
+            let lb = usize::try_from(pat[r]).expect("count non-negative");
+            let mut exp = vec![0.0f32; lb * hdim];
+            for row in 0..lb {
+                let g_row = offsets[r] + row;
+                for col in 0..hdim {
+                    let mut acc = 0.0f32;
+                    for src_p in &src_f32_host {
+                        acc += src_p[g_row * hdim + col];
+                    }
+                    acc += bf16::from_bits(shared_bf16_host[r][row * hdim + col]).to_f32();
+                    exp[row * hdim + col] = acc;
+                }
+            }
+            ref_host.push(exp);
+        }
+
+        let metrics_vs_f32 = |got_bf16: &[u16], exp_f32: &[f32]| -> (f64, f64) {
+            let mut dot = 0.0f64;
+            let mut ng = 0.0f64;
+            let mut ne = 0.0f64;
+            let mut diff_sq = 0.0f64;
+            for (&gb, &ev) in got_bf16.iter().zip(exp_f32.iter()) {
+                let g = f64::from(bf16::from_bits(gb).to_f32());
+                let e = f64::from(ev);
+                dot += g * e;
+                ng += g * g;
+                ne += e * e;
+                let d = g - e;
+                diff_sq += d * d;
+            }
+            let rel_l2 = (diff_sq / ne.max(1e-30)).sqrt();
+            let cos = dot / (ng.sqrt() * ne.sqrt()).max(1e-30);
+            (rel_l2, cos)
+        };
+
+        let rel_l2_bf16 = |a: &[u16], b: &[u16]| -> f64 {
+            let mut diff_sq = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&ab, &bb) in a.iter().zip(b.iter()) {
+                let av = f64::from(bf16::from_bits(ab).to_f32());
+                let bv = f64::from(bf16::from_bits(bb).to_f32());
+                let d = av - bv;
+                diff_sq += d * d;
+                nb += bv * bv;
+            }
+            (diff_sq / nb.max(1e-30)).sqrt()
+        };
+
+        let mut d_src_f32 = Vec::with_capacity(n_gpus);
+        let mut d_shared_bf16 = Vec::with_capacity(n_gpus);
+        let mut d_rs_dst = Vec::with_capacity(n_gpus);
+        let mut streams = Vec::with_capacity(n_gpus);
+        for r in 0..n_gpus {
+            mesh.set_rank_device(r).expect("set rank device");
+            let st = CudaStream::new_with_priority(StreamPriority::High).expect("high-prio stream");
+            let lb = usize::try_from(pat[r]).expect("count non-negative");
+            d_src_f32.push(DeviceBuf::from_slice(&src_f32_host[r], &st).expect("alloc src_f32"));
+            d_shared_bf16
+                .push(DeviceBuf::from_slice(&shared_bf16_host[r], &st).expect("alloc shared_bf16"));
+            d_rs_dst.push(DeviceBuf::<u16>::alloc(lb * hdim).expect("alloc rs_dst"));
+            st.sync().expect("sync init");
+            streams.push(st);
+        }
+
+        // Test all 4 Wave 65A modes: (label, ce_mode, ring_fmt, min_cos, max_rel_l2)
+        let modes: [(&str, i32, i32, f64, f64); 4] = [
+            ("Ring-INT6", 0, 1, 0.9999, 1.5e-2),
+            ("Ring-FP4", 0, 2, 0.995, 1.0e-1),
+            ("CE-RS-INT6", 3, 0, 0.9999, 1.5e-2),
+            ("CE-RS-FP4", 4, 0, 0.995, 1.0e-1),
+        ];
+
+        for (label, ce_mode, ring_fmt, min_cos, max_rel_l2) in modes {
+            // SAFETY: selects exact Wave 65A RS mode for this test iteration.
+            unsafe { ffi::ds_p2p_set_rs_mode_override(ce_mode, ring_fmt) };
+
+            // Refill `d_src_f32` and clear `d_rs_dst` before eager run.
+            for r in 0..n_gpus {
+                mesh.set_rank_device(r).expect("set rank device");
+                d_src_f32[r]
+                    .copy_from_host(&src_f32_host[r], &streams[r])
+                    .expect("refill src_f32 eager");
+                check_cuda(
+                    // SAFETY: clears `d_rs_dst[r]` before eager 4-slice RS.
+                    unsafe {
+                        ffi::ds_cuda_memset_async(
+                            d_rs_dst[r].as_ptr().cast_mut().cast(),
+                            0,
+                            d_rs_dst[r].len() * std::mem::size_of::<u16>(),
+                            streams[r].raw(),
+                        )
+                    },
+                    "wave65a_clear_dst_eager",
+                )
+                .expect("clear dst eager");
+                streams[r].sync().expect("sync refill eager");
+            }
+
+            // 1. Eager 4-slice RS (`col_len = 1280`, `work_bf16 = null`, `local_shared_bf16 != null`, `zero_src_f32 = 1`).
+            std::thread::scope(|sc| {
+                for r in 0..n_gpus {
+                    let sf = &d_src_f32[r];
+                    let sh = &d_shared_bf16[r];
+                    let rd = &d_rs_dst[r];
+                    let st = &streams[r];
+                    let dev_id = mesh.gpu_ids[r];
+                    let pat_ref = &pat;
+                    sc.spawn(move || {
+                        check_cuda(
+                            // SAFETY: valid device id from `mesh.gpu_ids`.
+                            unsafe { ffi::ds_cuda_set_device(dev_id) },
+                            "wave65a_set_dev_eager",
+                        )
+                        .expect("set_dev");
+                        for sl in 0..n_slices {
+                            check_cuda(
+                                // SAFETY: live device buffers sized for `b_global * hdim` / `lb * hdim`.
+                                unsafe {
+                                    ffi::ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
+                                        d32(r),
+                                        std::ptr::null_mut(),
+                                        sf.as_ptr().cast_mut(),
+                                        sh.as_ptr(),
+                                        rd.as_ptr().cast_mut(),
+                                        pat_ref.as_ptr(),
+                                        d32(hdim),
+                                        d32(sl * col_len),
+                                        d32(col_len),
+                                        1,
+                                        st.raw(),
+                                    )
+                                },
+                                "wave65a_rs_eager",
+                            )
+                            .expect("eager 4-slice RS");
+                        }
+                        st.sync().expect("sync eager RS");
+                    });
+                }
+            });
+
+            let mut eager_out: Vec<Vec<u16>> = Vec::with_capacity(n_gpus);
+            for r in 0..n_gpus {
+                mesh.set_rank_device(r).expect("set rank device");
+                let mut f32_after = vec![1.0f32; b_global * hdim];
+                d_src_f32[r]
+                    .copy_to_host(&mut f32_after, &streams[r])
+                    .expect("d2h zeroed src_f32");
+                assert!(
+                    f32_after.iter().all(|&v| v.to_bits() == 0u32),
+                    "Wave 65A {label} rank={r}: src_f32 was not 100% exact 0.0f after 4 slices"
+                );
+
+                let lb = usize::try_from(pat[r]).expect("count non-negative");
+                let mut got = vec![0u16; lb * hdim];
+                d_rs_dst[r]
+                    .copy_to_host(&mut got, &streams[r])
+                    .expect("d2h eager out");
+                let (rel_l2, cos) = metrics_vs_f32(&got, &ref_host[r]);
+                assert!(
+                    cos > min_cos && rel_l2 < max_rel_l2,
+                    "Wave 65A {label} rank={r} accuracy failed: cos={cos:.6} (min {min_cos}), rel_l2={rel_l2:.6} (max {max_rel_l2})"
+                );
+                eager_out.push(got);
+            }
+
+            // 2. Capture 4-slice RS into per-rank CUDA Graphs and verify 2 replays (even & odd epochs)
+            //    are bit-exact (`rel_l2 == 0.0`) vs eager AND zero `src_f32` to exact `0.0f`!
+            let mut graphs = Vec::with_capacity(n_gpus);
+            for r in 0..n_gpus {
+                mesh.set_rank_device(r).expect("set rank device");
+                let sf_ptr = d_src_f32[r].as_ptr().cast_mut();
+                let sh_ptr = d_shared_bf16[r].as_ptr();
+                let rd_ptr = d_rs_dst[r].as_ptr().cast_mut();
+                let pat_ptr = pat.as_ptr();
+                let g = CudaGraphExec::capture(&streams[r], |st| {
+                    for sl in 0..n_slices {
+                        check_cuda(
+                            // SAFETY: live device pointers captured into CUDA Graph on `st`.
+                            unsafe {
+                                ffi::ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
+                                    d32(r),
+                                    std::ptr::null_mut(),
+                                    sf_ptr,
+                                    sh_ptr,
+                                    rd_ptr,
+                                    pat_ptr,
+                                    d32(hdim),
+                                    d32(sl * col_len),
+                                    d32(col_len),
+                                    1,
+                                    st.raw(),
+                                )
+                            },
+                            "wave65a_rs_graph",
+                        )?;
+                    }
+                    Ok(())
+                })
+                .expect("capture wave65a graph");
+                graphs.push(g);
+            }
+
+            for replay in 0..2usize {
+                for r in 0..n_gpus {
+                    mesh.set_rank_device(r).expect("set rank device");
+                    d_src_f32[r]
+                        .copy_from_host(&src_f32_host[r], &streams[r])
+                        .expect("refill src_f32 graph");
+                    check_cuda(
+                        // SAFETY: clears `d_rs_dst[r]` before graph replay.
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                d_rs_dst[r].as_ptr().cast_mut().cast(),
+                                0,
+                                d_rs_dst[r].len() * std::mem::size_of::<u16>(),
+                                streams[r].raw(),
+                            )
+                        },
+                        "wave65a_clear_dst_graph",
+                    )
+                    .expect("clear dst graph");
+                    streams[r].sync().expect("sync refill graph");
+                }
+                std::thread::scope(|sc| {
+                    for r in 0..n_gpus {
+                        let gr = &graphs[r];
+                        let st = &streams[r];
+                        let dev_id = mesh.gpu_ids[r];
+                        sc.spawn(move || {
+                            check_cuda(
+                                // SAFETY: valid device id from `mesh.gpu_ids`.
+                                unsafe { ffi::ds_cuda_set_device(dev_id) },
+                                "wave65a_set_dev_graph",
+                            )
+                            .expect("set_dev");
+                            gr.launch(st).expect("launch wave65a graph");
+                            st.sync().expect("sync graph replay");
+                        });
+                    }
+                });
+                for r in 0..n_gpus {
+                    mesh.set_rank_device(r).expect("set rank device");
+                    let mut f32_after = vec![1.0f32; b_global * hdim];
+                    d_src_f32[r]
+                        .copy_to_host(&mut f32_after, &streams[r])
+                        .expect("d2h graph zeroed src_f32");
+                    assert!(
+                        f32_after.iter().all(|&v| v.to_bits() == 0u32),
+                        "Wave 65A {label} replay={replay} rank={r}: graph replay did not zero src_f32 to exact 0.0f"
+                    );
+                    let lb = usize::try_from(pat[r]).expect("count non-negative");
+                    let mut got_g = vec![0u16; lb * hdim];
+                    d_rs_dst[r]
+                        .copy_to_host(&mut got_g, &streams[r])
+                        .expect("d2h graph out");
+                    let g_rel = rel_l2_bf16(&got_g, &eager_out[r]);
+                    assert!(
+                        g_rel.to_bits() == 0u64 && got_g == eager_out[r],
+                        "Wave 65A {label} replay={replay} rank={r}: CUDA Graph not bit-exact vs eager (rel_l2={g_rel:.6})"
+                    );
+                }
+            }
+        }
+
+        // SAFETY: restore device 0 for any subsequent tests.
+        let _ = unsafe { ffi::ds_cuda_set_device(0) };
     }
 }

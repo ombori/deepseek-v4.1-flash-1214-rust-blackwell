@@ -51,6 +51,18 @@ fn has_dp_graph_vram_headroom() -> bool {
     ok && free_b >= DP_GRAPH_CAPTURE_MIN_FREE_BYTES
 }
 
+/// Wave 65A: Opt-in on-the-fly `ZERO_SRC_F32` during colslice Reduce-Scatter (`SAGE_RS_ZERO_SRC_F32=1|true`).
+/// Default OFF for safe A/B; when enabled on the 4-slice / 2-slice colslice path, zeroes `dp.sub_out_f32`
+/// ONLY on `lid == 0` (1 memset per 40-layer step instead of 40) and zeroes `dp.sub_out_f32` on read in RS.
+#[inline]
+fn rs_zero_src_f32_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_RS_ZERO_SRC_F32")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 const DP_MAX_CACHED_GRAPHS: usize = 256;
 
 /// Sentinel flag in `DpGatherVocabChunk.row_off`: compute only the large-strip sharded `lm_head`
@@ -157,6 +169,26 @@ impl DpScratch {
         // `m <= 16` fallback writes `__half` (`2 B/elem`). Sizing in bytes saves ~105 MiB/GPU at 8192!
         let moe_act_bytes = (16 * topk * inter * 2).max(max_global_b * topk * (inter + inter / 32));
         let moe_act_u16_elems = moe_act_bytes.div_ceil(2);
+        let sub_out_f32 = DeviceBuf::<f32>::alloc(max_global_b * d)?;
+        if max_global_b > 0 {
+            check_cuda(
+                // SAFETY: `sub_out_f32` is freshly allocated with `max_global_b * d` floats.
+                unsafe {
+                    ffi::ds_cuda_memset_async(
+                        sub_out_f32.as_ptr().cast_mut().cast(),
+                        0,
+                        max_global_b * d * std::mem::size_of::<f32>(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                "dp_scratch_zero_sub_out_f32_init",
+            )?;
+            check_cuda(
+                // SAFETY: ensures initial zeroing on default stream completes before any non-blocking stream reads `sub_out_f32`.
+                unsafe { ffi::ds_cuda_device_sync() },
+                "dp_scratch_zero_sub_out_f32_sync",
+            )?;
+        }
         Ok(Self {
             max_global_b,
             h_norm_global: DeviceBuf::alloc(max_global_b * d)?,
@@ -167,7 +199,7 @@ impl DpScratch {
             ffn_gate: DeviceBuf::alloc(max_global_b * shared_local_inter * 2)?,
             ffn_act: DeviceBuf::alloc(max_global_b * shared_local_inter)?,
             sub_out: DeviceBuf::alloc(max_global_b * d)?,
-            sub_out_f32: DeviceBuf::alloc(max_global_b * d)?,
+            sub_out_f32,
             local_logits: DeviceBuf::alloc(
                 max_global_b.min(DP_LM_HEAD_CHUNK) * head_local_vocab.max(1),
             )?,
@@ -2876,11 +2908,18 @@ impl Gb300ModelRunner {
                 }
                 return Ok(());
             } else if b_global >= 96 && ds41::HIDDEN_SIZE == 5120 {
+                // Wave 65A: When `SAGE_RS_ZERO_SRC_F32=1` (and all experts are GDDR7-resident so every layer
+                // executes this exact colslice path), zero `dp.sub_out_f32` ONLY on `lid == 0` (eliminating
+                // 39/40 = 97.5% of `[CUDA memset]` traffic while staying 100% immune to cross-step state)
+                // and let every RS slice zero its exact `[0..b_global, col_off..col_off+cols_slice]` on read!
+                let use_rs_zero_src_f32 = rs_zero_src_f32_enabled() && self.loaded_uva_experts == 0;
+                let w13_zero_out_f32 = i32::from(!use_rs_zero_src_f32 || lid == 0);
+                let rs_zero_src_f32_flag = i32::from(use_rs_zero_src_f32);
                 check_cuda(
                     // SAFETY: live device buffers on `stream`; prequant scratch populated by unpack.
                     unsafe {
                         if use_outlier16_hybrid_w2 {
-                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant_ex(
                                 layer.expert_ptr_table.as_ptr(),
                                 dp.moe_indices.as_ptr(),
                                 dp.moe_weights.as_ptr(),
@@ -2892,10 +2931,11 @@ impl Gb300ModelRunner {
                                 d,
                                 count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
+                                w13_zero_out_f32,
                                 s,
                             )
                         } else if use_outlier16 {
-                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant(
+                            ffi::ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
                                 layer.expert_ptr_table.as_ptr(),
                                 dp.moe_indices.as_ptr(),
                                 dp.moe_weights.as_ptr(),
@@ -2907,10 +2947,11 @@ impl Gb300ModelRunner {
                                 d,
                                 count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
+                                w13_zero_out_f32,
                                 s,
                             )
                         } else {
-                            ffi::ds_moe_prefill_mxfp4_w13_prequant(
+                            ffi::ds_moe_prefill_mxfp4_w13_prequant_ex(
                                 layer.expert_ptr_table.as_ptr(),
                                 dp.moe_indices.as_ptr(),
                                 dp.moe_weights.as_ptr(),
@@ -2922,6 +2963,7 @@ impl Gb300ModelRunner {
                                 d,
                                 count_i32(self.expert_layout.local_inter),
                                 ds41::SWIGLU_LIMIT,
+                                w13_zero_out_f32,
                                 s,
                             )
                         }
@@ -2990,6 +3032,14 @@ impl Gb300ModelRunner {
                 } else {
                     dp.sub_out.as_ptr().cast_mut()
                 };
+                // Wave 65A: `ev_join_ffn.wait_on(stream)` above already synced `scratch.h_norm`
+                // (in both single-wave and 2-wave paths) before slice 0 launches on `stream -> comm_stream`.
+                // Fuse `local_shared_bf16` directly into RS final write, eliminating `ds_bf16_add_inplace`!
+                let rs_local_shared_ptr = if local_shared_overlap_ran && local_b > 0 {
+                    self.scratch.h_norm.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
                 for (sl, &(blk_off, n_blks)) in slice_blks.iter().enumerate() {
                     let col_off = blk_off * 128;
                     let cols_slice = n_blks * 128;
@@ -3044,16 +3094,20 @@ impl Gb300ModelRunner {
                     dp.ev_w2_slice[sl].record(stream)?;
                     dp.ev_w2_slice[sl].wait_on(comm_stream)?;
                     check_cuda(
+                        // SAFETY: `scratch.h_norm` is synced via `ev_join_ffn -> stream -> ev_w2_slice[0] -> comm_stream`
+                        // and remains immutable across all slices while RS fuses it into `scratch.sub_out`.
                         unsafe {
-                            ffi::ds_p2p_reducescatter_var_colslice_add_f32_to_bf16(
+                            ffi::ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
                                 count_i32(self.ep_rank),
                                 rs_work_ptr,
-                                dp.sub_out_f32.as_ptr(),
+                                dp.sub_out_f32.as_ptr().cast_mut(),
+                                rs_local_shared_ptr,
                                 self.scratch.sub_out.as_ptr().cast_mut(),
                                 rank_counts.as_ptr(),
                                 d,
                                 col_off,
                                 cols_slice,
+                                rs_zero_src_f32_flag,
                                 comm_stream.raw(),
                             )
                         },
@@ -3062,21 +3116,6 @@ impl Gb300ModelRunner {
                 }
                 dp.ev_rs_done.record(comm_stream)?;
                 dp.ev_rs_done.wait_on(stream)?;
-                if local_shared_overlap_ran && local_b > 0 {
-                    check_cuda(
-                        // SAFETY: adds local full `SharedExpert` output (`scratch.h_norm`) into
-                        // reduced routed FFN (`scratch.sub_out`) for this rank's `local_b` rows.
-                        unsafe {
-                            ffi::ds_bf16_add_inplace(
-                                self.scratch.sub_out.as_ptr().cast_mut(),
-                                self.scratch.h_norm.as_ptr(),
-                                count_i32(local_b * ds41::HIDDEN_SIZE),
-                                s,
-                            )
-                        },
-                        "dp_add_local_shared_out_4slice",
-                    )?;
-                }
                 if let Some(ev) = moe_prof {
                     ev[5].record(stream)?;
                 }

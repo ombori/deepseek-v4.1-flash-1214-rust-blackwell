@@ -1666,6 +1666,20 @@ int ds_moe_unpack_nvfp4_outlier16_routes(
     int hidden_dim,
     int topk,
     ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_w13_prequant_ex(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int zero_out_f32,
+    ds_stream_t stream);
 int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     const DsMxfp4ExpertPtrs* experts,
     const int32_t* moe_indices,
@@ -1678,6 +1692,20 @@ int ds_moe_prefill_nvfp4_outlier16_w13_prequant(
     int hidden_dim,
     int inter_dim,
     float swiglu_limit,
+    ds_stream_t stream);
+int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant_ex(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int zero_out_f32,
     ds_stream_t stream);
 int ds_moe_prefill_nvfp4_outlier16_w13_mxfp8_prequant(
     const DsMxfp4ExpertPtrs* experts,
@@ -1735,6 +1763,21 @@ int ds_moe_prefill_mxfp4_forward_prequant(
     int hidden_dim,
     int inter_dim,
     float swiglu_limit,
+    ds_stream_t stream);
+
+int ds_moe_prefill_mxfp4_w13_prequant_ex(
+    const DsMxfp4ExpertPtrs* experts,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    int zero_out_f32,
     ds_stream_t stream);
 
 int ds_moe_prefill_mxfp4_w13_prequant(
@@ -2919,6 +2962,21 @@ int ds_p2p_reducescatter_var_colslice_add_f32_to_bf16_zero_f32(
     int col_len,
     int zero_src_f32,
     ds_stream_t stream);
+
+int ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
+    int rank,
+    uint16_t* work_bf16,
+    float* src_f32,
+    const uint16_t* local_shared_bf16,
+    uint16_t* local_dst,
+    const int32_t* rank_token_counts,
+    int hidden_dim,
+    int col_off,
+    int col_len,
+    int zero_src_f32,
+    ds_stream_t stream);
+
+void ds_p2p_set_rs_mode_override(int ce_mode, int ring_fmt);
 
 int ds_p2p_reducescatter_var_q8_bf16_zero_f32(
     int rank,
