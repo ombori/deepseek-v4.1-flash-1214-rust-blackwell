@@ -3221,6 +3221,12 @@ pub struct DsparkLayerWeights {
     pub shared_w13: Fp8Weight,
     /// Down projection of the shared expert (`FP8`).
     pub shared_w2: Fp8Weight,
+    /// Wave 67B: Optional full un-sliced gate/up projection of the shared expert (`[4608, 5120]`)
+    /// for DP-Attention local `SharedExpert || CE-DMA AG` overlap (`dspark_shared_full`).
+    pub shared_w13_full: Option<Fp8Weight>,
+    /// Wave 67B: Optional full un-sliced down projection of the shared expert (`[5120, 2304]`)
+    /// for DP-Attention local `SharedExpert || CE-DMA AG` overlap (`dspark_shared_full`).
+    pub shared_w2_full: Option<Fp8Weight>,
     /// One contiguous `HBM3e` slab holding the hot routed MTP experts of this layer.
     pub hbm_expert_slab: Option<DeviceBuf<u8>>,
     /// One contiguous Grace-`UVa` slab holding the cold routed MTP experts of this layer.
@@ -3808,6 +3814,9 @@ pub struct DsparkState {
     pub verify_prob_graphs: HashMap<usize, CudaGraphExec>,
     /// Per-batch-size seed graph that resets the step state before each lauch.
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
+    /// Wave 67B: Local draft token counts `local_b` whose DSpark dense (`wq_b`, `wo_b`,
+    /// `shared_w13_full`, `shared_w2_full`, `gate_weight`) cuBLASLt plans have been pre-warmed.
+    pub(super) warmed_dspark_local_b: std::collections::HashSet<usize>,
 }
 
 /// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in plain Grace RAM.
@@ -4564,9 +4573,14 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
 /// (`scale_mult = 16.0`, `alpha = 0.0625`) on `stream`.
 ///
 /// Automatically detects DeepSeek-V4.1's 2D `[N/32, K/32]` block-32x32 scales (`row_blk32 = 1`) vs
-/// 1D `[N, K/32]` scales (`row_blk32 = 0`) from `w.scale.len()`. Keeps the original `MXFP8` buffers
-/// intact so prefill, prefix-cache, Narrow-TP, and `b = 1` GEMV paths remain 100% valid.
-fn populate_nvfp4_wht16(w: &mut Fp8Weight, stream: &CudaStream) -> Result<()> {
+/// 1D `[N, K/32]` scales (`row_blk32 = 0`) from `w.scale.len()`. When `drop_fp8` is `false`, keeps
+/// the original `MXFP8` buffers intact so prefill, prefix-cache, Narrow-TP, and `M < 64` paths
+/// remain 100% valid.
+fn populate_nvfp4_wht16_with_drop(
+    w: &mut Fp8Weight,
+    drop_fp8: bool,
+    stream: &CudaStream,
+) -> Result<()> {
     const SCALE_MULT: f32 = 16.0;
     const ALPHA: f32 = 0.0625; // 1.0 / 16.0
     ensure!(
@@ -4614,13 +4628,19 @@ fn populate_nvfp4_wht16(w: &mut Fp8Weight, stream: &CudaStream) -> Result<()> {
         scale_swizzled: nv_scale,
         alpha: ALPHA,
     });
-    if dense_wht16_drop_fp8_env() {
+    if drop_fp8 {
         stream.sync()?;
         w.weight = DeviceBuf::alloc(0)?;
         w.scale = DeviceBuf::alloc(0)?;
         w.scale_swizzled = DeviceBuf::alloc(0)?;
     }
     Ok(())
+}
+
+/// Converts an `MXFP8` [`Fp8Weight`] into a WHT-16 rotated `NVFP4` twin, respecting
+/// `SAGE_DENSE_WHT16_DROP_FP8` for backbone layers.
+fn populate_nvfp4_wht16(w: &mut Fp8Weight, stream: &CudaStream) -> Result<()> {
+    populate_nvfp4_wht16_with_drop(w, dense_wht16_drop_fp8_env(), stream)
 }
 
 pub(super) fn pack_expert_into_slot_with_layout(
@@ -4952,6 +4972,20 @@ pub(super) fn dp_shared_overlap_env_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         std::env::var("SAGE_DP_SHARED_OVERLAP")
             .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Wave 67B: Replicate full un-sliced `shared_w13` / `shared_w2` on all 3 `DSpark-5` MTP layers
+/// when `dp_shared_full` is active on `ep_size > 1` (`SAGE_DSPARK_SHARED_FULL=0|false` to opt out,
+/// default ON when `dp_shared_full` is true).
+#[inline]
+fn dspark_shared_full_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SAGE_DSPARK_SHARED_FULL").map_or(true, |v| {
+            let s = v.trim();
+            s != "0" && !s.eq_ignore_ascii_case("false")
+        })
     })
 }
 
@@ -5479,6 +5513,8 @@ impl DsparkState {
         expert_ep_rank: usize,
         expert_ep_size: usize,
         layout: ExpertLayout,
+        dp_shared_full: bool,
+        dense_nvfp4_mode: DenseWht16Nvfp4Mode,
         head_vocab_offset: usize,
         head_local_vocab: usize,
         stream: &CudaStream,
@@ -5551,11 +5587,25 @@ impl DsparkState {
         } else {
             n_exp
         };
+        let load_shared_full = dp_shared_full && ep_size > 1 && dspark_shared_full_env_enabled();
+        let mut extra_dspark_dense_b = 0usize;
+        if load_shared_full {
+            extra_dspark_dense_b += 112 * 1024 * 1024;
+            if dense_nvfp4_mode.convert_shared() {
+                extra_dspark_dense_b += 64 * 1024 * 1024;
+            }
+        }
+        if dense_nvfp4_mode.convert_wo() {
+            extra_dspark_dense_b += 72 * 1024 * 1024;
+        }
+        if dense_nvfp4_mode.convert_wq() {
+            extra_dspark_dense_b += 72 * 1024 * 1024;
+        }
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         // SAFETY: querying live device memory into stack locals.
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
-        let reserve_b: usize = 4 * 1024 * 1024 * 1024; // 4 GiB headroom for RoPE + Prefill + KV
+        let reserve_b: usize = 4 * 1024 * 1024 * 1024 + extra_dspark_dense_b; // 4 GiB headroom + DSpark dense extras
         let avail_for_exp = free_b.saturating_sub(reserve_b);
         let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * layout.stride)).min(local_n_exp);
         let uva_exp = local_n_exp.saturating_sub(hbm_exp);
@@ -5570,6 +5620,8 @@ impl DsparkState {
             local_n_exp,
             n_exp,
             uva_exp,
+            dspark_shared_full = load_shared_full,
+            dense_wht16_nvfp4 = dense_nvfp4_mode.as_str(),
             "DSPARK_EXPERT_PLAN"
         );
         let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * layout.stride)?;
@@ -5722,11 +5774,24 @@ impl DsparkState {
                 )?,
                 wkv: load_fp8_hbm(store, &format!("{p}.attn.wkv"), stream)?,
                 q_norm: load_u16_hbm(store, &format!("{p}.attn.q_norm.weight"), stream)?,
-                wq_b: load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?,
+                wq_b: {
+                    let mut w = load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?;
+                    if dense_nvfp4_mode.convert_wq() {
+                        // Wave 67B: Keep 3-layer DSpark MXFP8 copies intact for `M < 64` / `C=1` TP speed.
+                        populate_nvfp4_wht16_with_drop(&mut w, false, stream)?;
+                    }
+                    w
+                },
                 kv_norm: load_u16_hbm(store, &format!("{p}.attn.kv_norm.weight"), stream)?,
                 attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
                 wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
-                wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
+                wo_b: {
+                    let mut w = load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?;
+                    if dense_nvfp4_mode.convert_wo() {
+                        populate_nvfp4_wht16_with_drop(&mut w, false, stream)?;
+                    }
+                    w
+                },
                 gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
                 gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
                 shared_w13: load_stacked_fp8_w13_hbm_sliced(
@@ -5744,6 +5809,29 @@ impl DsparkState {
                     ep_size,
                     stream,
                 )?,
+                shared_w13_full: if load_shared_full {
+                    let mut w = load_stacked_fp8_w13_hbm(
+                        store,
+                        &format!("{p}.ffn.shared_experts.w1"),
+                        &format!("{p}.ffn.shared_experts.w3"),
+                        stream,
+                    )?;
+                    if dense_nvfp4_mode.convert_shared() {
+                        populate_nvfp4_wht16_with_drop(&mut w, false, stream)?;
+                    }
+                    Some(w)
+                } else {
+                    None
+                },
+                shared_w2_full: if load_shared_full {
+                    let mut w = load_fp8_hbm(store, &format!("{p}.ffn.shared_experts.w2"), stream)?;
+                    if dense_nvfp4_mode.convert_shared() {
+                        populate_nvfp4_wht16_with_drop(&mut w, false, stream)?;
+                    }
+                    Some(w)
+                } else {
+                    None
+                },
                 hbm_expert_slab: hbm_slab,
                 uva_expert_slab: uva_slab,
                 expert_ptr_table,
@@ -5871,6 +5959,7 @@ impl DsparkState {
             draft_batch_prob_graphs: HashMap::new(),
             verify_prob_graphs: HashMap::new(),
             seed_graphs: HashMap::new(),
+            warmed_dspark_local_b: std::collections::HashSet::new(),
         })
     }
 }
@@ -6693,6 +6782,8 @@ impl Gb300ModelRunner {
                                 expert_ep_rank,
                                 expert_ep_size,
                                 expert_layout,
+                                dp_shared_full,
+                                dense_nvfp4_mode,
                                 head_vocab_offset,
                                 head_local_vocab,
                                 &stream,

@@ -442,6 +442,30 @@ pub mod ffi {
             local_vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 67A Pass 1 (Direct BF16): Target-only sharded rejection verify reading BF16 target
+        /// logits directly (skipping `ds_bf16_to_f32`), while stashing rejected rows as FP32 into
+        /// `stash_target_logits[stash_off..]` so Pass 2 stays untouched.
+        pub fn ds_p2p_sharded_reject_verify_pass1_bf16(
+            rank: i32,
+            target_local_logits_bf16: *const u16,
+            stash_target_logits: *mut f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            dspark_k_limits: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            draft_k_stride: i32,
+            stash_off: i32,
+            stash_cap: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 62B Pass 2: Rejected-row-only exact residual CDF/fallback sampling on compacted
         /// `[n_rej, local_vocab]` stashed target logits + recomputed draft logits.
         pub fn ds_p2p_sharded_reject_verify_pass2_f32(
@@ -7804,6 +7828,466 @@ mod tests {
                             &got_toks[r * STRIDE_T..r * STRIDE_T + cnt],
                             &ref_toks[r * STRIDE_T..r * STRIDE_T + cnt],
                             "n_gpus={n_gpus} scenario={scenario} top_p={top_p_opt:?} qmeta={use_q_meta} stream={r}: out_tokens diverged from 1-pass!"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Restore device 0 for any subsequent tests.
+        // SAFETY: device 0 is always present after `Sm120Mesh::init` succeeded.
+        let _ = unsafe { ffi::ds_cuda_set_device(0) };
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave 67A silicon bit-exactness test across 1-GPU + N-GPU, multi-chunk stashing, mixed greedy/stochastic/SA scenarios, and top_p=1.0/0.95"
+    )]
+    #[test]
+    fn test_sm120_wave67a_pass1_bf16_bit_exact() {
+        const N_STREAMS: usize = 64;
+        const K_STEPS: usize = 5;
+        const DRAFT_K_STRIDE: usize = 5;
+        const STRIDE_T: usize = K_STEPS + 1;
+        const LOCAL_VOCAB: usize = 512;
+
+        let probe_mesh = Sm120Mesh::init(None, 4 * 1024 * 1024).expect("SM120 P2P mesh probe");
+        let total_gpus = probe_mesh.world_size();
+        let mut gpu_counts = vec![1usize];
+        if total_gpus > 1 {
+            gpu_counts.push(total_gpus);
+        }
+
+        for &n_gpus_req in &gpu_counts {
+            let mesh = Sm120Mesh::init(Some(n_gpus_req), 4 * 1024 * 1024).expect("init SM120 mesh");
+            let n_gpus = mesh.world_size();
+            let vocab = n_gpus * LOCAL_VOCAB;
+
+            // Scenarios:
+            //   0: mixed greedy / stochastic DSpark / chained-SA (`dk = 2..3`) / pure-SA (`dk = 0`)
+            //   1: R == 0 (all-accept / greedy / bonus only)
+            //   2: R == N_STREAMS (all 64 stochastic streams reject inside DSpark, exercising stash!)
+            for scenario in 0..3usize {
+                let mut rng = SplitMix64(
+                    0x67A0_0001u64 + u64::try_from(scenario * 997 + n_gpus * 17).expect("fits u64"),
+                );
+                let next_bf16_logit = |r_rng: &mut SplitMix64| -> u16 {
+                    let bits =
+                        u32::try_from(r_rng.next_u64() >> 40).expect("24-bit mantissa fits u32");
+                    let v = nar32((f64::from(bits) / f64::from(1u32 << 24) - 0.5) * 6.0);
+                    bf16::from_f32(v).to_bits()
+                };
+
+                let mut h_target_bf16 = vec![0u16; N_STREAMS * STRIDE_T * vocab];
+                let mut h_draft_ids = vec![0u32; N_STREAMS * K_STEPS];
+                let mut h_draft_q_probs = vec![1.0f32; N_STREAMS * K_STEPS];
+                let mut h_dk_limits = vec![0u32; N_STREAMS];
+                let mut h_temps = vec![0.0f32; N_STREAMS];
+                let mut h_seeds = vec![0u64; N_STREAMS];
+
+                let spike_hi = bf16::from_f32(20.0).to_bits();
+                let spike_mid = bf16::from_f32(15.0).to_bits();
+                let spike_lo = bf16::from_f32(-50.0).to_bits();
+
+                for r in 0..N_STREAMS {
+                    h_seeds[r] = rng.next_u64();
+                    let (temp, dk) = match scenario {
+                        0 => match r % 8 {
+                            0 => (0.0f32, 5u32),                                  // greedy
+                            1 => (0.8f32, 0u32), // pure point-mass SA
+                            2 => (0.9f32, 2u32), // chained DSpark(2) + SA(3)
+                            3 => (1.1f32, 3u32), // chained DSpark(3) + SA(2)
+                            _ => (0.7f32 + [0.0f32, 0.1, 0.2, 0.3][r % 4], 5u32), // full DSpark(5)
+                        },
+                        1 => (if r % 4 == 0 { 0.0f32 } else { 0.9f32 }, 5u32),
+                        _ => (0.85f32, 5u32),
+                    };
+                    h_temps[r] = temp;
+                    h_dk_limits[r] = dk;
+
+                    for j in 0..STRIDE_T {
+                        let base = (r * STRIDE_T + j) * vocab;
+                        for v in 0..vocab {
+                            h_target_bf16[base + v] = next_bf16_logit(&mut rng);
+                        }
+                    }
+
+                    for j in 0..K_STEPS {
+                        let tok =
+                            u32::try_from((r * 31 + j * 113 + 7) % vocab).expect("tok fits u32");
+                        h_draft_ids[r * K_STEPS + j] = tok;
+                        match scenario {
+                            1 => {
+                                h_target_bf16[(r * STRIDE_T + j) * vocab + z32(tok)] = spike_hi;
+                                h_draft_q_probs[r * K_STEPS + j] = 0.25;
+                            }
+                            2 => {
+                                let j_rej = r % K_STEPS;
+                                if j < j_rej {
+                                    h_target_bf16[(r * STRIDE_T + j) * vocab + z32(tok)] = spike_hi;
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.25;
+                                } else if j == j_rej {
+                                    h_target_bf16[(r * STRIDE_T + j) * vocab + z32(tok)] = spike_lo;
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.9;
+                                } else {
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.5;
+                                }
+                            }
+                            _ => {
+                                if j < (r % (K_STEPS + 1)) {
+                                    h_target_bf16[(r * STRIDE_T + j) * vocab + z32(tok)] =
+                                        spike_mid;
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.5;
+                                } else {
+                                    h_draft_q_probs[r * K_STEPS + j] =
+                                        if j < z32(dk) { 0.85 } else { 1.0 };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let top_p_modes: [Option<f32>; 2] = [None, Some(0.95)];
+                let poison = vec![f32::from_bits(0xDEAD_BEEF); N_STREAMS * LOCAL_VOCAB];
+                let chunks: [(usize, usize); 2] = [(0, 24), (24, N_STREAMS - 24)];
+
+                for &top_p_opt in &top_p_modes {
+                    let h_top_ps = vec![top_p_opt.unwrap_or(1.0f32); N_STREAMS];
+
+                    let mut streams = Vec::with_capacity(n_gpus);
+                    let mut d_targets_bf16 = Vec::with_capacity(n_gpus);
+                    let mut d_targets_f32 = Vec::with_capacity(n_gpus);
+                    let mut d_stash_ref = Vec::with_capacity(n_gpus);
+                    let mut d_stash_bf16 = Vec::with_capacity(n_gpus);
+                    let mut d_ids = Vec::with_capacity(n_gpus);
+                    let mut d_q_probs = Vec::with_capacity(n_gpus);
+                    let mut d_dk = Vec::with_capacity(n_gpus);
+                    let mut d_temps = Vec::with_capacity(n_gpus);
+                    let mut d_top_ps = Vec::with_capacity(n_gpus);
+                    let mut d_seeds = Vec::with_capacity(n_gpus);
+                    let mut d_ref_toks = Vec::with_capacity(n_gpus);
+                    let mut d_ref_cnts = Vec::with_capacity(n_gpus);
+                    let mut d_bf16_toks = Vec::with_capacity(n_gpus);
+                    let mut d_bf16_cnts = Vec::with_capacity(n_gpus);
+
+                    for rank in 0..n_gpus {
+                        mesh.set_rank_device(rank).expect("set rank device");
+                        let st =
+                            CudaStream::new_with_priority(StreamPriority::High).expect("stream");
+                        let v_off = rank * LOCAL_VOCAB;
+                        let mut loc_t = vec![0u16; N_STREAMS * STRIDE_T * LOCAL_VOCAB];
+                        for row in 0..(N_STREAMS * STRIDE_T) {
+                            loc_t[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB].copy_from_slice(
+                                &h_target_bf16
+                                    [row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB],
+                            );
+                        }
+                        let d_t_bf16 = DeviceBuf::from_slice(&loc_t, &st).expect("upload bf16 t");
+                        let d_t_f32 = DeviceBuf::<f32>::alloc(loc_t.len()).expect("alloc f32 t");
+                        check_cuda(
+                            // SAFETY: `d_t_bf16` and `d_t_f32` have exact length `loc_t.len()` (multiple of 8).
+                            unsafe {
+                                ffi::ds_bf16_to_f32(
+                                    d_t_bf16.as_ptr(),
+                                    d_t_f32.as_ptr().cast_mut(),
+                                    d32(loc_t.len()),
+                                    st.raw(),
+                                )
+                            },
+                            "ds_bf16_to_f32",
+                        )
+                        .expect("expand bf16 to f32");
+                        let mut sr = DeviceBuf::<f32>::alloc(N_STREAMS * LOCAL_VOCAB)
+                            .expect("alloc stash ref");
+                        let mut sb = DeviceBuf::<f32>::alloc(N_STREAMS * LOCAL_VOCAB)
+                            .expect("alloc stash bf16");
+                        sr.copy_from_host(&poison, &st).expect("poison stash ref");
+                        sb.copy_from_host(&poison, &st).expect("poison stash bf16");
+                        d_targets_bf16.push(d_t_bf16);
+                        d_targets_f32.push(d_t_f32);
+                        d_stash_ref.push(sr);
+                        d_stash_bf16.push(sb);
+                        d_ids.push(DeviceBuf::from_slice(&h_draft_ids, &st).expect("upload ids"));
+                        d_q_probs
+                            .push(DeviceBuf::from_slice(&h_draft_q_probs, &st).expect("upload q"));
+                        d_dk.push(DeviceBuf::from_slice(&h_dk_limits, &st).expect("upload dk"));
+                        d_temps.push(DeviceBuf::from_slice(&h_temps, &st).expect("upload temps"));
+                        d_top_ps
+                            .push(DeviceBuf::from_slice(&h_top_ps, &st).expect("upload top_ps"));
+                        d_seeds.push(DeviceBuf::from_slice(&h_seeds, &st).expect("upload seeds"));
+                        let mut rt =
+                            DeviceBuf::<u32>::alloc(N_STREAMS * STRIDE_T).expect("alloc ref toks");
+                        let mut bt =
+                            DeviceBuf::<u32>::alloc(N_STREAMS * STRIDE_T).expect("alloc bf16 toks");
+                        let tok_poison = vec![0xCAFE_BABEu32; N_STREAMS * STRIDE_T];
+                        rt.copy_from_host(&tok_poison, &st)
+                            .expect("poison ref toks");
+                        bt.copy_from_host(&tok_poison, &st)
+                            .expect("poison bf16 toks");
+                        d_ref_toks.push(rt);
+                        d_ref_cnts.push(DeviceBuf::<u32>::alloc(N_STREAMS).expect("ref cnts"));
+                        d_bf16_toks.push(bt);
+                        d_bf16_cnts.push(DeviceBuf::<u32>::alloc(N_STREAMS).expect("bf16 cnts"));
+                        st.sync().expect("sync setup");
+                        streams.push(st);
+                    }
+
+                    // Run Pass 1 F32 reference and Pass 1 Direct BF16 across both chunks (`stash_off` advances).
+                    let mut ref_rej_count = 0usize;
+                    let mut bf16_rej_count = 0usize;
+
+                    for &(c_off, c_len) in &chunks {
+                        // Reference: `ds_p2p_sharded_reject_verify_pass1_f32`
+                        std::thread::scope(|sc| {
+                            for rank in 0..n_gpus {
+                                let dev_id = mesh.gpu_ids[rank];
+                                let t_buf = &d_targets_f32[rank];
+                                let stash_buf = &d_stash_ref[rank];
+                                let ids_buf = &d_ids[rank];
+                                let qp_buf = &d_q_probs[rank];
+                                let dk_buf = &d_dk[rank];
+                                let temp_buf = &d_temps[rank];
+                                let tp_buf = &d_top_ps[rank];
+                                let sd_buf = &d_seeds[rank];
+                                let ot_buf = &d_ref_toks[rank];
+                                let oc_buf = &d_ref_cnts[rank];
+                                let st = &streams[rank];
+                                sc.spawn(move || {
+                                    // SAFETY: valid device ordinal from `mesh`.
+                                    check_cuda(
+                                        unsafe { ffi::ds_cuda_set_device(dev_id) },
+                                        "set_device",
+                                    )
+                                    .expect("set dev");
+                                    // SAFETY: chunk slices lie strictly within per-rank device buffers.
+                                    let t_ptr = unsafe {
+                                        t_buf.as_ptr().add(c_off * STRIDE_T * LOCAL_VOCAB)
+                                    };
+                                    // SAFETY: `c_off * K_STEPS < N_STREAMS * K_STEPS`.
+                                    let ids_ptr = unsafe { ids_buf.as_ptr().add(c_off * K_STEPS) };
+                                    // SAFETY: `c_off * K_STEPS < N_STREAMS * K_STEPS`.
+                                    let qp_ptr = unsafe { qp_buf.as_ptr().add(c_off * K_STEPS) };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let dk_ptr = unsafe { dk_buf.as_ptr().add(c_off) };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let temp_ptr = unsafe { temp_buf.as_ptr().add(c_off) };
+                                    let tp_ptr = if top_p_opt.is_some() {
+                                        // SAFETY: `c_off < N_STREAMS`.
+                                        unsafe { tp_buf.as_ptr().add(c_off) }
+                                    } else {
+                                        std::ptr::null()
+                                    };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let sd_ptr = unsafe { sd_buf.as_ptr().add(c_off) };
+                                    let ot_ptr = if rank == 0 {
+                                        // SAFETY: `c_off * STRIDE_T < N_STREAMS * STRIDE_T`.
+                                        unsafe { ot_buf.as_ptr().cast_mut().add(c_off * STRIDE_T) }
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    let oc_ptr = if rank == 0 {
+                                        // SAFETY: `c_off < N_STREAMS`.
+                                        unsafe { oc_buf.as_ptr().cast_mut().add(c_off) }
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    check_cuda(
+                                        // SAFETY: all pointers stay valid through `st.sync()`.
+                                        unsafe {
+                                            ffi::ds_p2p_sharded_reject_verify_pass1_f32(
+                                                d32(rank),
+                                                t_ptr,
+                                                stash_buf.as_ptr().cast_mut(),
+                                                ids_ptr,
+                                                qp_ptr,
+                                                dk_ptr,
+                                                temp_ptr,
+                                                tp_ptr,
+                                                sd_ptr,
+                                                ot_ptr,
+                                                oc_ptr,
+                                                d32(c_len),
+                                                d32(K_STEPS),
+                                                d32(DRAFT_K_STRIDE),
+                                                d32(ref_rej_count),
+                                                d32(N_STREAMS),
+                                                d32(rank * LOCAL_VOCAB),
+                                                d32(LOCAL_VOCAB),
+                                                st.raw(),
+                                            )
+                                        },
+                                        "pass1_f32_ref",
+                                    )
+                                    .expect("pass1 f32 ref");
+                                    st.sync().expect("sync pass1 f32");
+                                });
+                            }
+                        });
+
+                        // Direct BF16: `ds_p2p_sharded_reject_verify_pass1_bf16`
+                        std::thread::scope(|sc| {
+                            for rank in 0..n_gpus {
+                                let dev_id = mesh.gpu_ids[rank];
+                                let t_buf = &d_targets_bf16[rank];
+                                let stash_buf = &d_stash_bf16[rank];
+                                let ids_buf = &d_ids[rank];
+                                let qp_buf = &d_q_probs[rank];
+                                let dk_buf = &d_dk[rank];
+                                let temp_buf = &d_temps[rank];
+                                let tp_buf = &d_top_ps[rank];
+                                let sd_buf = &d_seeds[rank];
+                                let ot_buf = &d_bf16_toks[rank];
+                                let oc_buf = &d_bf16_cnts[rank];
+                                let st = &streams[rank];
+                                sc.spawn(move || {
+                                    // SAFETY: valid device ordinal from `mesh`.
+                                    check_cuda(
+                                        unsafe { ffi::ds_cuda_set_device(dev_id) },
+                                        "set_device",
+                                    )
+                                    .expect("set dev");
+                                    // SAFETY: chunk slices lie strictly within per-rank device buffers.
+                                    let t_ptr = unsafe {
+                                        t_buf.as_ptr().add(c_off * STRIDE_T * LOCAL_VOCAB)
+                                    };
+                                    // SAFETY: `c_off * K_STEPS < N_STREAMS * K_STEPS`.
+                                    let ids_ptr = unsafe { ids_buf.as_ptr().add(c_off * K_STEPS) };
+                                    // SAFETY: `c_off * K_STEPS < N_STREAMS * K_STEPS`.
+                                    let qp_ptr = unsafe { qp_buf.as_ptr().add(c_off * K_STEPS) };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let dk_ptr = unsafe { dk_buf.as_ptr().add(c_off) };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let temp_ptr = unsafe { temp_buf.as_ptr().add(c_off) };
+                                    let tp_ptr = if top_p_opt.is_some() {
+                                        // SAFETY: `c_off < N_STREAMS`.
+                                        unsafe { tp_buf.as_ptr().add(c_off) }
+                                    } else {
+                                        std::ptr::null()
+                                    };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let sd_ptr = unsafe { sd_buf.as_ptr().add(c_off) };
+                                    let ot_ptr = if rank == 0 {
+                                        // SAFETY: `c_off * STRIDE_T < N_STREAMS * STRIDE_T`.
+                                        unsafe { ot_buf.as_ptr().cast_mut().add(c_off * STRIDE_T) }
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    let oc_ptr = if rank == 0 {
+                                        // SAFETY: `c_off < N_STREAMS`.
+                                        unsafe { oc_buf.as_ptr().cast_mut().add(c_off) }
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    check_cuda(
+                                        // SAFETY: all pointers stay valid through `st.sync()`.
+                                        unsafe {
+                                            ffi::ds_p2p_sharded_reject_verify_pass1_bf16(
+                                                d32(rank),
+                                                t_ptr,
+                                                stash_buf.as_ptr().cast_mut(),
+                                                ids_ptr,
+                                                qp_ptr,
+                                                dk_ptr,
+                                                temp_ptr,
+                                                tp_ptr,
+                                                sd_ptr,
+                                                ot_ptr,
+                                                oc_ptr,
+                                                d32(c_len),
+                                                d32(K_STEPS),
+                                                d32(DRAFT_K_STRIDE),
+                                                d32(bf16_rej_count),
+                                                d32(N_STREAMS),
+                                                d32(rank * LOCAL_VOCAB),
+                                                d32(LOCAL_VOCAB),
+                                                st.raw(),
+                                            )
+                                        },
+                                        "pass1_bf16",
+                                    )
+                                    .expect("pass1 bf16");
+                                    st.sync().expect("sync pass1 bf16");
+                                });
+                            }
+                        });
+
+                        mesh.set_rank_device(0).expect("set dev 0");
+                        let mut ref_cnts_chunk = vec![0u32; N_STREAMS];
+                        let mut bf16_cnts_chunk = vec![0u32; N_STREAMS];
+                        d_ref_cnts[0]
+                            .copy_to_host(&mut ref_cnts_chunk, &streams[0])
+                            .expect("read ref cnts");
+                        d_bf16_cnts[0]
+                            .copy_to_host(&mut bf16_cnts_chunk, &streams[0])
+                            .expect("read bf16 cnts");
+                        streams[0].sync().expect("sync cnts read");
+
+                        for i in 0..c_len {
+                            let r = c_off + i;
+                            let dk = z32(h_dk_limits[r]).min(DRAFT_K_STRIDE);
+                            let ref_acc = z32(ref_cnts_chunk[r]) - 1;
+                            if h_temps[r] > 1e-4 && ref_acc < dk && ref_acc < K_STEPS {
+                                ref_rej_count += 1;
+                            }
+                            let bf16_acc = z32(bf16_cnts_chunk[r]) - 1;
+                            if h_temps[r] > 1e-4 && bf16_acc < dk && bf16_acc < K_STEPS {
+                                bf16_rej_count += 1;
+                            }
+                        }
+                    }
+
+                    // 1. Verify 100% bit-exact identical `out_counts` and `out_tokens` on rank 0.
+                    mesh.set_rank_device(0).expect("set dev 0");
+                    let mut ref_toks = vec![0u32; N_STREAMS * STRIDE_T];
+                    let mut ref_cnts = vec![0u32; N_STREAMS];
+                    let mut bf16_toks = vec![0u32; N_STREAMS * STRIDE_T];
+                    let mut bf16_cnts = vec![0u32; N_STREAMS];
+                    d_ref_toks[0]
+                        .copy_to_host(&mut ref_toks, &streams[0])
+                        .expect("read ref toks");
+                    d_ref_cnts[0]
+                        .copy_to_host(&mut ref_cnts, &streams[0])
+                        .expect("read ref cnts");
+                    d_bf16_toks[0]
+                        .copy_to_host(&mut bf16_toks, &streams[0])
+                        .expect("read bf16 toks");
+                    d_bf16_cnts[0]
+                        .copy_to_host(&mut bf16_cnts, &streams[0])
+                        .expect("read bf16 cnts");
+                    streams[0].sync().expect("sync rank0 reads");
+
+                    assert_eq!(
+                        bf16_cnts, ref_cnts,
+                        "n_gpus={n_gpus} scenario={scenario} top_p={top_p_opt:?}: out_counts mismatch"
+                    );
+                    assert_eq!(
+                        bf16_toks, ref_toks,
+                        "n_gpus={n_gpus} scenario={scenario} top_p={top_p_opt:?}: out_tokens mismatch"
+                    );
+                    assert_eq!(
+                        bf16_rej_count, ref_rej_count,
+                        "n_gpus={n_gpus} scenario={scenario} top_p={top_p_opt:?}: rejected count mismatch"
+                    );
+
+                    // 2. Verify 100% bit-exact identical `stash_target_logits` on EVERY rank!
+                    for rank in 0..n_gpus {
+                        mesh.set_rank_device(rank).expect("set rank device");
+                        let mut s_ref = vec![0.0f32; N_STREAMS * LOCAL_VOCAB];
+                        let mut s_bf16 = vec![0.0f32; N_STREAMS * LOCAL_VOCAB];
+                        d_stash_ref[rank]
+                            .copy_to_host(&mut s_ref, &streams[rank])
+                            .expect("read stash ref");
+                        d_stash_bf16[rank]
+                            .copy_to_host(&mut s_bf16, &streams[rank])
+                            .expect("read stash bf16");
+                        streams[rank].sync().expect("sync stash read");
+
+                        let ref_bits: Vec<u32> = s_ref.iter().copied().map(f32::to_bits).collect();
+                        let bf16_bits: Vec<u32> =
+                            s_bf16.iter().copied().map(f32::to_bits).collect();
+                        assert_eq!(
+                            bf16_bits, ref_bits,
+                            "n_gpus={n_gpus} rank={rank} scenario={scenario} top_p={top_p_opt:?}: stash_target_logits mismatch"
                         );
                     }
                 }

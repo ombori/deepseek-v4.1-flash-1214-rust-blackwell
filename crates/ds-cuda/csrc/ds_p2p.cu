@@ -11876,8 +11876,19 @@ __device__ __forceinline__ int p2p_top_p_row_mode(
     return 2;
 }
 
-__device__ __forceinline__ const float* p2p_top_p_row_ptr(
-    const float* __restrict__ logits,
+} // extern "C"
+
+__device__ __forceinline__ float p2p_logit_to_f32(float x) {
+    return x;
+}
+
+__device__ __forceinline__ float p2p_logit_to_f32(uint16_t x) {
+    return bf16_to_f32(x);
+}
+
+template <typename LogitT>
+__device__ __forceinline__ const LogitT* p2p_top_p_row_ptr(
+    const LogitT* __restrict__ logits,
     int gr,
     int row_stride,
     const uint32_t* __restrict__ row_step_idx,
@@ -11954,8 +11965,9 @@ __device__ __forceinline__ void p2p_hist256_find_crossing(
 // Exchanges 1024 B/row via double-buffered `peer_recv[p][slot]` + `my_ctrl[0..1]` + `peer_flags[p][rank]`.
 // 100% deadlock-free (all CTAs participate in arrival counter; only last CTA waits & reduces) and
 // 100% CUDA-Graph capturable. Caller chunks `cur_rows <= p2p_hist_max_rows()`.
+template <typename LogitT>
 __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist1_kernel(
-    const float* __restrict__ local_logits,
+    const LogitT* __restrict__ local_logits,
     const float* __restrict__ params_t,
     const float* __restrict__ top_ps,
     const float* __restrict__ row_max,
@@ -12017,7 +12029,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist1_kernel(
         s_hist[tid] = 0.0f;
         __syncthreads();
 
-        const float* row_ptr = p2p_top_p_row_ptr(local_logits, gr, row_stride, row_step_idx, param_div, step);
+        const LogitT* row_ptr = p2p_top_p_row_ptr(local_logits, gr, row_stride, row_step_idx, param_div, step);
         const float scale_bin = static_cast<float>(P2P_TOP_P_HIST_BINS - 1) / P2P_TOP_P_HIST_RANGE;
         auto proc = [&](float lv) {
             if (isfinite(lv)) {
@@ -12032,19 +12044,43 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist1_kernel(
                 }
             }
         };
-        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                float4 v4 = __ldg(row4 + i4);
-                proc(v4.x); proc(v4.y); proc(v4.z); proc(v4.w);
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                proc(__ldg(row_ptr + i));
+        if constexpr (sizeof(LogitT) == 2) {
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv8 = local_vocab >> 3;
+                const uint4* row8 = reinterpret_cast<const uint4*>(row_ptr);
+                for (int i8 = tid; i8 < lv8; i8 += 256) {
+                    uint4 v8 = __ldg(row8 + i8);
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v8);
+                    float2 f0 = __bfloat1622float2(b2[0]);
+                    float2 f1 = __bfloat1622float2(b2[1]);
+                    float2 f2 = __bfloat1622float2(b2[2]);
+                    float2 f3 = __bfloat1622float2(b2[3]);
+                    proc(f0.x); proc(f0.y); proc(f1.x); proc(f1.y);
+                    proc(f2.x); proc(f2.y); proc(f3.x); proc(f3.y);
+                }
+                for (int i = (lv8 << 3) + tid; i < local_vocab; i += 256) {
+                    proc(p2p_logit_to_f32(__ldg(row_ptr + i)));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    proc(p2p_logit_to_f32(__ldg(row_ptr + i)));
+                }
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                proc(__ldg(row_ptr + i));
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    float4 v4 = __ldg(row4 + i4);
+                    proc(v4.x); proc(v4.y); proc(v4.z); proc(v4.w);
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    proc(__ldg(row_ptr + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    proc(__ldg(row_ptr + i));
+                }
             }
         }
         __syncthreads();
@@ -12154,8 +12190,9 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist1_kernel(
 
 // Distributed 2-Level Log-Gap Histogram Round 2 (fine 256 sub-bins inside crossing bin `bstar[gr]`).
 // Uses alternating double-buffer slot `epoch & 1` in `peer_recv` to finalize exact `(tau, z_nuc)`.
+template <typename LogitT>
 __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist2_kernel(
-    const float* __restrict__ local_logits,
+    const LogitT* __restrict__ local_logits,
     const float* __restrict__ params_t,
     const float* __restrict__ top_ps,
     const float* __restrict__ row_max,
@@ -12213,7 +12250,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist2_kernel(
         s_hist[tid] = 0.0f;
         __syncthreads();
 
-        const float* row_ptr = p2p_top_p_row_ptr(local_logits, gr, row_stride, row_step_idx, param_div, step);
+        const LogitT* row_ptr = p2p_top_p_row_ptr(local_logits, gr, row_stride, row_step_idx, param_div, step);
         auto proc_sub = [&](float lv) {
             if (isfinite(lv)) {
                 float d = m_val - lv * inv_t;
@@ -12226,19 +12263,43 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist2_kernel(
                 }
             }
         };
-        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                float4 v4 = __ldg(row4 + i4);
-                proc_sub(v4.x); proc_sub(v4.y); proc_sub(v4.z); proc_sub(v4.w);
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                proc_sub(__ldg(row_ptr + i));
+        if constexpr (sizeof(LogitT) == 2) {
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv8 = local_vocab >> 3;
+                const uint4* row8 = reinterpret_cast<const uint4*>(row_ptr);
+                for (int i8 = tid; i8 < lv8; i8 += 256) {
+                    uint4 v8 = __ldg(row8 + i8);
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v8);
+                    float2 f0 = __bfloat1622float2(b2[0]);
+                    float2 f1 = __bfloat1622float2(b2[1]);
+                    float2 f2 = __bfloat1622float2(b2[2]);
+                    float2 f3 = __bfloat1622float2(b2[3]);
+                    proc_sub(f0.x); proc_sub(f0.y); proc_sub(f1.x); proc_sub(f1.y);
+                    proc_sub(f2.x); proc_sub(f2.y); proc_sub(f3.x); proc_sub(f3.y);
+                }
+                for (int i = (lv8 << 3) + tid; i < local_vocab; i += 256) {
+                    proc_sub(p2p_logit_to_f32(__ldg(row_ptr + i)));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    proc_sub(p2p_logit_to_f32(__ldg(row_ptr + i)));
+                }
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                proc_sub(__ldg(row_ptr + i));
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    float4 v4 = __ldg(row4 + i4);
+                    proc_sub(v4.x); proc_sub(v4.y); proc_sub(v4.z); proc_sub(v4.w);
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    proc_sub(__ldg(row_ptr + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    proc_sub(__ldg(row_ptr + i));
+                }
             }
         }
         __syncthreads();
@@ -12342,8 +12403,9 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_top_p_hist2_kernel(
 // Reject-Verify Step 1: For all `cur_s * (k_steps + 1)` target rows, compute global `(max_p, Z_p, argmax_p)` +
 // exact `s(draft_ids[r, j])` for stochastic streams, OR exact global `target_argmax` for greedy streams.
 // Initializes default `p_tau = -1e30f, p_z_nuc = Z_p` (overwritten by `hist1`/`hist2` when `top_ps != nullptr`).
+template <typename LogitT>
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel(
-    const float* __restrict__ target_local_logits,
+    const LogitT* __restrict__ target_local_logits,
     const uint32_t* __restrict__ draft_ids,
     const float* __restrict__ temperatures,
     DsP2pVerifyScratch* __restrict__ sc,
@@ -12380,7 +12442,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
     const uint32_t epoch = s_epoch;
     const uint32_t slot = epoch & 1u;
 
-    const float* row_ptr = target_local_logits + static_cast<size_t>(row) * local_vocab;
+    const LogitT* row_ptr = target_local_logits + static_cast<size_t>(row) * local_vocab;
     float a0 = -3.402823466e+38f;
     float a1 = 0.0f;
     uint32_t best_i = DS_INVALID_TOKEN_ID;
@@ -12395,23 +12457,54 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
                 best_i = gv;
             }
         };
-        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                float4 v4 = row4[i4];
-                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
-                visit_stoch(v4.x, b + 0u);
-                visit_stoch(v4.y, b + 1u);
-                visit_stoch(v4.z, b + 2u);
-                visit_stoch(v4.w, b + 3u);
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                visit_stoch(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+        if constexpr (sizeof(LogitT) == 2) {
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv8 = local_vocab >> 3;
+                const uint4* row8 = reinterpret_cast<const uint4*>(row_ptr);
+                for (int i8 = tid; i8 < lv8; i8 += 256) {
+                    uint4 v8 = __ldg(row8 + i8);
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v8);
+                    float2 f0 = __bfloat1622float2(b2[0]);
+                    float2 f1 = __bfloat1622float2(b2[1]);
+                    float2 f2 = __bfloat1622float2(b2[2]);
+                    float2 f3 = __bfloat1622float2(b2[3]);
+                    uint32_t b = static_cast<uint32_t>(vocab_off + (i8 << 3));
+                    visit_stoch(f0.x, b + 0u);
+                    visit_stoch(f0.y, b + 1u);
+                    visit_stoch(f1.x, b + 2u);
+                    visit_stoch(f1.y, b + 3u);
+                    visit_stoch(f2.x, b + 4u);
+                    visit_stoch(f2.y, b + 5u);
+                    visit_stoch(f3.x, b + 6u);
+                    visit_stoch(f3.y, b + 7u);
+                }
+                for (int i = (lv8 << 3) + tid; i < local_vocab; i += 256) {
+                    visit_stoch(p2p_logit_to_f32(__ldg(row_ptr + i)), static_cast<uint32_t>(vocab_off + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    visit_stoch(p2p_logit_to_f32(__ldg(row_ptr + i)), static_cast<uint32_t>(vocab_off + i));
+                }
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                visit_stoch(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    float4 v4 = row4[i4];
+                    uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                    visit_stoch(v4.x, b + 0u);
+                    visit_stoch(v4.y, b + 1u);
+                    visit_stoch(v4.z, b + 2u);
+                    visit_stoch(v4.w, b + 3u);
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    visit_stoch(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    visit_stoch(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                }
             }
         }
 #pragma unroll
@@ -12429,27 +12522,62 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
             s_idx[warp] = best_i;
         }
     } else {
-        if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                float4 v4 = row4[i4];
-                uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
-                if (ds_argmax_better(v4.x, b + 0u, a0, best_i)) { a0 = v4.x; best_i = b + 0u; }
-                if (ds_argmax_better(v4.y, b + 1u, a0, best_i)) { a0 = v4.y; best_i = b + 1u; }
-                if (ds_argmax_better(v4.z, b + 2u, a0, best_i)) { a0 = v4.z; best_i = b + 2u; }
-                if (ds_argmax_better(v4.w, b + 3u, a0, best_i)) { a0 = v4.w; best_i = b + 3u; }
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                uint32_t gv = static_cast<uint32_t>(vocab_off + i);
-                float cv = row_ptr[i];
-                if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+        if constexpr (sizeof(LogitT) == 2) {
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv8 = local_vocab >> 3;
+                const uint4* row8 = reinterpret_cast<const uint4*>(row_ptr);
+                for (int i8 = tid; i8 < lv8; i8 += 256) {
+                    uint4 v8 = __ldg(row8 + i8);
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v8);
+                    float2 f0 = __bfloat1622float2(b2[0]);
+                    float2 f1 = __bfloat1622float2(b2[1]);
+                    float2 f2 = __bfloat1622float2(b2[2]);
+                    float2 f3 = __bfloat1622float2(b2[3]);
+                    uint32_t b = static_cast<uint32_t>(vocab_off + (i8 << 3));
+                    if (ds_argmax_better(f0.x, b + 0u, a0, best_i)) { a0 = f0.x; best_i = b + 0u; }
+                    if (ds_argmax_better(f0.y, b + 1u, a0, best_i)) { a0 = f0.y; best_i = b + 1u; }
+                    if (ds_argmax_better(f1.x, b + 2u, a0, best_i)) { a0 = f1.x; best_i = b + 2u; }
+                    if (ds_argmax_better(f1.y, b + 3u, a0, best_i)) { a0 = f1.y; best_i = b + 3u; }
+                    if (ds_argmax_better(f2.x, b + 4u, a0, best_i)) { a0 = f2.x; best_i = b + 4u; }
+                    if (ds_argmax_better(f2.y, b + 5u, a0, best_i)) { a0 = f2.y; best_i = b + 5u; }
+                    if (ds_argmax_better(f3.x, b + 6u, a0, best_i)) { a0 = f3.x; best_i = b + 6u; }
+                    if (ds_argmax_better(f3.y, b + 7u, a0, best_i)) { a0 = f3.y; best_i = b + 7u; }
+                }
+                for (int i = (lv8 << 3) + tid; i < local_vocab; i += 256) {
+                    uint32_t gv = static_cast<uint32_t>(vocab_off + i);
+                    float cv = p2p_logit_to_f32(__ldg(row_ptr + i));
+                    if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    uint32_t gv = static_cast<uint32_t>(vocab_off + i);
+                    float cv = p2p_logit_to_f32(__ldg(row_ptr + i));
+                    if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+                }
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                uint32_t gv = static_cast<uint32_t>(vocab_off + i);
-                float cv = row_ptr[i];
-                if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    float4 v4 = row4[i4];
+                    uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                    if (ds_argmax_better(v4.x, b + 0u, a0, best_i)) { a0 = v4.x; best_i = b + 0u; }
+                    if (ds_argmax_better(v4.y, b + 1u, a0, best_i)) { a0 = v4.y; best_i = b + 1u; }
+                    if (ds_argmax_better(v4.z, b + 2u, a0, best_i)) { a0 = v4.z; best_i = b + 2u; }
+                    if (ds_argmax_better(v4.w, b + 3u, a0, best_i)) { a0 = v4.w; best_i = b + 3u; }
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    uint32_t gv = static_cast<uint32_t>(vocab_off + i);
+                    float cv = row_ptr[i];
+                    if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    uint32_t gv = static_cast<uint32_t>(vocab_off + i);
+                    float cv = row_ptr[i];
+                    if (ds_argmax_better(cv, gv, a0, best_i)) { a0 = cv; best_i = gv; }
+                }
             }
         }
 #pragma unroll
@@ -12493,7 +12621,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
                 uint32_t dj = draft_ids[static_cast<size_t>(r) * k_steps + j];
                 if (dj >= static_cast<uint32_t>(vocab_off) &&
                     dj < static_cast<uint32_t>(vocab_off + local_vocab)) {
-                    final_sd = row_ptr[dj - static_cast<uint32_t>(vocab_off)] * inv_t;
+                    final_sd = p2p_logit_to_f32(row_ptr[dj - static_cast<uint32_t>(vocab_off)]) * inv_t;
                     w1 |= 0x8000000000000000ULL | static_cast<uint64_t>(__float_as_uint(final_sd));
                 }
             }
@@ -12611,6 +12739,8 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_step1_target_kernel
         }
     }
 }
+
+extern "C" {
 
 // Reject-Verify Step 2: Deterministic per-(stream, step) Leviathan/Chen rejection evaluation
 // with exact nucleus masking (`p_tau`, `p_z_nuc`, `p_argmax`).
@@ -13560,8 +13690,11 @@ __global__ void p2p_sharded_reject_pass1_eval_compact_kernel(
 //   rejected target logit row `target_local_logits[(r * stride_t + n_acc) * local_vocab .. +local_vocab]`
 //   into `stash_target_logits[slot * local_vocab .. +local_vocab]`.
 // - ALL `n_streams` CTAs participate in the BAR1 epoch barrier (and `n_gpus <= 1` runs cleanly).
+} // extern "C"
+
+template <typename LogitT>
 __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_pass1_bonus_and_stash_kernel(
-    const float* __restrict__ target_local_logits,
+    const LogitT* __restrict__ target_local_logits,
     float* __restrict__ stash_target_logits,
     const uint32_t* __restrict__ draft_ids,
     const uint32_t* __restrict__ dspark_k_limits,
@@ -13631,7 +13764,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_pass1_bonus_and_sta
             const float inv_t = 1.0f / temp;
             const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[r] : 0ULL;
             const uint64_t bseed = ds_p2p_splitmix64(seed ^ 0xB0705000ULL);
-            const float* row_ptr = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
+            const LogitT* row_ptr = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
             float bg = -3.402823466e+38f;
             uint32_t bi = DS_INVALID_TOKEN_ID;
             auto visit_bonus = [&](float lv, uint32_t gv) {
@@ -13642,23 +13775,54 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_pass1_bonus_and_sta
                     if (ds_argmax_better(gs, gv, bg, bi)) { bg = gs; bi = gv; }
                 }
             };
-            if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
-                const int lv4 = local_vocab >> 2;
-                const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-                for (int i4 = tid; i4 < lv4; i4 += 256) {
-                    float4 v4 = row4[i4];
-                    uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
-                    visit_bonus(v4.x, b + 0u);
-                    visit_bonus(v4.y, b + 1u);
-                    visit_bonus(v4.z, b + 2u);
-                    visit_bonus(v4.w, b + 3u);
-                }
-                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                    visit_bonus(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+            if constexpr (sizeof(LogitT) == 2) {
+                if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                    const int lv8 = local_vocab >> 3;
+                    const uint4* row8 = reinterpret_cast<const uint4*>(row_ptr);
+                    for (int i8 = tid; i8 < lv8; i8 += 256) {
+                        uint4 v8 = __ldg(row8 + i8);
+                        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v8);
+                        float2 f0 = __bfloat1622float2(b2[0]);
+                        float2 f1 = __bfloat1622float2(b2[1]);
+                        float2 f2 = __bfloat1622float2(b2[2]);
+                        float2 f3 = __bfloat1622float2(b2[3]);
+                        uint32_t b = static_cast<uint32_t>(vocab_off + (i8 << 3));
+                        visit_bonus(f0.x, b + 0u);
+                        visit_bonus(f0.y, b + 1u);
+                        visit_bonus(f1.x, b + 2u);
+                        visit_bonus(f1.y, b + 3u);
+                        visit_bonus(f2.x, b + 4u);
+                        visit_bonus(f2.y, b + 5u);
+                        visit_bonus(f3.x, b + 6u);
+                        visit_bonus(f3.y, b + 7u);
+                    }
+                    for (int i = (lv8 << 3) + tid; i < local_vocab; i += 256) {
+                        visit_bonus(p2p_logit_to_f32(__ldg(row_ptr + i)), static_cast<uint32_t>(vocab_off + i));
+                    }
+                } else {
+                    for (int i = tid; i < local_vocab; i += 256) {
+                        visit_bonus(p2p_logit_to_f32(__ldg(row_ptr + i)), static_cast<uint32_t>(vocab_off + i));
+                    }
                 }
             } else {
-                for (int i = tid; i < local_vocab; i += 256) {
-                    visit_bonus(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                    const int lv4 = local_vocab >> 2;
+                    const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+                    for (int i4 = tid; i4 < lv4; i4 += 256) {
+                        float4 v4 = row4[i4];
+                        uint32_t b = static_cast<uint32_t>(vocab_off + (i4 << 2));
+                        visit_bonus(v4.x, b + 0u);
+                        visit_bonus(v4.y, b + 1u);
+                        visit_bonus(v4.z, b + 2u);
+                        visit_bonus(v4.w, b + 3u);
+                    }
+                    for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                        visit_bonus(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                    }
+                } else {
+                    for (int i = tid; i < local_vocab; i += 256) {
+                        visit_bonus(row_ptr[i], static_cast<uint32_t>(vocab_off + i));
+                    }
                 }
             }
 #pragma unroll
@@ -13687,21 +13851,46 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_pass1_bonus_and_sta
         }
     } else if (stash_slot != 0xFFFFFFFFu && stash_target_logits != nullptr) {
         const int p_row = r * stride_t + n_acc;
-        const float* src_row = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
+        const LogitT* src_row = target_local_logits + static_cast<size_t>(p_row) * local_vocab;
         float* dst_row = stash_target_logits + static_cast<size_t>(stash_slot) * local_vocab;
-        if (((reinterpret_cast<uintptr_t>(src_row) | reinterpret_cast<uintptr_t>(dst_row)) & 15u) == 0u) {
-            const int lv4 = local_vocab >> 2;
-            const float4* src4 = reinterpret_cast<const float4*>(src_row);
-            float4* dst4 = reinterpret_cast<float4*>(dst_row);
-            for (int i4 = tid; i4 < lv4; i4 += 256) {
-                dst4[i4] = __ldg(src4 + i4);
-            }
-            for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
-                dst_row[i] = __ldg(src_row + i);
+        if constexpr (sizeof(LogitT) == 2) {
+            if (((reinterpret_cast<uintptr_t>(src_row) | reinterpret_cast<uintptr_t>(dst_row)) & 15u) == 0u) {
+                const int lv8 = local_vocab >> 3;
+                const uint4* src8 = reinterpret_cast<const uint4*>(src_row);
+                float4* dst4 = reinterpret_cast<float4*>(dst_row);
+                for (int i8 = tid; i8 < lv8; i8 += 256) {
+                    uint4 v8 = __ldg(src8 + i8);
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v8);
+                    float2 f0 = __bfloat1622float2(b2[0]);
+                    float2 f1 = __bfloat1622float2(b2[1]);
+                    float2 f2 = __bfloat1622float2(b2[2]);
+                    float2 f3 = __bfloat1622float2(b2[3]);
+                    dst4[(i8 << 1) + 0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    dst4[(i8 << 1) + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+                }
+                for (int i = (lv8 << 3) + tid; i < local_vocab; i += 256) {
+                    dst_row[i] = p2p_logit_to_f32(__ldg(src_row + i));
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    dst_row[i] = p2p_logit_to_f32(__ldg(src_row + i));
+                }
             }
         } else {
-            for (int i = tid; i < local_vocab; i += 256) {
-                dst_row[i] = __ldg(src_row + i);
+            if (((reinterpret_cast<uintptr_t>(src_row) | reinterpret_cast<uintptr_t>(dst_row)) & 15u) == 0u) {
+                const int lv4 = local_vocab >> 2;
+                const float4* src4 = reinterpret_cast<const float4*>(src_row);
+                float4* dst4 = reinterpret_cast<float4*>(dst_row);
+                for (int i4 = tid; i4 < lv4; i4 += 256) {
+                    dst4[i4] = __ldg(src4 + i4);
+                }
+                for (int i = (lv4 << 2) + tid; i < local_vocab; i += 256) {
+                    dst_row[i] = __ldg(src_row + i);
+                }
+            } else {
+                for (int i = tid; i < local_vocab; i += 256) {
+                    dst_row[i] = __ldg(src_row + i);
+                }
             }
         }
     }
@@ -13775,6 +13964,8 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_reject_pass1_bonus_and_sta
         }
     }
 }
+
+extern "C" {
 
 // Pass 2 Optional Step 0: Compute exact `(q_max, q_z, q_argmax)` on compacted rejected draft rows
 // `[n_rej, local_vocab]` when `rej_q_meta_3f == nullptr` (initializes `q_tau = -1e30f, q_z_nuc = q_z`).
@@ -15552,11 +15743,11 @@ int ds_p2p_sharded_sample_top_p_f32(
             l_ptr, it_ptr, sc, cur_m, vocab_off, local_vocab, args);
         for (int h0 = 0; h0 < cur_m; h0 += max_h) {
             const int cur_h = min(max_h, cur_m - h0);
-            p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+            p2p_sharded_top_p_hist1_kernel<float><<<cur_h, 256, 0, st>>>(
                 l_ptr, it_ptr, tp_ptr,
                 sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                 nullptr, h0, cur_h, local_vocab, local_vocab, 1, /*temps_are_inv=*/1, args);
-            p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+            p2p_sharded_top_p_hist2_kernel<float><<<cur_h, 256, 0, st>>>(
                 l_ptr, it_ptr, tp_ptr,
                 sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                 nullptr, h0, cur_h, local_vocab, local_vocab, 1, /*temps_are_inv=*/1, args);
@@ -15725,11 +15916,11 @@ int ds_p2p_sharded_markov_sample_top_p_f32(
         if (tp_ptr != nullptr) {
             for (int h0 = 0; h0 < cur_s; h0 += max_h) {
                 const int cur_h = min(max_h, cur_s - h0);
-                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist1_kernel<float><<<cur_h, 256, 0, st>>>(
                     l_ptr, temp_ptr, tp_ptr,
                     sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                     nullptr, h0, cur_h, row_stride, local_vocab, 1, /*temps_are_inv=*/0, args);
-                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist2_kernel<float><<<cur_h, 256, 0, st>>>(
                     l_ptr, temp_ptr, tp_ptr,
                     sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                     nullptr, h0, cur_h, row_stride, local_vocab, 1, /*temps_are_inv=*/0, args);
@@ -15808,17 +15999,17 @@ int ds_p2p_sharded_reject_verify_chained_top_p_f32(
         uint32_t* out_t_ptr = (out_tokens != nullptr) ? (out_tokens + static_cast<size_t>(s0) * stride_t) : nullptr;
         uint32_t* out_c_ptr = (out_counts != nullptr) ? (out_counts + s0) : nullptr;
 
-        p2p_sharded_reject_step1_target_kernel<<<cur_rows, 256, 0, st>>>(
+        p2p_sharded_reject_step1_target_kernel<float><<<cur_rows, 256, 0, st>>>(
             t_ptr, did_ptr, temp_ptr, sc, cur_s, k_steps, vocab_off, local_vocab, args);
 
         if (top_p_ptr != nullptr) {
             for (int h0 = 0; h0 < cur_rows; h0 += max_h) {
                 const int cur_h = min(max_h, cur_rows - h0);
-                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist1_kernel<float><<<cur_h, 256, 0, st>>>(
                     t_ptr, temp_ptr, top_p_ptr,
                     sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                     nullptr, h0, cur_h, local_vocab, local_vocab, stride_t, /*temps_are_inv=*/0, args);
-                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist2_kernel<float><<<cur_h, 256, 0, st>>>(
                     t_ptr, temp_ptr, top_p_ptr,
                     sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                     nullptr, h0, cur_h, local_vocab, local_vocab, stride_t, /*temps_are_inv=*/0, args);
@@ -15835,11 +16026,11 @@ int ds_p2p_sharded_reject_verify_chained_top_p_f32(
         if (top_p_ptr != nullptr && dq_meta_ptr == nullptr && d_ptr != nullptr && draft_k_stride > 0) {
             for (int h0 = 0; h0 < cur_s; h0 += max_h) {
                 const int cur_h = min(max_h, cur_s - h0);
-                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist1_kernel<float><<<cur_h, 256, 0, st>>>(
                     d_ptr, temp_ptr, top_p_ptr,
                     sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
                     sc->n_accept, h0, cur_h, local_vocab, local_vocab, draft_k_stride, /*temps_are_inv=*/0, args);
-                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist2_kernel<float><<<cur_h, 256, 0, st>>>(
                     d_ptr, temp_ptr, top_p_ptr,
                     sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
                     sc->n_accept, h0, cur_h, local_vocab, local_vocab, draft_k_stride, /*temps_are_inv=*/0, args);
@@ -15928,9 +16119,12 @@ int ds_p2p_sharded_reject_verify_f32(
         stream);
 }
 
-int ds_p2p_sharded_reject_verify_pass1_f32(
+} // extern "C"
+
+template <typename LogitT>
+static int ds_p2p_sharded_reject_verify_pass1_impl(
     int rank,
-    const float* target_local_logits,
+    const LogitT* target_local_logits,
     float* stash_target_logits,
     const uint32_t* draft_ids,
     const float* draft_q_probs,
@@ -15973,7 +16167,7 @@ int ds_p2p_sharded_reject_verify_pass1_f32(
     const int cur_rows = n_streams * stride_t;
     const int eff_stash_cap = min(stash_cap, P2P_VERIFY_CHUNK_MAX);
 
-    p2p_sharded_reject_step1_target_kernel<<<cur_rows, 256, 0, st>>>(
+    p2p_sharded_reject_step1_target_kernel<LogitT><<<cur_rows, 256, 0, st>>>(
         target_local_logits, draft_ids, temperatures, sc,
         n_streams, k_steps, vocab_off, local_vocab, args);
 
@@ -15981,11 +16175,11 @@ int ds_p2p_sharded_reject_verify_pass1_f32(
         const int max_h = p2p_hist_max_rows();
         for (int h0 = 0; h0 < cur_rows; h0 += max_h) {
             const int cur_h = min(max_h, cur_rows - h0);
-            p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+            p2p_sharded_top_p_hist1_kernel<LogitT><<<cur_h, 256, 0, st>>>(
                 target_local_logits, temperatures, top_ps,
                 sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                 nullptr, h0, cur_h, local_vocab, local_vocab, stride_t, /*temps_are_inv=*/0, args);
-            p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+            p2p_sharded_top_p_hist2_kernel<LogitT><<<cur_h, 256, 0, st>>>(
                 target_local_logits, temperatures, top_ps,
                 sc->p_max, sc->p_z, sc->bstar, sc->prefix_bstar, sc->p_tau, sc->p_z_nuc,
                 nullptr, h0, cur_h, local_vocab, local_vocab, stride_t, /*temps_are_inv=*/0, args);
@@ -15996,12 +16190,98 @@ int ds_p2p_sharded_reject_verify_pass1_f32(
         draft_ids, draft_q_probs, dspark_k_limits, temperatures, rng_seeds, sc,
         out_tokens, out_counts, n_streams, k_steps, draft_k_stride, stash_off, eff_stash_cap);
 
-    p2p_sharded_reject_pass1_bonus_and_stash_kernel<<<n_streams, 256, 0, st>>>(
+    p2p_sharded_reject_pass1_bonus_and_stash_kernel<LogitT><<<n_streams, 256, 0, st>>>(
         target_local_logits, stash_target_logits, draft_ids, dspark_k_limits,
         temperatures, rng_seeds, sc, out_tokens,
         n_streams, k_steps, draft_k_stride, vocab_off, local_vocab, args);
 
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" {
+
+int ds_p2p_sharded_reject_verify_pass1_f32(
+    int rank,
+    const float* target_local_logits,
+    float* stash_target_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const uint32_t* dspark_k_limits,
+    const float* temperatures,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int draft_k_stride,
+    int stash_off,
+    int stash_cap,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream) {
+    return ds_p2p_sharded_reject_verify_pass1_impl<float>(
+        rank,
+        target_local_logits,
+        stash_target_logits,
+        draft_ids,
+        draft_q_probs,
+        dspark_k_limits,
+        temperatures,
+        top_ps,
+        rng_seeds,
+        out_tokens,
+        out_counts,
+        n_streams,
+        k_steps,
+        draft_k_stride,
+        stash_off,
+        stash_cap,
+        vocab_off,
+        local_vocab,
+        stream);
+}
+
+int ds_p2p_sharded_reject_verify_pass1_bf16(
+    int rank,
+    const uint16_t* target_local_logits_bf16,
+    float* stash_target_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const uint32_t* dspark_k_limits,
+    const float* temperatures,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int draft_k_stride,
+    int stash_off,
+    int stash_cap,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream) {
+    return ds_p2p_sharded_reject_verify_pass1_impl<uint16_t>(
+        rank,
+        target_local_logits_bf16,
+        stash_target_logits,
+        draft_ids,
+        draft_q_probs,
+        dspark_k_limits,
+        temperatures,
+        top_ps,
+        rng_seeds,
+        out_tokens,
+        out_counts,
+        n_streams,
+        k_steps,
+        draft_k_stride,
+        stash_off,
+        stash_cap,
+        vocab_off,
+        local_vocab,
+        stream);
 }
 
 int ds_p2p_sharded_reject_verify_pass2_f32(
@@ -16043,11 +16323,11 @@ int ds_p2p_sharded_reject_verify_pass2_f32(
             const int max_h = p2p_hist_max_rows();
             for (int h0 = 0; h0 < n_rej; h0 += max_h) {
                 const int cur_h = min(max_h, n_rej - h0);
-                p2p_sharded_top_p_hist1_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist1_kernel<float><<<cur_h, 256, 0, st>>>(
                     draft_local_logits, temperatures, top_ps,
                     sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
                     nullptr, h0, cur_h, local_vocab, local_vocab, /*param_div=*/1, /*temps_are_inv=*/0, args);
-                p2p_sharded_top_p_hist2_kernel<<<cur_h, 256, 0, st>>>(
+                p2p_sharded_top_p_hist2_kernel<float><<<cur_h, 256, 0, st>>>(
                     draft_local_logits, temperatures, top_ps,
                     sc->q_max, sc->q_z, sc->bstar, sc->prefix_bstar, sc->q_tau, sc->q_z_nuc,
                     nullptr, h0, cur_h, local_vocab, local_vocab, /*param_div=*/1, /*temps_are_inv=*/0, args);

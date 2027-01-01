@@ -3902,6 +3902,208 @@ impl Gb300ModelRunner {
             .min(init_cap)
     }
 
+    /// Wave 67B: Pre-warms DSpark dense (`wq_b`, `wo_b`, `shared_w13_full`, `shared_w2_full`,
+    /// `gate_weight`) cuBLASLt plans (both WHT-16 NVFP4 and MXFP8, even when backbone MXFP8 was
+    /// dropped via `SAGE_DENSE_WHT16_DROP_FP8=1`) on idle `self.stream` + `self.aux_stream`
+    /// BEFORE `ep_barrier` and CUDA Graph capture.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear per-shape cuBLASLt plan warmup sequence across DSpark dense GEMMs on stream and aux_stream"
+    )]
+    fn warm_dspark_dp_dense_plans(&mut self, local_b: usize) -> Result<()> {
+        if local_b == 0 {
+            return Ok(());
+        }
+        let already_warmed = self
+            .dspark
+            .as_ref()
+            .is_none_or(|d| d.warmed_dspark_local_b.contains(&local_b));
+        if already_warmed {
+            return Ok(());
+        }
+        let Some(ref dsp) = self.dspark else {
+            return Ok(());
+        };
+        let Some(l0) = dsp.layers.first() else {
+            return Ok(());
+        };
+        let Some(ref dp) = self.dp_scratch else {
+            return Ok(());
+        };
+        let bs = &self.scratch;
+        let b = count_i32(local_b);
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
+        let s = self.stream.raw();
+        let aux = self.aux_stream.raw();
+        if let Some(nv) = l0.wq_b.nvfp4_for_m(local_b) {
+            // SAFETY: idle scratch warmup sized for `local_b <= attn_strip_cap`.
+            let _ = unsafe {
+                ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                    bs.qr.as_ptr(),
+                    qr_kv_stride,
+                    l0.q_norm.as_ptr(),
+                    nv.weight.as_ptr(),
+                    nv.scale_swizzled.as_ptr(),
+                    bs.q.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wq_b.n),
+                    count_i32(l0.wq_b.k),
+                    ds41::RMS_NORM_EPS,
+                    nv.alpha,
+                    s,
+                )
+            };
+        } else if !l0.wq_b.weight.is_empty() {
+            // SAFETY: idle scratch warmup sized for `local_b <= attn_strip_cap`.
+            let _ = unsafe {
+                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                    bs.qr.as_ptr(),
+                    qr_kv_stride,
+                    l0.q_norm.as_ptr(),
+                    l0.wq_b.weight.as_ptr(),
+                    l0.wq_b.scale_swizzled.as_ptr(),
+                    bs.q.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wq_b.n),
+                    count_i32(l0.wq_b.k),
+                    ds41::RMS_NORM_EPS,
+                    s,
+                )
+            };
+        }
+        if let Some(nv) = l0.wo_b.nvfp4_for_m(local_b) {
+            // SAFETY: idle scratch warmup sized for `local_b <= attn_strip_cap`.
+            let _ = unsafe {
+                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                    bs.o_lora.as_ptr(),
+                    nv.weight.as_ptr(),
+                    nv.scale_swizzled.as_ptr(),
+                    bs.sub_out.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wo_b.n),
+                    count_i32(l0.wo_b.k),
+                    nv.alpha,
+                    s,
+                )
+            };
+        } else if !l0.wo_b.weight.is_empty() {
+            // SAFETY: idle scratch warmup sized for `local_b <= attn_strip_cap`.
+            let _ = unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    bs.o_lora.as_ptr(),
+                    l0.wo_b.weight.as_ptr(),
+                    l0.wo_b.scale_swizzled.as_ptr(),
+                    bs.sub_out.as_ptr().cast_mut(),
+                    b,
+                    count_i32(l0.wo_b.n),
+                    count_i32(l0.wo_b.k),
+                    s,
+                )
+            };
+        }
+        if local_b > 8 {
+            // SAFETY: idle scratch warmup sized for `local_b <= local_step_cap`.
+            let _ = unsafe {
+                ffi::ds_cublaslt_bf16_gemm_f32(
+                    bs.h_norm.as_ptr(),
+                    l0.gate_weight.as_ptr(),
+                    bs.gate_logits.as_ptr().cast_mut(),
+                    b,
+                    count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                    d,
+                    s,
+                )
+            };
+        }
+        if let (Some(sw13), Some(sw2)) = (l0.shared_w13_full.as_ref(), l0.shared_w2_full.as_ref()) {
+            if let Some(nv) = sw13.nvfp4_for_m(local_b) {
+                // SAFETY: `aux_stream` writes disjoint `dp.ffn_gate`; both streams sync below.
+                let _ = unsafe {
+                    ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                        bs.h_norm.as_ptr(),
+                        nv.weight.as_ptr(),
+                        nv.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        b,
+                        count_i32(sw13.n),
+                        count_i32(sw13.k),
+                        nv.alpha,
+                        aux,
+                    )
+                };
+            } else if local_b > 1 && !sw13.weight.is_empty() {
+                // SAFETY: `aux_stream` writes disjoint `dp.ffn_gate`; both streams sync below.
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                        bs.h_norm.as_ptr(),
+                        sw13.weight.as_ptr(),
+                        sw13.scale_swizzled.as_ptr(),
+                        dp.ffn_gate.as_ptr().cast_mut(),
+                        b,
+                        count_i32(sw13.n),
+                        count_i32(sw13.k),
+                        aux,
+                    )
+                };
+            }
+            if let Some(nv) = sw2.nvfp4_for_m(local_b) {
+                // SAFETY: idle `dp.ffn_gate` warmup into `act_fp8_aux`/`act_sf_aux`.
+                let _ = unsafe {
+                    ffi::ds_swiglu_stacked_wht16_nvfp4_aux(
+                        dp.ffn_gate.as_ptr(),
+                        b,
+                        count_i32(sw2.k),
+                        ds41::SWIGLU_LIMIT,
+                        aux,
+                    )
+                };
+                // SAFETY: `aux_stream` writes disjoint `dp.sub_out`; both streams sync below.
+                let _ = unsafe {
+                    ffi::ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+                        nv.weight.as_ptr(),
+                        nv.scale_swizzled.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        b,
+                        count_i32(sw2.n),
+                        count_i32(sw2.k),
+                        nv.alpha,
+                        aux,
+                    )
+                };
+            } else if local_b > 1 && !sw2.weight.is_empty() {
+                // SAFETY: idle `dp.ffn_gate` warmup into `act_fp8_aux`/`act_sf_aux`.
+                let _ = unsafe {
+                    ffi::ds_swiglu_stacked_mxfp8_aux(
+                        dp.ffn_gate.as_ptr(),
+                        b,
+                        count_i32(sw2.k),
+                        ds41::SWIGLU_LIMIT,
+                        aux,
+                    )
+                };
+                // SAFETY: `aux_stream` writes disjoint `dp.sub_out`; both streams sync below.
+                let _ = unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                        sw2.weight.as_ptr(),
+                        sw2.scale_swizzled.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        b,
+                        count_i32(sw2.n),
+                        count_i32(sw2.k),
+                        aux,
+                    )
+                };
+            }
+        }
+        self.stream.sync()?;
+        self.aux_stream.sync()?;
+        if let Some(ref mut dsp_mut) = self.dspark {
+            dsp_mut.warmed_dspark_local_b.insert(local_b);
+        }
+        Ok(())
+    }
+
     /// Records the arbitrary-N DP-Attention multi-stream `nb_global x 5` greedy DSpark-5 draft graph.
     ///
     /// Each GPU runs Attention & local HC updates ONLY on its own `local_nb * 5` rows directly on
@@ -4081,20 +4283,39 @@ impl Gb300ModelRunner {
                     self.ev_join_kv.record(&self.aux_stream)?;
 
                     check_cuda(
+                        // SAFETY: live device buffers sized for `local_b`; Wave 67B dispatches
+                        // WHT-16 NVFP4 when `local_b >= dense_wht16_nvfp4_min_m()`.
                         unsafe {
-                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-                                bs.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                layer.wq_b.weight.as_ptr(),
-                                layer.wq_b.scale_swizzled.as_ptr(),
-                                bs.q.as_ptr().cast_mut(),
-                                count_i32(local_b),
-                                count_i32(layer.wq_b.n),
-                                count_i32(layer.wq_b.k),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
+                            if let Some(nv) = layer.wq_b.nvfp4_for_m(local_b) {
+                                ffi::ds_cublaslt_rmsnorm_wht16_nvfp4_gemm_bf16_strided(
+                                    bs.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    bs.q.as_ptr().cast_mut(),
+                                    count_i32(local_b),
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    bs.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    layer.wq_b.weight.as_ptr(),
+                                    layer.wq_b.scale_swizzled.as_ptr(),
+                                    bs.q.as_ptr().cast_mut(),
+                                    count_i32(local_b),
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            }
                         },
                         "dp_dspark_batch_q_norm_wq_b",
                     )?;
@@ -4186,17 +4407,33 @@ impl Gb300ModelRunner {
                         "dp_dspark_batch_wo_a",
                     )?;
                     check_cuda(
+                        // SAFETY: live device buffers sized for `local_b`; Wave 67B dispatches
+                        // WHT-16 NVFP4 when `local_b >= dense_wht16_nvfp4_min_m()`.
                         unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                bs.o_lora.as_ptr(),
-                                layer.wo_b.weight.as_ptr(),
-                                layer.wo_b.scale_swizzled.as_ptr(),
-                                bs.sub_out.as_ptr().cast_mut(),
-                                count_i32(local_b),
-                                count_i32(layer.wo_b.n),
-                                count_i32(layer.wo_b.k),
-                                s,
-                            )
+                            if let Some(nv) = layer.wo_b.nvfp4_for_m(local_b) {
+                                ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16(
+                                    bs.o_lora.as_ptr(),
+                                    nv.weight.as_ptr(),
+                                    nv.scale_swizzled.as_ptr(),
+                                    bs.sub_out.as_ptr().cast_mut(),
+                                    count_i32(local_b),
+                                    count_i32(layer.wo_b.n),
+                                    count_i32(layer.wo_b.k),
+                                    nv.alpha,
+                                    s,
+                                )
+                            } else {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    bs.o_lora.as_ptr(),
+                                    layer.wo_b.weight.as_ptr(),
+                                    layer.wo_b.scale_swizzled.as_ptr(),
+                                    bs.sub_out.as_ptr().cast_mut(),
+                                    count_i32(local_b),
+                                    count_i32(layer.wo_b.n),
+                                    count_i32(layer.wo_b.k),
+                                    s,
+                                )
+                            }
                         },
                         "dp_dspark_batch_wo_b",
                     )?;
@@ -4235,12 +4472,19 @@ impl Gb300ModelRunner {
                     && self.expert_layout.local_inter.is_multiple_of(128)
                     && layer.uva_expert_slab.is_none();
                 let mut rs_overlapped = false;
+                let mut local_shared_overlap_ran = false;
                 if use_packed_mxfp8 {
                     // High-concurrency DSpark-5 DP=N path (B_global >= 16):
                     // Local router (N x less compute) + compact packed Ring All-Gather:
                     // - MXFP8+routes: `5,312 B/tok` (1.93x smaller than BF16)
                     // - Wave 66A Outlier-16+routes (`topk=3`): `2,976 B/tok` (3.44x smaller than BF16,
                     //   1.785x smaller than MXFP8!) + `M_TILE=128` Outlier-16 W4A4 W13 & W2!
+                    // - Wave 67B (`dspark_shared_full`): launch 0-SM CE-DMA AG on `swap_stream`
+                    //   concurrently while `aux_stream` runs `local_b`-row (`4x` less FLOPs) local
+                    //   replicated `SharedExpert` (WHT-16 NVFP4 or MXFP8 -> dead `bs.h_norm`) +
+                    //   local `hc_ffn_mixes`, then fuse `bs.h_norm` directly into RS with
+                    //   `work_bf16 = null` (`HAS_WORK = false`), eliminating `outlier16_prequant_to_bf16`
+                    //   and `dp.sub_out` RS traffic!
                     const PACKED_MXFP8_ROW_BYTES: usize = ((ds41::HIDDEN_SIZE
                         + (ds41::HIDDEN_SIZE >> 5)
                         + ds41::DSPARK_NUM_EXPERTS_PER_TOK * 8)
@@ -4343,23 +4587,220 @@ impl Gb300ModelRunner {
                             },
                         )?;
                     }
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_p2p_allgather_var_bytes(
-                                count_i32(self.ep_rank),
-                                std::ptr::null(),
-                                dp.h_norm_global.as_ptr().cast::<u8>().cast_mut(),
-                                rank_counts.as_ptr(),
-                                count_i32(packed_row_bytes),
-                                s,
-                            )
-                        },
-                        if use_dspark_outlier16 {
-                            "dp_dspark_batch_allgather_outlier16_routes"
-                        } else {
-                            "dp_dspark_batch_allgather_mxfp8_routes"
-                        },
-                    )?;
+                    if let (Some(sw13_full), Some(sw2_full)) = (
+                        layer.shared_w13_full.as_ref(),
+                        layer.shared_w2_full.as_ref(),
+                    ) {
+                        let shared_inter = count_i32(sw2_full.k);
+                        // Fork 0-SM Copy-Engine AG on `swap_stream` (strictly after `pack`),
+                        // while `aux_stream` runs `local_b`-row local `SharedExpert` + `hc_ffn_mixes`!
+                        dp.ev_dbo_pack_a.record(stream)?;
+                        dp.ev_dbo_pack_a.wait_on(&self.swap_stream)?;
+                        check_cuda(
+                            // SAFETY: in-place Ring/CE AG (`local_src = null`) over `b_global * packed_row_bytes` inside `dp.h_norm_global`.
+                            unsafe {
+                                ffi::ds_p2p_allgather_var_bytes(
+                                    count_i32(self.ep_rank),
+                                    std::ptr::null(),
+                                    dp.h_norm_global.as_ptr().cast::<u8>().cast_mut(),
+                                    rank_counts.as_ptr(),
+                                    count_i32(packed_row_bytes),
+                                    self.swap_stream.raw(),
+                                )
+                            },
+                            if use_dspark_outlier16 {
+                                "dp_dspark_batch_allgather_outlier16_routes_ce_overlap"
+                            } else {
+                                "dp_dspark_batch_allgather_mxfp8_routes_ce_overlap"
+                            },
+                        )?;
+                        dp.ev_dbo_ag_a.record(&self.swap_stream)?;
+
+                        // Record `ev_fork_shared` AFTER `pack` on `stream` so `bs.h_norm` is no longer
+                        // read by `stream` when `shared_w2_full` overwrites `bs.h_norm` on `aux_stream`.
+                        self.ev_fork_shared.record(stream)?;
+                        self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                        if local_b > 0 {
+                            check_cuda(
+                                // SAFETY: `bs.h_norm` is read-only after `ev_fork_shared`; `dp.ffn_gate`
+                                // is sized for `dp_max_global_b * 4608 >= local_b * 4608`.
+                                unsafe {
+                                    if let Some(nv) = sw13_full.nvfp4_for_m(local_b) {
+                                        ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
+                                            bs.h_norm.as_ptr(),
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            dp.ffn_gate.as_ptr().cast_mut(),
+                                            count_i32(local_b),
+                                            count_i32(sw13_full.n),
+                                            count_i32(sw13_full.k),
+                                            nv.alpha,
+                                            self.aux_stream.raw(),
+                                        )
+                                    } else if local_b == 1 {
+                                        ffi::ds_fp8_block32_gemm_bf16(
+                                            bs.h_norm.as_ptr(),
+                                            sw13_full.weight.as_ptr(),
+                                            sw13_full.scale.as_ptr(),
+                                            dp.ffn_gate.as_ptr().cast_mut(),
+                                            1,
+                                            count_i32(sw13_full.n),
+                                            count_i32(sw13_full.k),
+                                            self.aux_stream.raw(),
+                                        )
+                                    } else {
+                                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                                            bs.h_norm.as_ptr(),
+                                            sw13_full.weight.as_ptr(),
+                                            sw13_full.scale_swizzled.as_ptr(),
+                                            dp.ffn_gate.as_ptr().cast_mut(),
+                                            count_i32(local_b),
+                                            count_i32(sw13_full.n),
+                                            count_i32(sw13_full.k),
+                                            self.aux_stream.raw(),
+                                        )
+                                    }
+                                },
+                                "dp_dspark_batch_local_shared_w13_overlap",
+                            )?;
+                            let local_w2_nv = sw2_full.nvfp4_for_m(local_b);
+                            check_cuda(
+                                // SAFETY: live device buffers on `aux_stream`.
+                                unsafe {
+                                    if local_w2_nv.is_some() {
+                                        ffi::ds_swiglu_stacked_wht16_nvfp4_aux(
+                                            dp.ffn_gate.as_ptr(),
+                                            count_i32(local_b),
+                                            shared_inter,
+                                            ds41::SWIGLU_LIMIT,
+                                            self.aux_stream.raw(),
+                                        )
+                                    } else if local_b == 1 {
+                                        ffi::ds_swiglu_stacked_bf16(
+                                            dp.ffn_gate.as_ptr(),
+                                            dp.ffn_act.as_ptr().cast_mut(),
+                                            1,
+                                            shared_inter,
+                                            ds41::SWIGLU_LIMIT,
+                                            self.aux_stream.raw(),
+                                        )
+                                    } else {
+                                        ffi::ds_swiglu_stacked_mxfp8_aux(
+                                            dp.ffn_gate.as_ptr(),
+                                            count_i32(local_b),
+                                            shared_inter,
+                                            ds41::SWIGLU_LIMIT,
+                                            self.aux_stream.raw(),
+                                        )
+                                    }
+                                },
+                                "dp_dspark_batch_local_shared_swiglu_overlap",
+                            )?;
+                            check_cuda(
+                                // SAFETY: writes local `[local_b, 5120]` BF16 shared output into dead `bs.h_norm`,
+                                // strictly ordered after `shared_w13_full` on `aux_stream` and after `pack` via `ev_fork_shared`.
+                                unsafe {
+                                    if let Some(nv) = local_w2_nv {
+                                        ffi::ds_cublaslt_nvfp4_gemm_bf16_prequant_aux(
+                                            nv.weight.as_ptr(),
+                                            nv.scale_swizzled.as_ptr(),
+                                            bs.h_norm.as_ptr().cast_mut(),
+                                            count_i32(local_b),
+                                            count_i32(sw2_full.n),
+                                            count_i32(sw2_full.k),
+                                            nv.alpha,
+                                            self.aux_stream.raw(),
+                                        )
+                                    } else if local_b == 1 {
+                                        ffi::ds_fp8_block32_gemm_bf16(
+                                            dp.ffn_act.as_ptr(),
+                                            sw2_full.weight.as_ptr(),
+                                            sw2_full.scale.as_ptr(),
+                                            bs.h_norm.as_ptr().cast_mut(),
+                                            1,
+                                            count_i32(sw2_full.n),
+                                            count_i32(sw2_full.k),
+                                            self.aux_stream.raw(),
+                                        )
+                                    } else {
+                                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                            sw2_full.weight.as_ptr(),
+                                            sw2_full.scale_swizzled.as_ptr(),
+                                            bs.h_norm.as_ptr().cast_mut(),
+                                            count_i32(local_b),
+                                            count_i32(sw2_full.n),
+                                            count_i32(sw2_full.k),
+                                            self.aux_stream.raw(),
+                                        )
+                                    }
+                                },
+                                "dp_dspark_batch_local_shared_w2_overlap",
+                            )?;
+                            let hc_ffn_rc = if use_small_local {
+                                // SAFETY: `h_b` is live after `ev_fork_shared`; `pm_a`/`post_mix`/`comb_mix`
+                                // are dead on `stream` until after `ev_join_ffn.wait_on(stream)`.
+                                unsafe {
+                                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                                        h_b,
+                                        layer.hc_ffn_fn.as_ptr(),
+                                        layer.hc_ffn_scale.as_ptr(),
+                                        layer.hc_ffn_base.as_ptr(),
+                                        pm_a,
+                                        bs.post_mix.as_ptr().cast_mut(),
+                                        bs.comb_mix.as_ptr().cast_mut(),
+                                        mega_lid,
+                                        count_i32(local_b),
+                                        ds41::RMS_NORM_EPS,
+                                        ds41::HC_EPS,
+                                        self.aux_stream.raw(),
+                                    )
+                                }
+                            } else {
+                                // SAFETY: `h_b` is live after `ev_fork_shared`; `pm_a`/`post_mix`/`comb_mix`
+                                // are dead on `stream` until after `ev_join_ffn.wait_on(stream)`.
+                                unsafe {
+                                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                                        h_b,
+                                        layer.hc_ffn_fn.as_ptr(),
+                                        layer.hc_ffn_scale.as_ptr(),
+                                        layer.hc_ffn_base.as_ptr(),
+                                        pm_a,
+                                        bs.post_mix.as_ptr().cast_mut(),
+                                        bs.comb_mix.as_ptr().cast_mut(),
+                                        count_i32(local_b),
+                                        d,
+                                        hc,
+                                        count_i32(ds41::HC_SINKHORN_ITERS),
+                                        ds41::RMS_NORM_EPS,
+                                        ds41::HC_EPS,
+                                        self.aux_stream.raw(),
+                                    )
+                                }
+                            };
+                            check_cuda(hc_ffn_rc, "dp_dspark_batch_hc_ffn_aux")?;
+                        }
+                        self.ev_join_ffn.record(&self.aux_stream)?;
+                        dp.ev_dbo_ag_a.wait_on(stream)?;
+                        local_shared_overlap_ran = true;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_p2p_allgather_var_bytes(
+                                    count_i32(self.ep_rank),
+                                    std::ptr::null(),
+                                    dp.h_norm_global.as_ptr().cast::<u8>().cast_mut(),
+                                    rank_counts.as_ptr(),
+                                    count_i32(packed_row_bytes),
+                                    s,
+                                )
+                            },
+                            if use_dspark_outlier16 {
+                                "dp_dspark_batch_allgather_outlier16_routes"
+                            } else {
+                                "dp_dspark_batch_allgather_mxfp8_routes"
+                            },
+                        )?;
+                    }
                     check_cuda(
                         unsafe {
                             if use_dspark_outlier16 {
@@ -4391,143 +4832,151 @@ impl Gb300ModelRunner {
                         },
                     )?;
 
-                    self.ev_fork_shared.record(stream)?;
-                    self.ev_fork_shared.wait_on(&self.aux_stream)?;
-                    if use_dspark_outlier16 {
-                        // Wave 66A: Reconstruct `[b_global, 5120]` BF16 from unpacked Outlier-16 into
-                        // dead `dp.sub_out` on `aux_stream` (overlapped behind routed W13 on `stream`),
-                        // then run TP-sliced `shared_w13` on `dp.sub_out` before `shared_w2` overwrites it.
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_moe_outlier16_prequant_to_bf16(
-                                    dp.sub_out.as_ptr().cast_mut(),
-                                    count_i32(b_global),
-                                    d,
-                                    self.aux_stream.raw(),
-                                )
-                            },
-                            "dp_dspark_batch_outlier16_to_bf16_aux",
-                        )?;
-                        // `lt_ctx().act_fp8_aux` holds `4096 * 5120` bytes (20 MiB), so chunk
-                        // `shared_w13` at `<= 4096` rows when `b_global > 4096` (e.g. `C=1024, block=5 -> 5120`).
-                        let mut sh_off = 0usize;
-                        while sh_off < b_global {
-                            let sh_m = (b_global - sh_off).min(4096);
-                            // SAFETY: `sh_off + sh_m <= b_global`; `dp.sub_out` and `dp.ffn_gate` are sized for `max_global_b`.
-                            let in_ptr = unsafe { dp.sub_out.as_ptr().add(sh_off * ds41::HIDDEN_SIZE) };
-                            // SAFETY: `sh_off + sh_m <= b_global`; `dp.ffn_gate` stride is `layer.shared_w13.n`.
-                            let out_ptr = unsafe {
-                                dp.ffn_gate
-                                    .as_ptr()
-                                    .cast_mut()
-                                    .add(sh_off * layer.shared_w13.n)
-                            };
+                    if !local_shared_overlap_ran {
+                        self.ev_fork_shared.record(stream)?;
+                        self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                        if use_dspark_outlier16 {
+                            // Wave 66A: Reconstruct `[b_global, 5120]` BF16 from unpacked Outlier-16 into
+                            // dead `dp.sub_out` on `aux_stream` (overlapped behind routed W13 on `stream`),
+                            // then run TP-sliced `shared_w13` on `dp.sub_out` before `shared_w2` overwrites it.
                             check_cuda(
-                                // SAFETY: live device buffers sized for `[sh_m, K]` -> `[sh_m, N]`, `sh_m <= 4096`.
                                 unsafe {
-                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
-                                        in_ptr,
+                                    ffi::ds_moe_outlier16_prequant_to_bf16(
+                                        dp.sub_out.as_ptr().cast_mut(),
+                                        count_i32(b_global),
+                                        d,
+                                        self.aux_stream.raw(),
+                                    )
+                                },
+                                "dp_dspark_batch_outlier16_to_bf16_aux",
+                            )?;
+                            // `lt_ctx().act_fp8_aux` holds `4096 * 5120` bytes (20 MiB), so chunk
+                            // `shared_w13` at `<= 4096` rows when `b_global > 4096` (e.g. `C=1024, block=5 -> 5120`).
+                            let mut sh_off = 0usize;
+                            while sh_off < b_global {
+                                let sh_m = (b_global - sh_off).min(4096);
+                                // SAFETY: `sh_off + sh_m <= b_global`; `dp.sub_out` and `dp.ffn_gate` are sized for `max_global_b`.
+                                let in_ptr =
+                                    unsafe { dp.sub_out.as_ptr().add(sh_off * ds41::HIDDEN_SIZE) };
+                                // SAFETY: `sh_off + sh_m <= b_global`; `dp.ffn_gate` stride is `layer.shared_w13.n`.
+                                let out_ptr = unsafe {
+                                    dp.ffn_gate
+                                        .as_ptr()
+                                        .cast_mut()
+                                        .add(sh_off * layer.shared_w13.n)
+                                };
+                                check_cuda(
+                                    // SAFETY: live device buffers sized for `[sh_m, K]` -> `[sh_m, N]`, `sh_m <= 4096`.
+                                    unsafe {
+                                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                                            in_ptr,
+                                            layer.shared_w13.weight.as_ptr(),
+                                            layer.shared_w13.scale_swizzled.as_ptr(),
+                                            out_ptr,
+                                            count_i32(sh_m),
+                                            count_i32(layer.shared_w13.n),
+                                            count_i32(layer.shared_w13.k),
+                                            self.aux_stream.raw(),
+                                        )
+                                    },
+                                    "dp_dspark_batch_shared_w13_outlier16_aux",
+                                )?;
+                                sh_off += sh_m;
+                            }
+                        } else {
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16_moe_prequant_aux(
                                         layer.shared_w13.weight.as_ptr(),
                                         layer.shared_w13.scale_swizzled.as_ptr(),
-                                        out_ptr,
-                                        count_i32(sh_m),
+                                        dp.ffn_gate.as_ptr().cast_mut(),
+                                        count_i32(b_global),
                                         count_i32(layer.shared_w13.n),
                                         count_i32(layer.shared_w13.k),
                                         self.aux_stream.raw(),
                                     )
                                 },
-                                "dp_dspark_batch_shared_w13_outlier16_aux",
+                                "dp_dspark_batch_shared_w13_prequant_aux",
                             )?;
-                            sh_off += sh_m;
                         }
-                    } else {
                         check_cuda(
                             unsafe {
-                                ffi::ds_cublaslt_mxfp8_gemm_bf16_moe_prequant_aux(
-                                    layer.shared_w13.weight.as_ptr(),
-                                    layer.shared_w13.scale_swizzled.as_ptr(),
-                                    dp.ffn_gate.as_ptr().cast_mut(),
+                                ffi::ds_swiglu_stacked_mxfp8_aux(
+                                    dp.ffn_gate.as_ptr(),
                                     count_i32(b_global),
-                                    count_i32(layer.shared_w13.n),
-                                    count_i32(layer.shared_w13.k),
+                                    count_i32(layer.shared_w2.k),
+                                    ds41::SWIGLU_LIMIT,
                                     self.aux_stream.raw(),
                                 )
                             },
-                            "dp_dspark_batch_shared_w13_prequant_aux",
+                            "dp_dspark_batch_shared_swiglu_aux",
                         )?;
-                    }
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_swiglu_stacked_mxfp8_aux(
-                                dp.ffn_gate.as_ptr(),
-                                count_i32(b_global),
-                                count_i32(layer.shared_w2.k),
-                                ds41::SWIGLU_LIMIT,
-                                self.aux_stream.raw(),
-                            )
-                        },
-                        "dp_dspark_batch_shared_swiglu_aux",
-                    )?;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                layer.shared_w2.weight.as_ptr(),
-                                layer.shared_w2.scale_swizzled.as_ptr(),
-                                dp.sub_out.as_ptr().cast_mut(),
-                                count_i32(b_global),
-                                count_i32(layer.shared_w2.n),
-                                count_i32(layer.shared_w2.k),
-                                self.aux_stream.raw(),
-                            )
-                        },
-                        "dp_dspark_batch_shared_w2_aux",
-                    )?;
-                    if local_b > 0 {
-                        let hc_ffn_rc = if use_small_local {
+                        check_cuda(
                             unsafe {
-                                ffi::ds_hc_mixes_sinkhorn_fused_bf16(
-                                    h_b,
-                                    layer.hc_ffn_fn.as_ptr(),
-                                    layer.hc_ffn_scale.as_ptr(),
-                                    layer.hc_ffn_base.as_ptr(),
-                                    pm_a,
-                                    bs.post_mix.as_ptr().cast_mut(),
-                                    bs.comb_mix.as_ptr().cast_mut(),
-                                    mega_lid,
-                                    count_i32(local_b),
-                                    ds41::RMS_NORM_EPS,
-                                    ds41::HC_EPS,
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                    layer.shared_w2.weight.as_ptr(),
+                                    layer.shared_w2.scale_swizzled.as_ptr(),
+                                    dp.sub_out.as_ptr().cast_mut(),
+                                    count_i32(b_global),
+                                    count_i32(layer.shared_w2.n),
+                                    count_i32(layer.shared_w2.k),
                                     self.aux_stream.raw(),
                                 )
-                            }
-                        } else {
-                            unsafe {
-                                ffi::ds_hc_mixes_sinkhorn_bf16(
-                                    h_b,
-                                    layer.hc_ffn_fn.as_ptr(),
-                                    layer.hc_ffn_scale.as_ptr(),
-                                    layer.hc_ffn_base.as_ptr(),
-                                    pm_a,
-                                    bs.post_mix.as_ptr().cast_mut(),
-                                    bs.comb_mix.as_ptr().cast_mut(),
-                                    count_i32(local_b),
-                                    d,
-                                    hc,
-                                    count_i32(ds41::HC_SINKHORN_ITERS),
-                                    ds41::RMS_NORM_EPS,
-                                    ds41::HC_EPS,
-                                    self.aux_stream.raw(),
-                                )
-                            }
-                        };
-                        check_cuda(hc_ffn_rc, "dp_dspark_batch_hc_ffn_aux")?;
+                            },
+                            "dp_dspark_batch_shared_w2_aux",
+                        )?;
+                        if local_b > 0 {
+                            let hc_ffn_rc = if use_small_local {
+                                // SAFETY: `h_b` is live after `ev_fork_shared`; `pm_a`/`post_mix`/`comb_mix`
+                                // are dead on `stream` until after `ev_join_ffn.wait_on(stream)`.
+                                unsafe {
+                                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                                        h_b,
+                                        layer.hc_ffn_fn.as_ptr(),
+                                        layer.hc_ffn_scale.as_ptr(),
+                                        layer.hc_ffn_base.as_ptr(),
+                                        pm_a,
+                                        bs.post_mix.as_ptr().cast_mut(),
+                                        bs.comb_mix.as_ptr().cast_mut(),
+                                        mega_lid,
+                                        count_i32(local_b),
+                                        ds41::RMS_NORM_EPS,
+                                        ds41::HC_EPS,
+                                        self.aux_stream.raw(),
+                                    )
+                                }
+                            } else {
+                                // SAFETY: `h_b` is live after `ev_fork_shared`; `pm_a`/`post_mix`/`comb_mix`
+                                // are dead on `stream` until after `ev_join_ffn.wait_on(stream)`.
+                                unsafe {
+                                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                                        h_b,
+                                        layer.hc_ffn_fn.as_ptr(),
+                                        layer.hc_ffn_scale.as_ptr(),
+                                        layer.hc_ffn_base.as_ptr(),
+                                        pm_a,
+                                        bs.post_mix.as_ptr().cast_mut(),
+                                        bs.comb_mix.as_ptr().cast_mut(),
+                                        count_i32(local_b),
+                                        d,
+                                        hc,
+                                        count_i32(ds41::HC_SINKHORN_ITERS),
+                                        ds41::RMS_NORM_EPS,
+                                        ds41::HC_EPS,
+                                        self.aux_stream.raw(),
+                                    )
+                                }
+                            };
+                            check_cuda(hc_ffn_rc, "dp_dspark_batch_hc_ffn_aux")?;
+                        }
+                        self.ev_join_ffn.record(&self.aux_stream)?;
                     }
-                    self.ev_join_ffn.record(&self.aux_stream)?;
 
                     if b_global >= 96 && ds41::HIDDEN_SIZE == 5120 {
-                        // Wave 45D + Wave 66A: Column-split W2 + Q8-RS overlap on `swap_stream`
+                        // Wave 45D + Wave 66A + Wave 67B: Column-split W2 + Q8/CE-RS overlap on `swap_stream`
                         // (4-slice `10/10/10/10` at `b_global >= 1024`, matching backbone `dp_attn.rs`,
-                        // for BOTH W4A8 and Outlier-16 W4A4!).
+                        // for BOTH W4A8 and Outlier-16 W4A4; when `local_shared_overlap_ran`, fuses
+                        // `bs.h_norm` directly into RS with `work_bf16 = null`!).
                         check_cuda(
                             unsafe {
                                 if use_dspark_outlier16 {
@@ -4579,6 +5028,16 @@ impl Gb300ModelRunner {
                         } else {
                             &slice_2_lo
                         };
+                        let rs_work_ptr = if local_shared_overlap_ran {
+                            std::ptr::null_mut()
+                        } else {
+                            dp.sub_out.as_ptr().cast_mut()
+                        };
+                        let rs_local_shared_ptr = if local_shared_overlap_ran && local_b > 0 {
+                            bs.h_norm.as_ptr()
+                        } else {
+                            std::ptr::null()
+                        };
                         for (sl, &(blk_off, n_blks)) in slice_blks.iter().enumerate() {
                             let col_off = blk_off * 128;
                             let cols_slice = n_blks * 128;
@@ -4623,16 +5082,21 @@ impl Gb300ModelRunner {
                             dp.ev_w2_slice[sl].record(stream)?;
                             dp.ev_w2_slice[sl].wait_on(&self.swap_stream)?;
                             check_cuda(
+                                // SAFETY: `bs.h_norm` (when `local_shared_overlap_ran && local_b > 0`)
+                                // is synchronized via `ev_join_ffn -> stream -> ev_w2_slice[0] -> swap_stream`
+                                // and remains immutable while RS fuses it into `bs.sub_out`.
                                 unsafe {
-                                    ffi::ds_p2p_reducescatter_var_colslice_add_f32_to_bf16(
+                                    ffi::ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
                                         count_i32(self.ep_rank),
-                                        dp.sub_out.as_ptr().cast_mut(),
-                                        dp.sub_out_f32.as_ptr(),
+                                        rs_work_ptr,
+                                        dp.sub_out_f32.as_ptr().cast_mut(),
+                                        rs_local_shared_ptr,
                                         bs.sub_out.as_ptr().cast_mut(),
                                         rank_counts.as_ptr(),
                                         d,
                                         col_off,
                                         cols_slice,
+                                        0,
                                         self.swap_stream.raw(),
                                     )
                                 },
@@ -4822,20 +5286,48 @@ impl Gb300ModelRunner {
                 }
 
                 if !rs_overlapped {
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_p2p_reducescatter_var_add_f32_to_bf16(
-                                count_i32(self.ep_rank),
-                                dp.sub_out.as_ptr().cast_mut(),
-                                dp.sub_out_f32.as_ptr(),
-                                bs.sub_out.as_ptr().cast_mut(),
-                                rank_counts.as_ptr(),
-                                d,
-                                s,
-                            )
-                        },
-                        "dp_dspark_batch_reducescatter_ffn",
-                    )?;
+                    if local_shared_overlap_ran {
+                        let rs_local_shared_ptr = if local_b > 0 {
+                            bs.h_norm.as_ptr()
+                        } else {
+                            std::ptr::null()
+                        };
+                        check_cuda(
+                            // SAFETY: `ev_join_ffn.wait_on(stream)` already synchronized `bs.h_norm`
+                            // on `stream`; fuses local `SharedExpert` directly into RS (`HAS_WORK = false`).
+                            unsafe {
+                                ffi::ds_p2p_reducescatter_var_colslice_add_f32_shared_to_bf16_zero(
+                                    count_i32(self.ep_rank),
+                                    std::ptr::null_mut(),
+                                    dp.sub_out_f32.as_ptr().cast_mut(),
+                                    rs_local_shared_ptr,
+                                    bs.sub_out.as_ptr().cast_mut(),
+                                    rank_counts.as_ptr(),
+                                    d,
+                                    0,
+                                    d,
+                                    0,
+                                    s,
+                                )
+                            },
+                            "dp_dspark_batch_reducescatter_ffn_shared",
+                        )?;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_p2p_reducescatter_var_add_f32_to_bf16(
+                                    count_i32(self.ep_rank),
+                                    dp.sub_out.as_ptr().cast_mut(),
+                                    dp.sub_out_f32.as_ptr(),
+                                    bs.sub_out.as_ptr().cast_mut(),
+                                    rank_counts.as_ptr(),
+                                    d,
+                                    s,
+                                )
+                            },
+                            "dp_dspark_batch_reducescatter_ffn",
+                        )?;
+                    }
                 }
 
                 if local_b > 0 {
@@ -6015,6 +6507,7 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
         } else {
             self.warm_dp_cublaslt_plans(local_nb0 * block, exec_nb * block)?;
+            self.warm_dspark_dp_dense_plans(local_nb0 * block)?;
             // Warm both sharded lm_head AND Tensor-Core Markov head (`beta=1.0`, `ldc=row_stride`)
             // ONCE per unique chunk `(cur_s, head_stride, use_direct_prob_buf)` on idle GPU before
             // `ep_barrier` so no rank triggers lazy cuBLASLt heuristic/CUBIN loading mid-P2P step
@@ -6292,6 +6785,7 @@ impl Gb300ModelRunner {
             return Ok(());
         }
         self.warm_dp_cublaslt_plans(local_b, cmd.nb_global * block)?;
+        self.warm_dspark_dp_dense_plans(local_b)?;
         let draft_math = if cmd.is_prob {
             DsparkDraftMath::Probabilistic
         } else {

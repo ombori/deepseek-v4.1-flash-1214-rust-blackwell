@@ -74,6 +74,49 @@ fn target_lm_head_mxfp8_env() -> bool {
     })
 }
 
+/// Wave 67A: Override modes for `SAGE_RS_SLICES` (including `4front` / `4even` for clean A/B).
+#[derive(Clone, Copy, Debug)]
+enum RsSlicesMode {
+    Auto,
+    One,
+    Two,
+    FourAuto,
+    FourEven,
+    FourFront,
+}
+
+#[inline]
+fn rs_slices_mode_env() -> RsSlicesMode {
+    static MODE: std::sync::OnceLock<RsSlicesMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SAGE_RS_SLICES").ok().as_deref() {
+        Some("1") => RsSlicesMode::One,
+        Some("2") => RsSlicesMode::Two,
+        Some("4") => RsSlicesMode::FourAuto,
+        Some(v) if v.eq_ignore_ascii_case("4front") => RsSlicesMode::FourFront,
+        Some(v) if v.eq_ignore_ascii_case("4even") => RsSlicesMode::FourEven,
+        _ => RsSlicesMode::Auto,
+    })
+}
+
+/// Wave 67A: True when `SAGE_RING_RS_FMT` selects a sub-Q8 wire format (`fp4`/`nvfp4`/`e2m1`/`4`
+/// or `int6`/`q6`/`6`), where `Med(RS) < Med(W2)` makes front-loaded `[12, 12, 10, 6]` slicing
+/// shrink the exposed Slice 3 tail by ~40% vs even `[10, 10, 10, 10]`.
+#[inline]
+fn ring_rs_sub_q8_env() -> bool {
+    static SUB_Q8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUB_Q8.get_or_init(|| {
+        std::env::var("SAGE_RING_RS_FMT").ok().is_some_and(|v| {
+            v.eq_ignore_ascii_case("fp4")
+                || v.eq_ignore_ascii_case("nvfp4")
+                || v.eq_ignore_ascii_case("e2m1")
+                || v == "4"
+                || v.eq_ignore_ascii_case("int6")
+                || v.eq_ignore_ascii_case("q6")
+                || v == "6"
+        })
+    })
+}
+
 const DP_MAX_CACHED_GRAPHS: usize = 256;
 
 /// Sentinel flag in `DpGatherVocabChunk.row_off`: compute only the large-strip sharded `lm_head`
@@ -3017,9 +3060,10 @@ impl Gb300ModelRunner {
                     ev[2].record(stream)?;
                 }
 
-                // Wave 21B-2 + Wave 55B: Front-loaded 4-slice column-split W2 (`12/12/10/6` for
-                // `b_global in 128..1024`, `10/10/10/10` for `b_global >= 1024`, and `24/16` 2-slice
-                // for `96..127`) hides ~80-85% of Q8 Ring RS behind W2 across `c16`, `c32`, `c64`!
+                // Wave 21B-2 + Wave 55B + Wave 67A: Column-split W2/RS overlap:
+                // - `b_global >= 1024`: front-loaded `[12, 12, 10, 6]` for Ring FP4/INT6 (`Med(RS) < Med(W2)`),
+                //   even `[10, 10, 10, 10]` for Q8 (or override via `SAGE_RS_SLICES=4front|4even`).
+                // - `b_global < 1024`: 2-slice (`24/16`, `30/10`, `18/22`).
                 let _ = use_4slice_gc;
                 let slice_1: [(i32, i32); 1] = [(0, 40)];
                 let slice_4_even: [(i32, i32); 4] = [(0, 10), (10, 10), (20, 10), (30, 10)];
@@ -3031,26 +3075,26 @@ impl Gb300ModelRunner {
                 } else {
                     [(0, 24), (24, 16)]
                 };
-                static RS_SLICES_ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-                let rs_slices_env = *RS_SLICES_ENV.get_or_init(|| {
-                    std::env::var("SAGE_RS_SLICES")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(0)
-                });
-                let slice_blks: &[(i32, i32)] = match rs_slices_env {
-                    1 => &slice_1,
-                    2 => &slice_2,
-                    4 => {
+                let slice_4_high_c: &[(i32, i32)] = if ring_rs_sub_q8_env() {
+                    &slice_4_front
+                } else {
+                    &slice_4_even
+                };
+                let slice_blks: &[(i32, i32)] = match rs_slices_mode_env() {
+                    RsSlicesMode::One => &slice_1,
+                    RsSlicesMode::Two => &slice_2,
+                    RsSlicesMode::FourEven => &slice_4_even,
+                    RsSlicesMode::FourFront => &slice_4_front,
+                    RsSlicesMode::FourAuto => {
                         if b_global >= 1024 {
-                            &slice_4_even
+                            slice_4_high_c
                         } else {
                             &slice_4_front
                         }
                     }
-                    _ => {
+                    RsSlicesMode::Auto => {
                         if b_global >= 1024 {
-                            &slice_4_even
+                            slice_4_high_c
                         } else {
                             &slice_2
                         }
@@ -9283,15 +9327,48 @@ impl Gb300ModelRunner {
             dp.sub_out.as_ptr()
         };
 
-        // 2. Sharded target `lm_head` -> `dp.local_logits[0..n_target_rows, lv]`.
-        self.record_target_lm_head_gemm_f32(
-            h_norm_ptr,
-            dp.local_logits.as_ptr().cast_mut(),
-            n_target_rows,
-            lv,
-            &self.stream,
-            "dp_sharded_verify_pass1_lm_head",
-        )?;
+        // 2. Wave 67A: When MXFP8 target `lm_head` is active and preconditions match, write BF16
+        //    logits directly into `prog.ws_coarse_bf16` (skipping `ds_bf16_to_f32`) and consume
+        //    them directly in `ds_p2p_sharded_reject_verify_pass1_bf16` (2x less GDDR7 traffic).
+        let use_direct_bf16 = if target_lm_head_mxfp8_env()
+            && n_target_rows >= 32
+            && n_target_rows <= super::PROGRESSIVE_LM_HEAD_MAX_M
+            && lv == self.head_local_vocab
+            && lv.is_multiple_of(32)
+            && let Some(ref prog) = self.progressive_lm_head
+            && prog.ws_coarse_bf16.len() >= n_target_rows * lv
+            && prog.w_mxfp8.len() >= lv * d
+        {
+            check_cuda(
+                // SAFETY: `prog.w_mxfp8` & `prog.w_scale_swizzled` are packed in exact SM120/cuBLASLt
+                // MXFP8 layout for `[head_local_vocab, HIDDEN_SIZE]`, and `prog.ws_coarse_bf16` holds
+                // `>= n_target_rows * lv` BF16 elements (consumed immediately below on `stream`).
+                unsafe {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                        h_norm_ptr,
+                        prog.w_mxfp8.as_ptr(),
+                        prog.w_scale_swizzled.as_ptr(),
+                        prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                        count_i32(n_target_rows),
+                        count_i32(lv),
+                        count_i32(d),
+                        s,
+                    )
+                },
+                "dp_sharded_verify_pass1_lm_head_mxfp8_bf16",
+            )?;
+            true
+        } else {
+            self.record_target_lm_head_gemm_f32(
+                h_norm_ptr,
+                dp.local_logits.as_ptr().cast_mut(),
+                n_target_rows,
+                lv,
+                &self.stream,
+                "dp_sharded_verify_pass1_lm_head",
+            )?;
+            false
+        };
 
         let need_verify_barrier = self
             .dp_scratch
@@ -9339,33 +9416,68 @@ impl Gb300ModelRunner {
             std::ptr::null()
         };
 
-        check_cuda(
-            // SAFETY: Wave 62B Pass 1 target-only sharded verifier; `stash_ptr` holds `>= stash_cap * lv` f32s.
-            unsafe {
-                ffi::ds_p2p_sharded_reject_verify_pass1_f32(
-                    count_i32(self.ep_rank),
-                    dp.local_logits.as_ptr(),
-                    stash_ptr,
-                    draft_ids_ptr,
-                    draft_q_ptr,
-                    dsp.d_dp_prob_dspark_k_limits.as_ptr(),
-                    dsp.d_dp_prob_temps.as_ptr(),
-                    top_ps_ptr,
-                    dsp.d_dp_prob_seeds.as_ptr(),
-                    out_toks_ptr,
-                    out_counts_ptr,
-                    count_i32(n_streams),
-                    count_i32(k_steps),
-                    count_i32(cmd.draft_k_stride),
-                    count_i32(cmd.stash_off),
-                    count_i32(cmd.stash_cap),
-                    count_i32(self.head_vocab_offset),
-                    count_i32(lv),
-                    s,
-                )
-            },
-            "dp_p2p_sharded_reject_verify_pass1_f32",
-        )?;
+        if use_direct_bf16 {
+            let prog = self
+                .progressive_lm_head
+                .as_ref()
+                .context("progressive_lm_head missing for direct BF16 pass1")?;
+            check_cuda(
+                // SAFETY: Wave 67A Direct BF16 Pass 1 target-only sharded verifier; `prog.ws_coarse_bf16`
+                // holds `[n_target_rows, lv]` BF16 logits and `stash_ptr` holds `>= stash_cap * lv` f32s.
+                unsafe {
+                    ffi::ds_p2p_sharded_reject_verify_pass1_bf16(
+                        count_i32(self.ep_rank),
+                        prog.ws_coarse_bf16.as_ptr(),
+                        stash_ptr,
+                        draft_ids_ptr,
+                        draft_q_ptr,
+                        dsp.d_dp_prob_dspark_k_limits.as_ptr(),
+                        dsp.d_dp_prob_temps.as_ptr(),
+                        top_ps_ptr,
+                        dsp.d_dp_prob_seeds.as_ptr(),
+                        out_toks_ptr,
+                        out_counts_ptr,
+                        count_i32(n_streams),
+                        count_i32(k_steps),
+                        count_i32(cmd.draft_k_stride),
+                        count_i32(cmd.stash_off),
+                        count_i32(cmd.stash_cap),
+                        count_i32(self.head_vocab_offset),
+                        count_i32(lv),
+                        s,
+                    )
+                },
+                "dp_p2p_sharded_reject_verify_pass1_bf16",
+            )?;
+        } else {
+            check_cuda(
+                // SAFETY: Wave 62B Pass 1 target-only sharded verifier; `stash_ptr` holds `>= stash_cap * lv` f32s.
+                unsafe {
+                    ffi::ds_p2p_sharded_reject_verify_pass1_f32(
+                        count_i32(self.ep_rank),
+                        dp.local_logits.as_ptr(),
+                        stash_ptr,
+                        draft_ids_ptr,
+                        draft_q_ptr,
+                        dsp.d_dp_prob_dspark_k_limits.as_ptr(),
+                        dsp.d_dp_prob_temps.as_ptr(),
+                        top_ps_ptr,
+                        dsp.d_dp_prob_seeds.as_ptr(),
+                        out_toks_ptr,
+                        out_counts_ptr,
+                        count_i32(n_streams),
+                        count_i32(k_steps),
+                        count_i32(cmd.draft_k_stride),
+                        count_i32(cmd.stash_off),
+                        count_i32(cmd.stash_cap),
+                        count_i32(self.head_vocab_offset),
+                        count_i32(lv),
+                        s,
+                    )
+                },
+                "dp_p2p_sharded_reject_verify_pass1_f32",
+            )?;
+        }
         self.stream.sync()?;
         Ok(())
     }
