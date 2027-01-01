@@ -1,0 +1,140 @@
+name: PR Security & Hygiene Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-diff:
+    name: Trojan Source & High-Scrutiny Surface Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (read-only, no credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan PR diff for hidden Unicode and high-scrutiny surfaces
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+
+          # 1. Fail on Trojan Source / bidirectional control characters or raw control chars in added lines.
+          BIDI_CODEPOINTS = {
+              0x061C,  # ARABIC LETTER MARK
+              0x200E,  # LEFT-TO-RIGHT MARK
+              0x200F,  # RIGHT-TO-LEFT MARK
+              0x202A,  # LEFT-TO-RIGHT EMBEDDING
+              0x202B,  # RIGHT-TO-LEFT EMBEDDING
+              0x202C,  # POP DIRECTIONAL FORMATTING
+              0x202D,  # LEFT-TO-RIGHT OVERRIDE
+              0x202E,  # RIGHT-TO-LEFT OVERRIDE
+              0x2066,  # LEFT-TO-RIGHT ISOLATE
+              0x2067,  # RIGHT-TO-LEFT ISOLATE
+              0x2068,  # FIRST STRONG ISOLATE
+              0x2069,  # POP DIRECTIONAL ISOLATE
+          }
+
+          diff = subprocess.check_output(
+              ["git", "diff", "--no-color", "--unified=0", f"{base}..{head}"],
+              text=True,
+              errors="replace",
+          )
+
+          bidi_hits = []
+          current_file = "<unknown>"
+          high_scrutiny_code = []
+          sensitive_re = re.compile(
+              r"\b(unsafe\b|extern\s+\"C\"|std::process::Command|std::net::|std::env::var|include_bytes!|include_str!)"
+          )
+
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  current_file = line[6:]
+                  continue
+              if not line.startswith("+") or line.startswith("+++"):
+                  continue
+              content = line[1:]
+              for ch in content:
+                  cp = ord(ch)
+                  if cp in BIDI_CODEPOINTS or (cp < 0x20 and ch not in ("\t", "\r")):
+                      bidi_hits.append((current_file, f"U+{cp:04X}", content[:120]))
+              if current_file.endswith((".rs", ".cu", ".cuh", ".h", ".py", ".sh", ".yml", ".yaml")):
+                  m = sensitive_re.search(content)
+                  if m:
+                      high_scrutiny_code.append((current_file, m.group(1), content.strip()[:120]))
+
+          # 2. Check changed file paths and binary files.
+          numstat = subprocess.check_output(
+              ["git", "diff", "--numstat", f"{base}..{head}"],
+              text=True,
+              errors="replace",
+          )
+          high_scrutiny_paths = []
+          binary_files = []
+          path_re = re.compile(
+              r"(^|/)(Cargo\.toml|Cargo\.lock|build\.rs)$|^\.github/|^crates/ds-cuda/|^scripts/|^deploy/"
+          )
+
+          for row in numstat.splitlines():
+              parts = row.split("\t")
+              if len(parts) < 3:
+                  continue
+              added, deleted, path = parts[0], parts[1], parts[2]
+              if added == "-" and deleted == "-":
+                  binary_files.append(path)
+              if path_re.search(path):
+                  high_scrutiny_paths.append(path)
+
+          summary_lines = ["## PR Security & High-Scrutiny Summary", ""]
+          if bidi_hits:
+              summary_lines.append(f"**BLOCKED:** Found {len(bidi_hits)} hidden bidirectional/control character(s) in added lines:")
+              for f, cp, snippet in bidi_hits[:20]:
+                  summary_lines.append(f"- `{f}` ({cp}): `{snippet}`")
+          else:
+              summary_lines.append("- Hidden Unicode / Trojan Source scan: **PASS (0 hits)**")
+
+          if high_scrutiny_paths:
+              summary_lines.append("")
+              summary_lines.append("### High-scrutiny paths touched (explicit security review required)")
+              for p in high_scrutiny_paths:
+                  summary_lines.append(f"- `{p}`")
+
+          if binary_files:
+              summary_lines.append("")
+              summary_lines.append("### Binary files modified/added (verify provenance)")
+              for p in binary_files:
+                  summary_lines.append(f"- `{p}`")
+
+          if high_scrutiny_code:
+              summary_lines.append("")
+              summary_lines.append(f"### Added sensitive primitives ({len(high_scrutiny_code)} match(es))")
+              for f, kw, snippet in high_scrutiny_code[:30]:
+                  summary_lines.append(f"- `{f}` (`{kw}`): `{snippet}`")
+
+          if not (high_scrutiny_paths or binary_files or high_scrutiny_code):
+              summary_lines.append("- High-scrutiny surfaces: **none detected** (host logic / tests / docs only)")
+
+          summary_text = "\n".join(summary_lines) + "\n"
+          print(summary_text)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_text)
+
+          if bidi_hits:
+              sys.exit(1)
+          PY

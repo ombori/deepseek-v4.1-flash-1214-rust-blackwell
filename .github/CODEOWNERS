@@ -1,0 +1,11 @@
+# Default owner for all pull requests.
+* @hassellof
+
+# High-scrutiny supply-chain, build, CI, and CUDA/FFI surfaces.
+/Cargo.toml @hassellof
+/Cargo.lock @hassellof
+**/build.rs @hassellof
+/.github/ @hassellof
+/crates/ds-cuda/ @hassellof
+/scripts/ @hassellof
+/deploy/ @hassellof

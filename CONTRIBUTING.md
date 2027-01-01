@@ -28,6 +28,12 @@ Contributions, bug reports, kernel optimizations, and benchmarks on additional B
 - **Arbitrary-N scaling (`N = 1..=16`)**: Collective and scheduling changes must work for non-power-of-2 GPU counts (e.g., 2, 3, 5, 7, 9 GPUs) as well as power-of-2 counts.
 - **Honest benchmarks**: Include hardware specs, driver/CUDA versions, `temperature` / `top_p`, and before/after measurements on silicon in performance PRs.
 
+## Pull Request & Review Standards
+
+- **Narrow scope**: Keep each PR focused on a single bug fix, optimization, or feature. Do not bundle unrelated dependency, build-script, or CI workflow changes.
+- **Disclose test scope & tooling**: Explicitly state whether your change was tested on Blackwell CUDA hardware or CPU-only, and note if it was authored or assisted by coding agents. CPU-only PRs are welcome for host-side Rust logic, but maintainers will verify full CUDA build, workspace tests, and hot-path behavior on silicon before merge.
+- **Zero-trust review**: Every PR is reviewed line-by-line under [SECURITY.md](./SECURITY.md) regardless of contributor history. Changes touching build files (`Cargo.toml`, `Cargo.lock`, `build.rs`, `.github/`), CUDA/FFI/`unsafe` code, network/filesystem/env I/O, `cache_salt` isolation, or binary fixtures require explicit security justification.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under the [Apache License, Version 2.0](./LICENSE).
