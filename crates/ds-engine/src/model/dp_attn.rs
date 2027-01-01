@@ -311,6 +311,62 @@ pub(crate) struct DpShardedRejectVerifyCmd {
     pub rng_seeds: Vec<u64>,
 }
 
+/// Wave 62B: Lockstep command for one Pass 1 chunk of global-across-chunks 2-pass sharded
+/// stochastic reject-verify (target-only `lm_head`, accept/bonus/point-mass sampling, and
+/// deterministic rejected-row stashing into `dp_prob_draft_local_logits[stash_off..]`).
+#[derive(Debug, Clone)]
+pub(crate) struct DpShardedRejectVerifyPass1Cmd {
+    pub n_streams: usize,
+    pub k_steps: usize,
+    pub draft_k_stride: usize,
+    pub stash_off: usize,
+    pub stash_cap: usize,
+    pub target_contig_base: Option<usize>,
+    pub target_row_offs: Vec<usize>,
+    pub dspark_k_limits: Vec<u32>,
+    pub draft_ids: Vec<u32>,
+    pub draft_q_probs: Vec<f32>,
+    pub has_top_p: bool,
+    pub temperatures: Vec<f32>,
+    pub top_ps: Vec<f32>,
+    pub rng_seeds: Vec<u64>,
+}
+
+/// Wave 62B: Lockstep command for one global Pass 2 flush over `n_rej` compacted rejected DSpark rows.
+#[derive(Debug, Clone)]
+pub(crate) struct DpShardedRejectVerifyPass2Cmd {
+    pub n_rej: usize,
+    pub r_pad: usize,
+    /// `[r_pad]` row indices into `dp_prob_draft_h_final` (`u32::MAX` for padding `n_rej..r_pad`).
+    pub h_row_idxs: Vec<u32>,
+    /// `[r_pad]` Markov `prev_tok` IDs (`u32::MAX` for padding `n_rej..r_pad`).
+    pub prev_toks: Vec<u32>,
+    /// `[n_rej]` original rejected step `j*` per row for bit-exact RNG.
+    pub rej_steps: Vec<u32>,
+    /// `[n_rej]` temperatures.
+    pub temperatures: Vec<f32>,
+    pub has_top_p: bool,
+    /// `[n_rej]` nucleus `top_p` cutoffs when `has_top_p`.
+    pub top_ps: Vec<f32>,
+    /// `[n_rej * 3]` exact `(q_max, q_tau, q_z_nuc)` when `has_top_p` and draft persisted `q_meta`.
+    pub rej_q_meta_3f: Vec<f32>,
+    /// `[n_rej]` SplitMix64 RNG seeds.
+    pub rng_seeds: Vec<u64>,
+}
+
+/// Rank-0 bookkeeping entry for one rejected stochastic DSpark row accumulated across Pass 1 chunks.
+#[derive(Debug, Clone, Copy)]
+struct PendingRejRow {
+    stream_idx: usize,
+    j_star: usize,
+    h_row_idx: u32,
+    prev_tok: u32,
+    temperature: f32,
+    top_p: f32,
+    q_meta: [f32; 3],
+    rng_seed: u64,
+}
+
 /// Lockstep command for one chunk of Wave 35C/36B post-L39 sparse-row `lm_head` + sampling.
 #[derive(Debug, Clone)]
 pub(crate) struct DpSampleEmitRowsCmd {
@@ -563,6 +619,17 @@ pub(super) fn moe_outlier16_min_b() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(256)
+    })
+}
+
+/// Wave 62B: Global-across-chunks 2-pass rejected-row-only sharded stochastic verify
+/// (`SAGE_VERIFY_2PASS`, default ON; set `=0` or `=false` to fall back to 1-pass per-chunk recompute).
+#[inline]
+fn verify_2pass_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("SAGE_VERIFY_2PASS")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -7760,8 +7827,8 @@ impl Gb300ModelRunner {
         has_top_p: bool,
     ) -> Result<Vec<([u32; crate::dspark_control::MAX_CHAINED_VERIFY_K + 1], usize)>> {
         const MAX_VERIFY_K: usize = crate::dspark_control::MAX_CHAINED_VERIFY_K;
-        // Kernel scratch bounds in `ds_p2p.cu` (`P2P_VERIFY_CHUNK_MAX = 512`, `P2P_VERIFY_MAX_ROWS = 4096`).
-        const P2P_VERIFY_CHUNK_MAX: usize = 512;
+        // Kernel scratch bounds in `ds_p2p.cu` (`P2P_VERIFY_CHUNK_MAX = 1024`, `P2P_VERIFY_MAX_ROWS = 4096`).
+        const P2P_VERIFY_CHUNK_MAX: usize = 1024;
         const P2P_VERIFY_MAX_ROWS: usize = 4096;
         let nb = verify_streams.len();
         let mut results = vec![([0u32; MAX_VERIFY_K + 1], 1usize); nb];
@@ -7801,6 +7868,16 @@ impl Gb300ModelRunner {
                 d.dp_prob_last_saved_k_stride.clamp(1, draft_block_size)
             })
         };
+        let draft_has_q_meta = self
+            .dspark
+            .as_ref()
+            .is_some_and(|d| d.dp_prob_last_has_top_p);
+        let max_r_pad = local_logits_cap_rows
+            .min(super::PROGRESSIVE_LM_HEAD_MAX_M)
+            .min(P2P_VERIFY_CHUNK_MAX);
+        let stash_cap = draft_logits_cap_rows.min(max_r_pad);
+        let use_2pass_global = !draft_logits_direct_valid && verify_2pass_enabled() && stash_cap > 0;
+        let mut pending_rej: Vec<PendingRejRow> = Vec::new();
 
         // Track 40C: Single `by_k[0..=15]` partition handles pure `DSpark`, chained `DSpark + SA-16`,
         // pure point-mass `SA-16` (`dspark_k_limit == 0`), and `vlen == 1` peers via per-stream `dspark_k_limits`.
@@ -7842,11 +7919,154 @@ impl Gb300ModelRunner {
                 && grp
                     .iter()
                     .any(|&(st, _)| st.dspark_k_limit > 0 && st.draft_slot != usize::MAX);
+            let stride_t = k_steps + 1;
+
+            // Wave 62B: Global-across-chunks 2-pass rejected-row-only verify when `!draft_logits_direct_valid`.
+            // Pass 1 evaluates target logits, emits accepted/greedy/bonus/point-mass tokens, and stashes ONLY
+            // the single rejected target row per stochastic DSpark rejection into `dp_prob_draft_local_logits`.
+            // Pass 2 runs ONCE globally across all chunks & `k_steps` groups (or whenever stash fills),
+            // recomputing draft logits ONLY for the `R` rejected rows (`~4-7x` less draft work!).
+            if use_2pass_global && any_dspark {
+                let max_p1_streams = P2P_VERIFY_CHUNK_MAX
+                    .min(P2P_VERIFY_MAX_ROWS / stride_t)
+                    .min(stash_cap)
+                    .min(super::DSPARK_MAX_DP_PROB_BATCH_STREAMS)
+                    .max(1);
+                let max_chunk = (local_logits_cap_rows / stride_t).clamp(1, max_p1_streams);
+                let mut off = 0usize;
+                while off < grp.len() {
+                    let chunk_s = (grp.len() - off).min(max_chunk);
+                    if !pending_rej.is_empty() && pending_rej.len() + chunk_s > stash_cap {
+                        self.flush_dp_sharded_reject_verify_pass2(
+                            &pending_rej,
+                            max_r_pad,
+                            has_top_p,
+                            draft_has_q_meta,
+                            &mut results,
+                        )?;
+                        pending_rej.clear();
+                    }
+                    let slice = &grp[off..off + chunk_s];
+                    let draft_k_stride = slice
+                        .iter()
+                        .map(|&(st, _)| {
+                            if st.draft_slot == usize::MAX {
+                                0
+                            } else {
+                                st.dspark_k_limit.min(k_steps).min(draft_block_size)
+                            }
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let target_contig_base = if slice
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &(_, tr))| tr == slice[0].1 + i * stride_t)
+                    {
+                        Some(slice[0].1)
+                    } else {
+                        None
+                    };
+                    let target_row_offs = if target_contig_base.is_some() {
+                        Vec::new()
+                    } else {
+                        slice.iter().map(|&(_, tr)| tr).collect()
+                    };
+                    let chunk_has_top_p = has_top_p
+                        || slice
+                            .iter()
+                            .any(|&(st, _)| st.temperature > 1e-4 && st.top_p < 0.9999);
+                    let mut dspark_k_limits = Vec::with_capacity(chunk_s);
+                    let mut draft_ids = Vec::with_capacity(chunk_s * k_steps);
+                    let mut draft_q_probs = Vec::with_capacity(chunk_s * k_steps);
+                    let mut temperatures = Vec::with_capacity(chunk_s);
+                    let mut top_ps = if chunk_has_top_p {
+                        Vec::with_capacity(chunk_s)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut rng_seeds = Vec::with_capacity(chunk_s);
+                    for &(st, _) in slice {
+                        let dk = if st.draft_slot == usize::MAX || draft_k_stride == 0 {
+                            0
+                        } else {
+                            st.dspark_k_limit.min(k_steps).min(draft_k_stride)
+                        };
+                        dspark_k_limits.push(u32::try_from(dk).unwrap_or(0));
+                        draft_ids.extend_from_slice(&st.draft_ids[..k_steps]);
+                        draft_q_probs.extend_from_slice(&st.draft_q_probs[..k_steps]);
+                        temperatures.push(st.temperature);
+                        if chunk_has_top_p {
+                            top_ps.push(st.top_p);
+                        }
+                        rng_seeds.push(st.rng_seed);
+                    }
+                    let cmd = DpShardedRejectVerifyPass1Cmd {
+                        n_streams: chunk_s,
+                        k_steps,
+                        draft_k_stride,
+                        stash_off: pending_rej.len(),
+                        stash_cap,
+                        target_contig_base,
+                        target_row_offs,
+                        dspark_k_limits,
+                        draft_ids,
+                        draft_q_probs,
+                        has_top_p: chunk_has_top_p,
+                        temperatures,
+                        top_ps,
+                        rng_seeds,
+                    };
+                    if let Some(ref mut pool) = self.ep_pool {
+                        pool.dispatch(|_| {
+                            super::ep_mesh::EpCommand::DpShardedRejectVerifyPass1(cmd.clone())
+                        });
+                    }
+                    let run_res = self.run_dp_sharded_reject_verify_pass1_chunk(&cmd);
+                    if let Some(ref pool) = self.ep_pool {
+                        pool.wait_all()?;
+                    }
+                    run_res?;
+
+                    {
+                        let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+                        let out_t = dsp.d_dp_prob_out_toks.as_slice();
+                        let out_c = dsp.d_dp_prob_out_counts.as_slice();
+                        let all_prev = &dsp.dp_prob_draft_prev_toks;
+                        for (i, &(st, _)) in slice.iter().enumerate() {
+                            let cnt = id_usize(out_c[i]).clamp(1, stride_t);
+                            let n_acc = cnt - 1;
+                            let mut toks = [0u32; MAX_VERIFY_K + 1];
+                            toks[..cnt].copy_from_slice(&out_t[i * stride_t..i * stride_t + cnt]);
+                            results[st.stream_idx] = (toks, cnt);
+                            let dk = id_usize(cmd.dspark_k_limits[i]).min(draft_k_stride);
+                            if st.temperature > 1e-4 && n_acc < dk && n_acc < k_steps {
+                                let h_row = st.draft_slot * draft_saved_k_stride + n_acc;
+                                let prev_tok = all_prev.get(h_row).copied().unwrap_or(u32::MAX);
+                                let q_meta =
+                                    st.draft_q_meta.get(n_acc).copied().unwrap_or([0.0f32; 3]);
+                                pending_rej.push(PendingRejRow {
+                                    stream_idx: st.stream_idx,
+                                    j_star: n_acc,
+                                    h_row_idx: u32::try_from(h_row).unwrap_or(u32::MAX),
+                                    prev_tok,
+                                    temperature: st.temperature,
+                                    top_p: st.top_p,
+                                    q_meta,
+                                    rng_seed: st.rng_seed,
+                                });
+                            }
+                        }
+                    }
+                    off += chunk_s;
+                }
+                continue;
+            }
+
             // Wave 56A/57B: On the direct `C <= 128` fast path (`draft_logits_direct_valid`), keep
             // `draft_k_stride = draft_block_size` so contiguous chunks read `dp_prob_draft_local_logits`
-            // zero-copy. On the high-C (`nb > 128`) recompute path, tighten `draft_k_stride` to the
-            // group's max active `dspark_k_limit` (e.g. `3` instead of `5` at `C = 1024, K = 3`,
-            // cutting recompute `lm_head` + Markov work by 40%!).
+            // zero-copy. On the high-C (`nb > 128`) 1-pass fallback (`SAGE_VERIFY_2PASS=0`), tighten
+            // `draft_k_stride` to the group's max active `dspark_k_limit`.
             let bucket_draft_k_stride = if !any_dspark {
                 0
             } else if draft_logits_direct_valid {
@@ -7863,7 +8083,6 @@ impl Gb300ModelRunner {
                     .max()
                     .unwrap_or(0)
             };
-            let stride_t = k_steps + 1;
             let mut off = 0usize;
             while off < grp.len() {
                 let chunk_s = if bucket_draft_k_stride == 0 {
@@ -8090,7 +8309,106 @@ impl Gb300ModelRunner {
                 off += chunk_s;
             }
         }
+        if !pending_rej.is_empty() {
+            self.flush_dp_sharded_reject_verify_pass2(
+                &pending_rej,
+                max_r_pad,
+                has_top_p,
+                draft_has_q_meta,
+                &mut results,
+            )?;
+            pending_rej.clear();
+        }
         Ok(results)
+    }
+
+    /// Wave 62B: Coordinator-side global Pass 2 flush over `pending_rej` compacted rejected rows.
+    /// Buckets `R -> R_pad`, dispatches `EpCommand::DpShardedRejectVerifyPass2` to all ranks, and
+    /// scatters Rank 0's exact residual token IDs back into `results[row.stream_idx].0[row.j_star]`.
+    fn flush_dp_sharded_reject_verify_pass2(
+        &mut self,
+        pending_rej: &[PendingRejRow],
+        max_r_pad: usize,
+        has_top_p: bool,
+        draft_has_q_meta: bool,
+        results: &mut [([u32; crate::dspark_control::MAX_CHAINED_VERIFY_K + 1], usize)],
+    ) -> Result<()> {
+        const PASS2_BUCKETS: [usize; 15] = [
+            16, 32, 64, 96, 128, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+        ];
+        let n_rej = pending_rej.len();
+        if n_rej == 0 {
+            return Ok(());
+        }
+        let r_pad = PASS2_BUCKETS
+            .iter()
+            .copied()
+            .find(|&b| b >= n_rej)
+            .unwrap_or(max_r_pad)
+            .min(max_r_pad)
+            .max(n_rej);
+        let pass2_has_top_p = has_top_p
+            || pending_rej
+                .iter()
+                .any(|row| row.temperature > 1e-4 && row.top_p < 0.9999);
+        let mut h_row_idxs = Vec::with_capacity(r_pad);
+        let mut prev_toks = Vec::with_capacity(r_pad);
+        let mut rej_steps = Vec::with_capacity(n_rej);
+        let mut temperatures = Vec::with_capacity(n_rej);
+        let mut top_ps = if pass2_has_top_p {
+            Vec::with_capacity(n_rej)
+        } else {
+            Vec::new()
+        };
+        let mut rej_q_meta_3f = if pass2_has_top_p && draft_has_q_meta {
+            Vec::with_capacity(n_rej * 3)
+        } else {
+            Vec::new()
+        };
+        let mut rng_seeds = Vec::with_capacity(n_rej);
+        for row in pending_rej {
+            h_row_idxs.push(row.h_row_idx);
+            prev_toks.push(row.prev_tok);
+            rej_steps.push(u32::try_from(row.j_star).unwrap_or(0));
+            temperatures.push(row.temperature);
+            if pass2_has_top_p {
+                top_ps.push(row.top_p);
+                if draft_has_q_meta {
+                    rej_q_meta_3f.extend_from_slice(&row.q_meta);
+                }
+            }
+            rng_seeds.push(row.rng_seed);
+        }
+        h_row_idxs.resize(r_pad, u32::MAX);
+        prev_toks.resize(r_pad, u32::MAX);
+
+        let cmd = DpShardedRejectVerifyPass2Cmd {
+            n_rej,
+            r_pad,
+            h_row_idxs,
+            prev_toks,
+            rej_steps,
+            temperatures,
+            has_top_p: pass2_has_top_p,
+            top_ps,
+            rej_q_meta_3f,
+            rng_seeds,
+        };
+        if let Some(ref mut pool) = self.ep_pool {
+            pool.dispatch(|_| super::ep_mesh::EpCommand::DpShardedRejectVerifyPass2(cmd.clone()));
+        }
+        let run_res = self.run_dp_sharded_reject_verify_pass2(&cmd);
+        if let Some(ref pool) = self.ep_pool {
+            pool.wait_all()?;
+        }
+        run_res?;
+
+        let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+        let out_rej = dsp.d_dp_prob_rej_out_toks.as_slice();
+        for (i, row) in pending_rej.iter().enumerate() {
+            results[row.stream_idx].0[row.j_star] = out_rej[i];
+        }
+        Ok(())
     }
 
     /// Executes one chunk of Wave 34.5/36B/40C zero-gather sharded chained reject-verify on THIS rank (`0..ep_size`).
@@ -8463,6 +8781,373 @@ impl Gb300ModelRunner {
         cmd: &DpShardedRejectVerifyCmd,
     ) -> Result<()> {
         self.run_dp_sharded_reject_verify_chunk(cmd)
+    }
+
+    /// Wave 62B Pass 1: Executes target-only sharded `lm_head` + `ds_p2p_sharded_reject_verify_pass1_f32`
+    /// on THIS rank (`0..ep_size`), stashing only rejected DSpark target rows into `dp_prob_draft_local_logits`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stages Pass 1 UVA params, compacts target h_norm if needed, runs target lm_head + Pass 1 P2P verify kernel"
+    )]
+    fn run_dp_sharded_reject_verify_pass1_chunk(
+        &mut self,
+        cmd: &DpShardedRejectVerifyPass1Cmd,
+    ) -> Result<()> {
+        let n_streams = cmd.n_streams;
+        let k_steps = cmd.k_steps;
+        let stride_t = k_steps + 1;
+        let n_target_rows = n_streams * stride_t;
+        if n_streams == 0 {
+            return Ok(());
+        }
+        {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            dsp.d_dp_prob_temps.as_mut_slice()[..n_streams].copy_from_slice(&cmd.temperatures);
+            dsp.d_dp_prob_seeds.as_mut_slice()[..n_streams].copy_from_slice(&cmd.rng_seeds);
+            dsp.d_dp_prob_dspark_k_limits.as_mut_slice()[..n_streams]
+                .copy_from_slice(&cmd.dspark_k_limits);
+            if cmd.has_top_p {
+                dsp.d_dp_prob_top_ps.as_mut_slice()[..n_streams].copy_from_slice(&cmd.top_ps);
+            }
+            if k_steps > 0 {
+                dsp.d_dp_prob_verify_draft_ids.as_mut_slice()[..n_streams * k_steps]
+                    .copy_from_slice(&cmd.draft_ids);
+                dsp.d_dp_prob_verify_q_probs.as_mut_slice()[..n_streams * k_steps]
+                    .copy_from_slice(&cmd.draft_q_probs);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for sharded reject verify pass1")?;
+        let head = self
+            .head_weight
+            .as_ref()
+            .context("head_weight not loaded for sharded reject verify pass1")?;
+        let d = ds41::HIDDEN_SIZE;
+        let lv = self.head_local_vocab;
+        let s = self.stream.raw();
+
+        // 1. Target `h_norm` pointer (zero-copy when contiguous, else D2D compact into `dp.sub_out`).
+        let h_norm_ptr = if let Some(base_row) = cmd.target_contig_base {
+            // SAFETY: `base_row + n_target_rows <= dp.max_global_b`.
+            unsafe { dp.h_norm_global.as_ptr().add(base_row * d) }
+        } else {
+            let chunk_bytes = stride_t * d * std::mem::size_of::<u16>();
+            for (i, &src_row) in cmd.target_row_offs.iter().enumerate() {
+                // SAFETY: `i * stride_t + stride_t <= n_target_rows <= dp.max_global_b`.
+                let dst_p = unsafe { dp.sub_out.as_ptr().cast_mut().add(i * stride_t * d) };
+                // SAFETY: `src_row + stride_t <= dp.max_global_b`.
+                let src_p = unsafe { dp.h_norm_global.as_ptr().add(src_row * d) };
+                check_cuda(
+                    // SAFETY: non-overlapping GDDR7 `dp.h_norm_global` -> `dp.sub_out` D2D copy.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            dst_p.cast::<std::ffi::c_void>(),
+                            src_p.cast::<std::ffi::c_void>(),
+                            chunk_bytes,
+                            s,
+                        )
+                    },
+                    "dp_sharded_verify_pass1_compact_h_norm",
+                )?;
+            }
+            dp.sub_out.as_ptr()
+        };
+
+        // 2. Sharded target `lm_head` -> `dp.local_logits[0..n_target_rows, lv]`.
+        check_cuda(
+            // SAFETY: `dp.local_logits` holds `>= n_target_rows` rows of `[lv]` f32.
+            unsafe {
+                ffi::ds_cublaslt_bf16_gemm_f32(
+                    h_norm_ptr,
+                    head.as_ptr(),
+                    dp.local_logits.as_ptr().cast_mut(),
+                    count_i32(n_target_rows),
+                    count_i32(lv),
+                    count_i32(d),
+                    s,
+                )
+            },
+            "dp_sharded_verify_pass1_lm_head",
+        )?;
+
+        let need_verify_barrier = self
+            .dp_scratch
+            .as_mut()
+            .is_some_and(|d| d.warmed_verify_m.insert(n_target_rows));
+        if need_verify_barrier {
+            self.stream.sync()?;
+            if let Some(ref bar) = self.ep_barrier {
+                bar.wait();
+            }
+        }
+
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for sharded reject verify pass1")?;
+        let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+        let stash_ptr = dsp
+            .dp_prob_draft_local_logits
+            .as_ref()
+            .context("dp_prob_draft_local_logits not allocated for pass1 stash")?
+            .as_ptr()
+            .cast_mut();
+        let (out_toks_ptr, out_counts_ptr) = if self.ep_rank == 0 {
+            (
+                dsp.d_dp_prob_out_toks.as_ptr().cast_mut(),
+                dsp.d_dp_prob_out_counts.as_ptr().cast_mut(),
+            )
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        let draft_ids_ptr = if k_steps > 0 {
+            dsp.d_dp_prob_verify_draft_ids.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let draft_q_ptr = if k_steps > 0 {
+            dsp.d_dp_prob_verify_q_probs.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let top_ps_ptr = if cmd.has_top_p {
+            dsp.d_dp_prob_top_ps.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+
+        check_cuda(
+            // SAFETY: Wave 62B Pass 1 target-only sharded verifier; `stash_ptr` holds `>= stash_cap * lv` f32s.
+            unsafe {
+                ffi::ds_p2p_sharded_reject_verify_pass1_f32(
+                    count_i32(self.ep_rank),
+                    dp.local_logits.as_ptr(),
+                    stash_ptr,
+                    draft_ids_ptr,
+                    draft_q_ptr,
+                    dsp.d_dp_prob_dspark_k_limits.as_ptr(),
+                    dsp.d_dp_prob_temps.as_ptr(),
+                    top_ps_ptr,
+                    dsp.d_dp_prob_seeds.as_ptr(),
+                    out_toks_ptr,
+                    out_counts_ptr,
+                    count_i32(n_streams),
+                    count_i32(k_steps),
+                    count_i32(cmd.draft_k_stride),
+                    count_i32(cmd.stash_off),
+                    count_i32(cmd.stash_cap),
+                    count_i32(self.head_vocab_offset),
+                    count_i32(lv),
+                    s,
+                )
+            },
+            "dp_p2p_sharded_reject_verify_pass1_f32",
+        )?;
+        self.stream.sync()?;
+        Ok(())
+    }
+
+    /// Wave 62B Pass 2: Gathers ONLY the `n_rej` rejected draft hidden rows (padded to `r_pad`),
+    /// recomputes bit-exact MXFP8 draft `lm_head` + Markov logits into `dp.local_logits`, and runs
+    /// `ds_p2p_sharded_reject_verify_pass2_f32` against the stashed target rows in `dp_prob_draft_local_logits`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stages Pass 2 UVA params, gathers rejected BF16 h_final rows, recomputes MXFP8 lm_head + Markov, and runs Pass 2 P2P residual kernel"
+    )]
+    fn run_dp_sharded_reject_verify_pass2(
+        &mut self,
+        cmd: &DpShardedRejectVerifyPass2Cmd,
+    ) -> Result<()> {
+        let n_rej = cmd.n_rej;
+        let r_pad = cmd.r_pad;
+        if n_rej == 0 {
+            return Ok(());
+        }
+        {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            dsp.d_dp_prob_rej_h_rows.as_mut_slice()[..r_pad].copy_from_slice(&cmd.h_row_idxs);
+            dsp.d_dp_prob_verify_prev_toks.as_mut_slice()[..r_pad].copy_from_slice(&cmd.prev_toks);
+            dsp.d_dp_prob_rej_steps.as_mut_slice()[..n_rej].copy_from_slice(&cmd.rej_steps);
+            dsp.d_dp_prob_temps.as_mut_slice()[..n_rej].copy_from_slice(&cmd.temperatures);
+            dsp.d_dp_prob_seeds.as_mut_slice()[..n_rej].copy_from_slice(&cmd.rng_seeds);
+            if cmd.has_top_p {
+                dsp.d_dp_prob_top_ps.as_mut_slice()[..n_rej].copy_from_slice(&cmd.top_ps);
+            }
+            if !cmd.rej_q_meta_3f.is_empty() {
+                dsp.d_dp_prob_verify_q_meta.as_mut_slice()[..n_rej * 3]
+                    .copy_from_slice(&cmd.rej_q_meta_3f);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let d = ds41::HIDDEN_SIZE;
+        let lv = self.head_local_vocab;
+        let s = self.stream.raw();
+        {
+            let dp = self
+                .dp_scratch
+                .as_ref()
+                .context("dp_scratch not allocated for sharded reject verify pass2")?;
+            let head = self
+                .head_weight
+                .as_ref()
+                .context("head_weight not loaded for sharded reject verify pass2")?;
+            let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+            let h_final_buf = dsp
+                .dp_prob_draft_h_final
+                .as_ref()
+                .context("dp_prob_draft_h_final not allocated for pass2")?;
+
+            // 1. Gather ONLY `n_rej` rejected draft hidden rows (zero-padded to `r_pad`) into `dp.sub_out`.
+            check_cuda(
+                // SAFETY: `dp.sub_out` holds `>= r_pad * HIDDEN_SIZE` BF16; `h_final_buf` holds all draft rows.
+                unsafe {
+                    ffi::ds_gather_rows_bf16(
+                        h_final_buf.as_ptr(),
+                        dsp.d_dp_prob_rej_h_rows.as_ptr(),
+                        dp.sub_out.as_ptr().cast_mut(),
+                        count_i32(n_rej),
+                        count_i32(r_pad),
+                        count_i32(d),
+                        s,
+                    )
+                },
+                "dp_sharded_verify_pass2_gather_h_final",
+            )?;
+
+            // 2. Bit-exact MXFP8 draft `lm_head` (`r_pad` bucketed rows) -> `dp.local_logits[0..r_pad, lv]`.
+            self.record_dspark_lm_head_gemm(
+                dp.sub_out.as_ptr(),
+                head.as_ptr(),
+                dp.local_logits.as_ptr().cast_mut(),
+                r_pad,
+                lv,
+                true,
+                "dp_sharded_verify_pass2_draft_lm_head",
+                &self.stream,
+            )?;
+
+            // 3. Gather `r_pad` Markov embeddings -> `markov_emb_tmp` (`[1024, 256]`) and add Markov head in-place.
+            let m_head_shard = dsp.markov_head_shard_ptr(self.head_vocab_offset);
+            check_cuda(
+                // SAFETY: `markov_emb_tmp` holds `1024 * 256` BF16 (`r_pad <= 1024`), `prev_toks` has `r_pad` entries.
+                unsafe {
+                    ffi::ds_dspark_gather_markov_embed_bf16(
+                        dsp.markov_embed.as_ptr(),
+                        dsp.d_dp_prob_verify_prev_toks.as_ptr(),
+                        dsp.markov_emb_tmp.as_ptr().cast_mut(),
+                        count_i32(r_pad),
+                        1,
+                        count_i32(ds41::VOCAB_SIZE),
+                        count_i32(ds41::DSPARK_MARKOV_RANK),
+                        s,
+                    )
+                },
+                "dp_sharded_verify_pass2_markov_gather",
+            )?;
+            check_cuda(
+                // SAFETY: Tensor-Core BF16->FP32 in-place Markov add (`beta=1.0`, `ldc = lv`, `r_pad <= local_logits_cap`).
+                unsafe {
+                    ffi::ds_cublaslt_bf16_gemm_f32_strided_add(
+                        dsp.markov_emb_tmp.as_ptr(),
+                        m_head_shard,
+                        dp.local_logits.as_ptr().cast_mut(),
+                        count_i32(r_pad),
+                        count_i32(lv),
+                        count_i32(ds41::DSPARK_MARKOV_RANK),
+                        count_i32(lv),
+                        s,
+                    )
+                },
+                "dp_sharded_verify_pass2_markov_add",
+            )?;
+        }
+
+        let mut need_verify_barrier = false;
+        if let Some(ref mut dp_mut) = self.dp_scratch {
+            need_verify_barrier |= dp_mut.warmed_verify_m.insert((1usize << 29) | r_pad);
+            need_verify_barrier |= dp_mut
+                .warmed_verify_m
+                .insert((1usize << 30) | (1usize << 16) | r_pad);
+        }
+        if need_verify_barrier {
+            self.stream.sync()?;
+            if let Some(ref bar) = self.ep_barrier {
+                bar.wait();
+            }
+        }
+
+        let dp = self
+            .dp_scratch
+            .as_ref()
+            .context("dp_scratch not allocated for sharded reject verify pass2")?;
+        let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+        let stash_ptr = dsp
+            .dp_prob_draft_local_logits
+            .as_ref()
+            .context("dp_prob_draft_local_logits not allocated for pass2")?
+            .as_ptr();
+        let top_ps_ptr = if cmd.has_top_p {
+            dsp.d_dp_prob_top_ps.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let rej_q_meta_ptr = if !cmd.rej_q_meta_3f.is_empty() {
+            dsp.d_dp_prob_verify_q_meta.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let out_rej_ptr = if self.ep_rank == 0 {
+            dsp.d_dp_prob_rej_out_toks.as_ptr().cast_mut()
+        } else {
+            std::ptr::null_mut()
+        };
+
+        // 4. Exact rejected-row-only residual CDF / fallback sampling on exact `n_rej` rows!
+        check_cuda(
+            // SAFETY: `stash_ptr` holds `>= n_rej * lv` stashed target logits, `dp.local_logits` holds
+            // `>= r_pad * lv >= n_rej * lv` recomputed draft logits, and all UVA buffers hold `>= n_rej` entries.
+            unsafe {
+                ffi::ds_p2p_sharded_reject_verify_pass2_f32(
+                    count_i32(self.ep_rank),
+                    stash_ptr,
+                    dp.local_logits.as_ptr(),
+                    dsp.d_dp_prob_rej_steps.as_ptr(),
+                    dsp.d_dp_prob_temps.as_ptr(),
+                    top_ps_ptr,
+                    rej_q_meta_ptr,
+                    dsp.d_dp_prob_seeds.as_ptr(),
+                    out_rej_ptr,
+                    count_i32(n_rej),
+                    count_i32(self.head_vocab_offset),
+                    count_i32(lv),
+                    s,
+                )
+            },
+            "dp_p2p_sharded_reject_verify_pass2_f32",
+        )?;
+        self.stream.sync()?;
+        Ok(())
+    }
+
+    /// Worker-side execution of `EpCommand::DpShardedRejectVerifyPass1` on ranks `1..ep_size`.
+    pub(super) fn worker_dp_sharded_reject_verify_pass1(
+        &mut self,
+        cmd: &DpShardedRejectVerifyPass1Cmd,
+    ) -> Result<()> {
+        self.run_dp_sharded_reject_verify_pass1_chunk(cmd)
+    }
+
+    /// Worker-side execution of `EpCommand::DpShardedRejectVerifyPass2` on ranks `1..ep_size`.
+    pub(super) fn worker_dp_sharded_reject_verify_pass2(
+        &mut self,
+        cmd: &DpShardedRejectVerifyPass2Cmd,
+    ) -> Result<()> {
+        self.run_dp_sharded_reject_verify_pass2(cmd)
     }
 
     /// Coordinator-side Wave 35C post-Layer-39 sparse-row `lm_head` + sampling on ONLY `emit_rows`.

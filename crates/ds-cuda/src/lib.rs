@@ -422,6 +422,46 @@ pub mod ffi {
             local_vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 62B Pass 1: Target-only sharded rejection verify, bonus/point-mass sampling, and
+        /// deterministic rejected-row stashing into `stash_target_logits[stash_off..]`.
+        pub fn ds_p2p_sharded_reject_verify_pass1_f32(
+            rank: i32,
+            target_local_logits: *const f32,
+            stash_target_logits: *mut f32,
+            draft_ids: *const u32,
+            draft_q_probs: *const f32,
+            dspark_k_limits: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            rng_seeds: *const u64,
+            out_tokens: *mut u32,
+            out_counts: *mut u32,
+            n_streams: i32,
+            k_steps: i32,
+            draft_k_stride: i32,
+            stash_off: i32,
+            stash_cap: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 62B Pass 2: Rejected-row-only exact residual CDF/fallback sampling on compacted
+        /// `[n_rej, local_vocab]` stashed target logits + recomputed draft logits.
+        pub fn ds_p2p_sharded_reject_verify_pass2_f32(
+            rank: i32,
+            stash_target_logits: *const f32,
+            draft_local_logits: *const f32,
+            rej_steps: *const u32,
+            temperatures: *const f32,
+            top_ps: *const f32,
+            rej_q_meta_3f: *const f32,
+            rng_seeds: *const u64,
+            out_rej_tokens: *mut u32,
+            n_rej: i32,
+            vocab_off: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 32C: Exact 1-CTA-per-row radix Top-K extractor (`[n_rows, row_stride]` -> `[n_rows, topk]` packed `(f32_bits << 32) | local_v`).
         pub fn ds_p2p_dspark_markov_extract_topk_f32(
             local_logits: *const f32,
@@ -3163,6 +3203,16 @@ pub mod ffi {
             tok_stride: i32,
             full_vocab: i32,
             m_rank: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Wave 62B: Vectorized `uint4` BF16 row gather (`row_indices[0..n_rows]`; `u32::MAX` -> zeros) with zero-padding for `n_rows..n_pad_rows`.
+        pub fn ds_gather_rows_bf16(
+            src_bf16: *const u16,
+            row_indices: *const u32,
+            dst_bf16: *mut u16,
+            n_rows: i32,
+            n_pad_rows: i32,
+            dim: i32,
             stream: DsStream,
         ) -> i32;
         /// Pack native BF16 `lm_head` weights into certified-exact SM103 E2M1 coarse planes +
@@ -6869,6 +6919,580 @@ mod tests {
                 lane3_c > 0 && lane3_d > 0,
                 "top_p={top_p} qmeta={use_q_meta}: lane 3 dk=0 SA residual collapsed (c={lane3_c}, d={lane3_d})"
             );
+        }
+
+        // Restore device 0 for any subsequent tests.
+        // SAFETY: device 0 is always present after `Sm120Mesh::init` succeeded.
+        let _ = unsafe { ffi::ds_cuda_set_device(0) };
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 62B ds_gather_rows_bf16 + Pass1/Pass2 bit-exactness vs 1-pass across mixed greedy/stoch/SA, top_p=1.0/0.95+q_meta, multi-chunk stash_off>0, R==0, and R==n_streams"
+    )]
+    #[test]
+    fn test_wave62b_2pass_sharded_reject_verify_bit_exact() {
+        const N_STREAMS: usize = 64;
+        const K_STEPS: usize = 5;
+        const DRAFT_K_STRIDE: usize = 5;
+        const STRIDE_T: usize = K_STEPS + 1;
+        const LOCAL_VOCAB: usize = 512;
+
+        // 0. Quick bit-exactness check for `ds_gather_rows_bf16` (with u32::MAX sentinel & zero-pad tail).
+        {
+            // SAFETY: device 0 is always present in CUDA test environments.
+            let _ = unsafe { ffi::ds_cuda_set_device(0) };
+            let st = CudaStream::new_with_priority(StreamPriority::High).expect("create stream");
+            const SRC_ROWS: usize = 16;
+            const DIM: usize = 5120;
+            const N_ROWS: usize = 10;
+            const N_PAD_ROWS: usize = 16;
+            let h_src: Vec<u16> = (0..(SRC_ROWS * DIM))
+                .map(|i| u16::try_from((i * 37 + 11) & 0xFFFF).expect("fits u16"))
+                .collect();
+            let h_idx: [u32; N_ROWS] = [15, 0, u32::MAX, 7, 3, 12, u32::MAX, 1, 9, 4];
+            let d_src = DeviceBuf::from_slice(&h_src, &st).expect("upload src");
+            let d_idx = DeviceBuf::from_slice(&h_idx, &st).expect("upload idx");
+            let mut d_dst = DeviceBuf::<u16>::alloc(N_PAD_ROWS * DIM).expect("alloc dst");
+            d_dst
+                .copy_from_host(&vec![0xBEEFu16; N_PAD_ROWS * DIM], &st)
+                .expect("poison dst");
+            check_cuda(
+                // SAFETY: device buffers match `(N_ROWS, N_PAD_ROWS, DIM)` and stay live through `st.sync()`.
+                unsafe {
+                    ffi::ds_gather_rows_bf16(
+                        d_src.as_ptr(),
+                        d_idx.as_ptr(),
+                        d_dst.as_ptr().cast_mut(),
+                        d32(N_ROWS),
+                        d32(N_PAD_ROWS),
+                        d32(DIM),
+                        st.raw(),
+                    )
+                },
+                "ds_gather_rows_bf16",
+            )
+            .expect("launch ds_gather_rows_bf16");
+            let mut h_dst = vec![0u16; N_PAD_ROWS * DIM];
+            d_dst.copy_to_host(&mut h_dst, &st).expect("read dst");
+            st.sync().expect("sync gather");
+            for r in 0..N_PAD_ROWS {
+                let got = &h_dst[r * DIM..(r + 1) * DIM];
+                if r < N_ROWS && h_idx[r] != u32::MAX {
+                    let sr = z32(h_idx[r]);
+                    assert_eq!(got, &h_src[sr * DIM..(sr + 1) * DIM], "gather row {r} mismatch");
+                } else {
+                    assert!(got.iter().all(|&v| v == 0), "gather row {r} must be zero-padded");
+                }
+            }
+        }
+
+        // Helper: compute exact top_p=0.95 (q_max, q_tau, q_z_nuc) matching GPU 2-level histogram or full-softmax.
+        let compute_exact_q_meta = |logits: &[f32], temp: f32, top_p: f32| -> [f32; 3] {
+            if temp <= 1e-4 {
+                return [0.0, -1e30, 1.0];
+            }
+            let inv_t = 1.0f32 / temp;
+            let mut m = f32::NEG_INFINITY;
+            for &lv in logits {
+                let sv = lv * inv_t;
+                if sv > m {
+                    m = sv;
+                }
+            }
+            let mut z = 0.0f64;
+            for &lv in logits {
+                z += f64::from((lv * inv_t - m).exp());
+            }
+            if top_p >= 0.9999 {
+                return [m, -1e30, nar32(z)];
+            }
+            let mut sorted: Vec<f32> = logits.iter().map(|&lv| lv * inv_t).collect();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let target = f64::from(top_p) * z;
+            let mut acc = 0.0f64;
+            let mut tau = -1e30f32;
+            for &sv in &sorted {
+                acc += f64::from((sv - m).exp());
+                tau = sv;
+                if acc >= target {
+                    break;
+                }
+            }
+            [m, tau, nar32(acc.clamp(1.0, z.max(1.0)))]
+        };
+
+        let probe_mesh = Sm120Mesh::init(None, 4 * 1024 * 1024).expect("SM120 P2P mesh probe");
+        let total_gpus = probe_mesh.world_size();
+        let mut gpu_counts = vec![1usize];
+        if total_gpus > 1 {
+            gpu_counts.push(total_gpus);
+        }
+
+        for &n_gpus_req in &gpu_counts {
+            let mesh = Sm120Mesh::init(Some(n_gpus_req), 4 * 1024 * 1024).expect("init SM120 mesh");
+            let n_gpus = mesh.world_size();
+            let vocab = n_gpus * LOCAL_VOCAB;
+
+            // Test 3 batch scenarios:
+            //   0: mixed greedy / stochastic DSpark / chained-SA (`dk = 2`) / pure-SA (`dk = 0`)
+            //   1: R == 0 (all-accept / greedy / bonus only)
+            //   2: R == N_STREAMS (all 64 stochastic streams reject inside DSpark!)
+            for scenario in 0..3usize {
+                let mut rng = SplitMix64(0x62B0_0001u64 + u64::try_from(scenario * 997 + n_gpus * 17).expect("fits u64"));
+                let next_logit = |r_rng: &mut SplitMix64| -> f32 {
+                    let bits = u32::try_from(r_rng.next_u64() >> 40).expect("24-bit mantissa fits u32");
+                    nar32((f64::from(bits) / f64::from(1u32 << 24) - 0.5) * 6.0)
+                };
+
+                let mut h_target = vec![0.0f32; N_STREAMS * STRIDE_T * vocab];
+                let mut h_draft = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * vocab];
+                let mut h_draft_ids = vec![0u32; N_STREAMS * K_STEPS];
+                let mut h_draft_q_probs = vec![1.0f32; N_STREAMS * K_STEPS];
+                let mut h_dk_limits = vec![0u32; N_STREAMS];
+                let mut h_temps = vec![0.0f32; N_STREAMS];
+                let mut h_seeds = vec![0u64; N_STREAMS];
+
+                for r in 0..N_STREAMS {
+                    h_seeds[r] = rng.next_u64();
+                    let (temp, dk) = match scenario {
+                        0 => match r % 8 {
+                            0 => (0.0f32, 5u32), // greedy
+                            1 => (0.8f32, 0u32), // pure point-mass SA
+                            2 => (0.9f32, 2u32), // chained DSpark(2) + SA(3)
+                            3 => (1.1f32, 3u32), // chained DSpark(3) + SA(2)
+                            _ => (0.7f32 + [0.0f32, 0.1, 0.2, 0.3][r % 4], 5u32), // full DSpark(5)
+                        },
+                        1 => (if r % 4 == 0 { 0.0f32 } else { 0.9f32 }, 5u32),
+                        _ => (0.85f32, 5u32),
+                    };
+                    h_temps[r] = temp;
+                    h_dk_limits[r] = dk;
+
+                    for j in 0..STRIDE_T {
+                        let base = (r * STRIDE_T + j) * vocab;
+                        for v in 0..vocab {
+                            h_target[base + v] = next_logit(&mut rng);
+                        }
+                    }
+                    for j in 0..DRAFT_K_STRIDE {
+                        let base = (r * DRAFT_K_STRIDE + j) * vocab;
+                        for v in 0..vocab {
+                            h_draft[base + v] = next_logit(&mut rng);
+                        }
+                    }
+
+                    for j in 0..K_STEPS {
+                        let tok = u32::try_from((r * 31 + j * 113 + 7) % vocab).expect("tok fits u32");
+                        h_draft_ids[r * K_STEPS + j] = tok;
+                        match scenario {
+                            1 => {
+                                // Force 100% acceptance (`R == 0`): target spikes at `tok`, `q_d = 0.25`.
+                                h_target[(r * STRIDE_T + j) * vocab + z32(tok)] = 20.0;
+                                h_draft_q_probs[r * K_STEPS + j] = 0.25;
+                            }
+                            2 => {
+                                // Force 100% rejection inside DSpark (`R == N_STREAMS`) at varying step `j_rej = r % K_STEPS`.
+                                let j_rej = r % K_STEPS;
+                                if j < j_rej {
+                                    h_target[(r * STRIDE_T + j) * vocab + z32(tok)] = 20.0;
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.25;
+                                } else if j == j_rej {
+                                    h_target[(r * STRIDE_T + j) * vocab + z32(tok)] = -50.0;
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.9;
+                                } else {
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.5;
+                                }
+                            }
+                            _ => {
+                                // Mixed natural accept/reject with partial spikes so we hit every step 0..K_STEPS.
+                                if j < (r % (K_STEPS + 1)) {
+                                    h_target[(r * STRIDE_T + j) * vocab + z32(tok)] = 15.0;
+                                    h_draft_q_probs[r * K_STEPS + j] = 0.5;
+                                } else {
+                                    h_draft_q_probs[r * K_STEPS + j] = if j < z32(dk) { 0.85 } else { 1.0 };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Modes: (top_p_opt, use_q_meta)
+                let modes: [(Option<f32>, bool); 3] = [
+                    (None, false),       // top_p = 1.0 (null top_ps)
+                    (Some(0.95), false), // top_p = 0.95, Pass 2 runs q_stats + hist1/2
+                    (Some(0.95), true),  // top_p = 0.95 with precomputed q_meta_3f
+                ];
+
+                for &(top_p_opt, use_q_meta) in &modes {
+                    let top_p_val = top_p_opt.unwrap_or(1.0f32);
+                    let h_top_ps = vec![top_p_val; N_STREAMS];
+                    let mut h_q_meta = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * 3];
+                    if use_q_meta {
+                        for r in 0..N_STREAMS {
+                            for j in 0..DRAFT_K_STRIDE {
+                                let base = (r * DRAFT_K_STRIDE + j) * vocab;
+                                let qm = compute_exact_q_meta(
+                                    &h_draft[base..base + vocab],
+                                    h_temps[r],
+                                    top_p_val,
+                                );
+                                let mo = (r * DRAFT_K_STRIDE + j) * 3;
+                                h_q_meta[mo..mo + 3].copy_from_slice(&qm);
+                            }
+                        }
+                    }
+
+                    // Upload sharded per-rank inputs.
+                    let mut streams = Vec::with_capacity(n_gpus);
+                    let mut d_targets = Vec::with_capacity(n_gpus);
+                    let mut d_drafts = Vec::with_capacity(n_gpus);
+                    let mut d_stash = Vec::with_capacity(n_gpus);
+                    let mut d_ids = Vec::with_capacity(n_gpus);
+                    let mut d_q_probs = Vec::with_capacity(n_gpus);
+                    let mut d_dk = Vec::with_capacity(n_gpus);
+                    let mut d_temps = Vec::with_capacity(n_gpus);
+                    let mut d_top_ps = Vec::with_capacity(n_gpus);
+                    let mut d_q_meta = Vec::with_capacity(n_gpus);
+                    let mut d_seeds = Vec::with_capacity(n_gpus);
+                    let mut d_ref_toks = Vec::with_capacity(n_gpus);
+                    let mut d_ref_cnts = Vec::with_capacity(n_gpus);
+                    let mut d_p1_toks = Vec::with_capacity(n_gpus);
+                    let mut d_p1_cnts = Vec::with_capacity(n_gpus);
+
+                    for rank in 0..n_gpus {
+                        mesh.set_rank_device(rank).expect("set rank device");
+                        let st = CudaStream::new_with_priority(StreamPriority::High).expect("stream");
+                        let v_off = rank * LOCAL_VOCAB;
+                        let mut loc_t = vec![0.0f32; N_STREAMS * STRIDE_T * LOCAL_VOCAB];
+                        for row in 0..(N_STREAMS * STRIDE_T) {
+                            loc_t[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB]
+                                .copy_from_slice(&h_target[row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB]);
+                        }
+                        let mut loc_d = vec![0.0f32; N_STREAMS * DRAFT_K_STRIDE * LOCAL_VOCAB];
+                        for row in 0..(N_STREAMS * DRAFT_K_STRIDE) {
+                            loc_d[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB]
+                                .copy_from_slice(&h_draft[row * vocab + v_off..row * vocab + v_off + LOCAL_VOCAB]);
+                        }
+                        d_targets.push(DeviceBuf::from_slice(&loc_t, &st).expect("upload t"));
+                        d_drafts.push(DeviceBuf::from_slice(&loc_d, &st).expect("upload d"));
+                        d_stash.push(DeviceBuf::<f32>::alloc(N_STREAMS * LOCAL_VOCAB).expect("alloc stash"));
+                        d_ids.push(DeviceBuf::from_slice(&h_draft_ids, &st).expect("upload ids"));
+                        d_q_probs.push(DeviceBuf::from_slice(&h_draft_q_probs, &st).expect("upload q"));
+                        d_dk.push(DeviceBuf::from_slice(&h_dk_limits, &st).expect("upload dk"));
+                        d_temps.push(DeviceBuf::from_slice(&h_temps, &st).expect("upload temps"));
+                        d_top_ps.push(DeviceBuf::from_slice(&h_top_ps, &st).expect("upload top_ps"));
+                        d_q_meta.push(DeviceBuf::from_slice(&h_q_meta, &st).expect("upload q_meta"));
+                        d_seeds.push(DeviceBuf::from_slice(&h_seeds, &st).expect("upload seeds"));
+                        d_ref_toks.push(DeviceBuf::<u32>::alloc(N_STREAMS * STRIDE_T).expect("ref toks"));
+                        d_ref_cnts.push(DeviceBuf::<u32>::alloc(N_STREAMS).expect("ref cnts"));
+                        d_p1_toks.push(DeviceBuf::<u32>::alloc(N_STREAMS * STRIDE_T).expect("p1 toks"));
+                        d_p1_cnts.push(DeviceBuf::<u32>::alloc(N_STREAMS).expect("p1 cnts"));
+                        st.sync().expect("sync setup");
+                        streams.push(st);
+                    }
+
+                    // 1. Run 1-pass reference `ds_p2p_sharded_reject_verify_chained_top_p_f32`.
+                    std::thread::scope(|sc| {
+                        for rank in 0..n_gpus {
+                            let dev_id = mesh.gpu_ids[rank];
+                            let t_buf = &d_targets[rank];
+                            let d_buf = &d_drafts[rank];
+                            let ids_buf = &d_ids[rank];
+                            let qp_buf = &d_q_probs[rank];
+                            let dk_buf = &d_dk[rank];
+                            let temp_buf = &d_temps[rank];
+                            let tp_buf = &d_top_ps[rank];
+                            let qm_buf = &d_q_meta[rank];
+                            let sd_buf = &d_seeds[rank];
+                            let ot_buf = &d_ref_toks[rank];
+                            let oc_buf = &d_ref_cnts[rank];
+                            let st = &streams[rank];
+                            sc.spawn(move || {
+                                // SAFETY: valid device ordinal from `mesh`.
+                                check_cuda(unsafe { ffi::ds_cuda_set_device(dev_id) }, "set_device").expect("set dev");
+                                let tp_ptr = if top_p_opt.is_some() { tp_buf.as_ptr() } else { std::ptr::null() };
+                                let qm_ptr = if use_q_meta { qm_buf.as_ptr() } else { std::ptr::null() };
+                                check_cuda(
+                                    // SAFETY: all buffers match `(N_STREAMS, K_STEPS, DRAFT_K_STRIDE, LOCAL_VOCAB)`.
+                                    unsafe {
+                                        ffi::ds_p2p_sharded_reject_verify_chained_top_p_f32(
+                                            d32(rank),
+                                            t_buf.as_ptr(),
+                                            d_buf.as_ptr(),
+                                            ids_buf.as_ptr(),
+                                            qp_buf.as_ptr(),
+                                            dk_buf.as_ptr(),
+                                            temp_buf.as_ptr(),
+                                            tp_ptr,
+                                            qm_ptr,
+                                            sd_buf.as_ptr(),
+                                            ot_buf.as_ptr().cast_mut(),
+                                            oc_buf.as_ptr().cast_mut(),
+                                            d32(N_STREAMS),
+                                            d32(K_STEPS),
+                                            d32(DRAFT_K_STRIDE),
+                                            d32(rank * LOCAL_VOCAB),
+                                            d32(LOCAL_VOCAB),
+                                            st.raw(),
+                                        )
+                                    },
+                                    "1pass_ref",
+                                )
+                                .expect("1-pass verify");
+                                st.sync().expect("sync 1-pass");
+                            });
+                        }
+                    });
+
+                    mesh.set_rank_device(0).expect("set dev 0");
+                    let mut ref_toks = vec![0u32; N_STREAMS * STRIDE_T];
+                    let mut ref_cnts = vec![0u32; N_STREAMS];
+                    d_ref_toks[0].copy_to_host(&mut ref_toks, &streams[0]).expect("read ref toks");
+                    d_ref_cnts[0].copy_to_host(&mut ref_cnts, &streams[0]).expect("read ref cnts");
+                    streams[0].sync().expect("sync ref read");
+
+                    // 2. Run 2-pass across 2 chunks (`0..24` at `stash_off = 0`, `24..64` at `stash_off = r0`)
+                    //    followed by ONE global Pass 2 flush!
+                    let chunks: [(usize, usize); 2] = [(0, 24), (24, N_STREAMS - 24)];
+                    let mut got_toks = vec![0u32; N_STREAMS * STRIDE_T];
+                    let mut got_cnts = vec![0u32; N_STREAMS];
+                    let mut rej_list: Vec<(usize, usize)> = Vec::new(); // (stream_r, j_star)
+
+                    for &(c_off, c_len) in &chunks {
+                        let stash_off = rej_list.len();
+                        std::thread::scope(|sc| {
+                            for rank in 0..n_gpus {
+                                let dev_id = mesh.gpu_ids[rank];
+                                let t_buf = &d_targets[rank];
+                                let stash_buf = &d_stash[rank];
+                                let ids_buf = &d_ids[rank];
+                                let qp_buf = &d_q_probs[rank];
+                                let dk_buf = &d_dk[rank];
+                                let temp_buf = &d_temps[rank];
+                                let tp_buf = &d_top_ps[rank];
+                                let sd_buf = &d_seeds[rank];
+                                let ot_buf = &d_p1_toks[rank];
+                                let oc_buf = &d_p1_cnts[rank];
+                                let st = &streams[rank];
+                                sc.spawn(move || {
+                                    // SAFETY: valid device ordinal from `mesh`.
+                                    check_cuda(unsafe { ffi::ds_cuda_set_device(dev_id) }, "set_device").expect("set dev");
+                                    // SAFETY: chunk slices lie strictly within per-rank device buffers.
+                                    let t_ptr = unsafe { t_buf.as_ptr().add(c_off * STRIDE_T * LOCAL_VOCAB) };
+                                    // SAFETY: `c_off * K_STEPS < N_STREAMS * K_STEPS`.
+                                    let ids_ptr = unsafe { ids_buf.as_ptr().add(c_off * K_STEPS) };
+                                    // SAFETY: `c_off * K_STEPS < N_STREAMS * K_STEPS`.
+                                    let qp_ptr = unsafe { qp_buf.as_ptr().add(c_off * K_STEPS) };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let dk_ptr = unsafe { dk_buf.as_ptr().add(c_off) };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let temp_ptr = unsafe { temp_buf.as_ptr().add(c_off) };
+                                    let tp_ptr = if top_p_opt.is_some() {
+                                        // SAFETY: `c_off < N_STREAMS`.
+                                        unsafe { tp_buf.as_ptr().add(c_off) }
+                                    } else {
+                                        std::ptr::null()
+                                    };
+                                    // SAFETY: `c_off < N_STREAMS`.
+                                    let sd_ptr = unsafe { sd_buf.as_ptr().add(c_off) };
+                                    let ot_ptr = if rank == 0 {
+                                        // SAFETY: `c_off * STRIDE_T < N_STREAMS * STRIDE_T`.
+                                        unsafe { ot_buf.as_ptr().cast_mut().add(c_off * STRIDE_T) }
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    let oc_ptr = if rank == 0 {
+                                        // SAFETY: `c_off < N_STREAMS`.
+                                        unsafe { oc_buf.as_ptr().cast_mut().add(c_off) }
+                                    } else {
+                                        std::ptr::null_mut()
+                                    };
+                                    check_cuda(
+                                        // SAFETY: all pointers stay valid through `st.sync()`.
+                                        unsafe {
+                                            ffi::ds_p2p_sharded_reject_verify_pass1_f32(
+                                                d32(rank),
+                                                t_ptr,
+                                                stash_buf.as_ptr().cast_mut(),
+                                                ids_ptr,
+                                                qp_ptr,
+                                                dk_ptr,
+                                                temp_ptr,
+                                                tp_ptr,
+                                                sd_ptr,
+                                                ot_ptr,
+                                                oc_ptr,
+                                                d32(c_len),
+                                                d32(K_STEPS),
+                                                d32(DRAFT_K_STRIDE),
+                                                d32(stash_off),
+                                                d32(N_STREAMS),
+                                                d32(rank * LOCAL_VOCAB),
+                                                d32(LOCAL_VOCAB),
+                                                st.raw(),
+                                            )
+                                        },
+                                        "pass1",
+                                    )
+                                    .expect("pass1 verify");
+                                    st.sync().expect("sync pass1");
+                                });
+                            }
+                        });
+
+                        mesh.set_rank_device(0).expect("set dev 0");
+                        let mut p1_toks_all = vec![0u32; N_STREAMS * STRIDE_T];
+                        let mut p1_cnts_all = vec![0u32; N_STREAMS];
+                        d_p1_toks[0].copy_to_host(&mut p1_toks_all, &streams[0]).expect("read p1 toks");
+                        d_p1_cnts[0].copy_to_host(&mut p1_cnts_all, &streams[0]).expect("read p1 cnts");
+                        streams[0].sync().expect("sync p1 read");
+
+                        for i in 0..c_len {
+                            let r = c_off + i;
+                            let cnt = z32(p1_cnts_all[r]);
+                            let n_acc = cnt - 1;
+                            got_cnts[r] = p1_cnts_all[r];
+                            got_toks[r * STRIDE_T..r * STRIDE_T + cnt]
+                                .copy_from_slice(&p1_toks_all[r * STRIDE_T..r * STRIDE_T + cnt]);
+                            let dk = z32(h_dk_limits[r]).min(DRAFT_K_STRIDE);
+                            if h_temps[r] > 1e-4 && n_acc < dk && n_acc < K_STEPS {
+                                rej_list.push((r, n_acc));
+                            }
+                        }
+                    }
+
+                    if scenario == 1 {
+                        assert_eq!(rej_list.len(), 0, "scenario 1 must hit R == 0");
+                    } else if scenario == 2 {
+                        assert_eq!(rej_list.len(), N_STREAMS, "scenario 2 must hit R == N_STREAMS");
+                    } else {
+                        assert!(
+                            !rej_list.is_empty() && rej_list.len() < N_STREAMS,
+                            "scenario 0 must have partial rejections (got {})",
+                            rej_list.len()
+                        );
+                    }
+
+                    // 3. Global Pass 2 flush on exact `n_rej = rej_list.len()` compacted rows!
+                    let n_rej = rej_list.len();
+                    if n_rej > 0 {
+                        let rej_steps: Vec<u32> = rej_list.iter().map(|&(_, j)| u32::try_from(j).expect("fits u32")).collect();
+                        let rej_temps: Vec<f32> = rej_list.iter().map(|&(r, _)| h_temps[r]).collect();
+                        let rej_top_ps: Vec<f32> = rej_list.iter().map(|&(r, _)| h_top_ps[r]).collect();
+                        let rej_seeds: Vec<u64> = rej_list.iter().map(|&(r, _)| h_seeds[r]).collect();
+                        let mut rej_q_meta = Vec::with_capacity(n_rej * 3);
+                        if use_q_meta {
+                            for &(r, j) in &rej_list {
+                                let mo = (r * DRAFT_K_STRIDE + j) * 3;
+                                rej_q_meta.extend_from_slice(&h_q_meta[mo..mo + 3]);
+                            }
+                        }
+
+                        let mut d_p2_drafts = Vec::with_capacity(n_gpus);
+                        let mut d_p2_steps = Vec::with_capacity(n_gpus);
+                        let mut d_p2_temps = Vec::with_capacity(n_gpus);
+                        let mut d_p2_top_ps = Vec::with_capacity(n_gpus);
+                        let mut d_p2_q_meta = Vec::with_capacity(n_gpus);
+                        let mut d_p2_seeds = Vec::with_capacity(n_gpus);
+                        let mut d_p2_out = Vec::with_capacity(n_gpus);
+
+                        for rank in 0..n_gpus {
+                            mesh.set_rank_device(rank).expect("set rank device");
+                            let st = &streams[rank];
+                            let v_off = rank * LOCAL_VOCAB;
+                            let mut loc_d_rej = vec![0.0f32; n_rej * LOCAL_VOCAB];
+                            for (i, &(r, j)) in rej_list.iter().enumerate() {
+                                let src_row = r * DRAFT_K_STRIDE + j;
+                                loc_d_rej[i * LOCAL_VOCAB..(i + 1) * LOCAL_VOCAB]
+                                    .copy_from_slice(&h_draft[src_row * vocab + v_off..src_row * vocab + v_off + LOCAL_VOCAB]);
+                            }
+                            d_p2_drafts.push(DeviceBuf::from_slice(&loc_d_rej, st).expect("p2 draft"));
+                            d_p2_steps.push(DeviceBuf::from_slice(&rej_steps, st).expect("p2 steps"));
+                            d_p2_temps.push(DeviceBuf::from_slice(&rej_temps, st).expect("p2 temps"));
+                            d_p2_top_ps.push(DeviceBuf::from_slice(&rej_top_ps, st).expect("p2 top_ps"));
+                            d_p2_q_meta.push(
+                                if use_q_meta {
+                                    Some(DeviceBuf::from_slice(&rej_q_meta, st).expect("p2 qmeta"))
+                                } else {
+                                    None
+                                },
+                            );
+                            d_p2_seeds.push(DeviceBuf::from_slice(&rej_seeds, st).expect("p2 seeds"));
+                            d_p2_out.push(DeviceBuf::<u32>::alloc(n_rej).expect("p2 out"));
+                            st.sync().expect("sync p2 upload");
+                        }
+
+                        std::thread::scope(|sc| {
+                            for rank in 0..n_gpus {
+                                let dev_id = mesh.gpu_ids[rank];
+                                let stash_buf = &d_stash[rank];
+                                let d_buf = &d_p2_drafts[rank];
+                                let steps_buf = &d_p2_steps[rank];
+                                let temp_buf = &d_p2_temps[rank];
+                                let tp_buf = &d_p2_top_ps[rank];
+                                let qm_opt = d_p2_q_meta[rank].as_ref();
+                                let sd_buf = &d_p2_seeds[rank];
+                                let out_buf = &d_p2_out[rank];
+                                let st = &streams[rank];
+                                sc.spawn(move || {
+                                    // SAFETY: valid device ordinal from `mesh`.
+                                    check_cuda(unsafe { ffi::ds_cuda_set_device(dev_id) }, "set_device").expect("set dev");
+                                    let tp_ptr = if top_p_opt.is_some() { tp_buf.as_ptr() } else { std::ptr::null() };
+                                    let qm_ptr = qm_opt.map_or(std::ptr::null(), DeviceBuf::as_ptr);
+                                    let out_ptr = if rank == 0 { out_buf.as_ptr().cast_mut() } else { std::ptr::null_mut() };
+                                    check_cuda(
+                                        // SAFETY: all Pass 2 buffers match `(n_rej, LOCAL_VOCAB)` and stay live through `st.sync()`.
+                                        unsafe {
+                                            ffi::ds_p2p_sharded_reject_verify_pass2_f32(
+                                                d32(rank),
+                                                stash_buf.as_ptr(),
+                                                d_buf.as_ptr(),
+                                                steps_buf.as_ptr(),
+                                                temp_buf.as_ptr(),
+                                                tp_ptr,
+                                                qm_ptr,
+                                                sd_buf.as_ptr(),
+                                                out_ptr,
+                                                d32(n_rej),
+                                                d32(rank * LOCAL_VOCAB),
+                                                d32(LOCAL_VOCAB),
+                                                st.raw(),
+                                            )
+                                        },
+                                        "pass2",
+                                    )
+                                    .expect("pass2 verify");
+                                    st.sync().expect("sync pass2");
+                                });
+                            }
+                        });
+
+                        mesh.set_rank_device(0).expect("set dev 0");
+                        let mut p2_out = vec![0u32; n_rej];
+                        d_p2_out[0].copy_to_host(&mut p2_out, &streams[0]).expect("read p2 out");
+                        streams[0].sync().expect("sync p2 read");
+
+                        for (i, &(r, j_star)) in rej_list.iter().enumerate() {
+                            got_toks[r * STRIDE_T + j_star] = p2_out[i];
+                        }
+                    }
+
+                    // 4. Assert 100% bit-exact identical counts and tokens vs 1-pass!
+                    assert_eq!(
+                        got_cnts, ref_cnts,
+                        "n_gpus={n_gpus} scenario={scenario} top_p={top_p_opt:?} qmeta={use_q_meta}: out_counts mismatch"
+                    );
+                    for r in 0..N_STREAMS {
+                        let cnt = z32(ref_cnts[r]);
+                        assert_eq!(
+                            &got_toks[r * STRIDE_T..r * STRIDE_T + cnt],
+                            &ref_toks[r * STRIDE_T..r * STRIDE_T + cnt],
+                            "n_gpus={n_gpus} scenario={scenario} top_p={top_p_opt:?} qmeta={use_q_meta} stream={r}: out_tokens diverged from 1-pass!"
+                        );
+                    }
+                }
+            }
         }
 
         // Restore device 0 for any subsequent tests.

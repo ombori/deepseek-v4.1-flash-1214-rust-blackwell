@@ -219,6 +219,10 @@ pub(crate) enum EpCommand {
     DpDsparkDraftBatch(super::dp_attn::DpDsparkDraftBatchCmd),
     /// Wave 34.5: DP-Attention zero-gather sharded stochastic DSpark-5 rejection verify chunk.
     DpShardedRejectVerify(super::dp_attn::DpShardedRejectVerifyCmd),
+    /// Wave 62B: DP-Attention 2-pass sharded stochastic rejection verify Pass 1 (target-only + stash rejected rows).
+    DpShardedRejectVerifyPass1(super::dp_attn::DpShardedRejectVerifyPass1Cmd),
+    /// Wave 62B: DP-Attention 2-pass sharded stochastic rejection verify Pass 2 (global compacted rejected-row residual draw).
+    DpShardedRejectVerifyPass2(super::dp_attn::DpShardedRejectVerifyPass2Cmd),
     /// Wave 35C: DP-Attention post-L39 sparse-row `lm_head` + sharded sampling / chunked gather.
     DpSampleEmitRows(super::dp_attn::DpSampleEmitRowsCmd),
     /// DP-Attention chunked vocab gather to Rank 0 for stochastic / constrained sampling.
@@ -739,6 +743,12 @@ impl Gb300ModelRunner {
             EpCommand::DpForwardRealStep(cmd) => self.worker_dp_forward_real_step(&cmd),
             EpCommand::DpDsparkDraftBatch(cmd) => self.worker_dp_dspark_draft_batch(&cmd),
             EpCommand::DpShardedRejectVerify(cmd) => self.worker_dp_sharded_reject_verify(&cmd),
+            EpCommand::DpShardedRejectVerifyPass1(cmd) => {
+                self.worker_dp_sharded_reject_verify_pass1(&cmd)
+            }
+            EpCommand::DpShardedRejectVerifyPass2(cmd) => {
+                self.worker_dp_sharded_reject_verify_pass2(&cmd)
+            }
             EpCommand::DpSampleEmitRows(cmd) => self.worker_dp_sample_emit_rows(&cmd),
             EpCommand::DpGatherVocabChunk { row_off, n_rows } => {
                 self.worker_dp_gather_vocab_chunk(row_off, n_rows)

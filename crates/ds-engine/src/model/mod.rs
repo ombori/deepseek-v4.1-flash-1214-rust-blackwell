@@ -3531,7 +3531,7 @@ pub struct DsparkState {
     pub dspark_lm_head_sf: Option<DeviceBuf<u8>>,
     /// Workspace `[DSPARK_MAX_LOCAL_BATCH_TOKENS.max(1024), DSPARK_MARKOV_TOPK]` (`u64`, `2.0 MiB` = 1 `lm_head` chunk) for Wave 32C Top-256 fused Markov extraction.
     pub dspark_markov_topk_pairs: Option<DeviceBuf<u64>>,
-    /// `[256, 256]` `BF16` (128 KiB) gathered Markov embeddings for Tensor-Core Markov head (`cur_s <= 256`).
+    /// `[1024, 256]` `BF16` (512 KiB) gathered Markov embeddings for Tensor-Core Markov head (`<= 1024` rows, incl. Wave 62B Pass 2).
     pub markov_emb_tmp: DeviceBuf<u16>,
     /// Optional `mtp.2.confidence_head.proj.weight` (`[5376]` `BF16`) for varlen verification.
     pub confidence_weight: Option<DeviceBuf<u16>>,
@@ -3642,6 +3642,12 @@ pub struct DsparkState {
     pub d_dp_prob_out_counts: UvaPinnedBuf<u32>,
     /// Wave 40A: Per-stream `DSpark` draft-depth limits `[DSPARK_MAX_DP_PROB_BATCH_STREAMS]` for chained verify (host UVA, 0 VRAM).
     pub(crate) d_dp_prob_dspark_k_limits: UvaPinnedBuf<u32>,
+    /// Wave 62B: Compacted rejected-row indices `[1024]` into `dp_prob_draft_h_final` for Pass 2 gather (host UVA, 0 VRAM).
+    pub(crate) d_dp_prob_rej_h_rows: UvaPinnedBuf<u32>,
+    /// Wave 62B: Original rejected step `j*` per compacted row `[1024]` for bit-exact Pass 2 RNG (host UVA, 0 VRAM).
+    pub(crate) d_dp_prob_rej_steps: UvaPinnedBuf<u32>,
+    /// Wave 62B: Output residual token IDs `[1024]` written by Pass 2 on Rank 0 (host UVA, 0 VRAM).
+    pub(crate) d_dp_prob_rej_out_toks: UvaPinnedBuf<u32>,
     /// Wave 34.5: Rank-0 map `orig_stream_idx -> draft_slot` inside `dp_prob_draft_h_final` / `dp_prob_draft_local_logits` from the most recent sharded stochastic draft.
     pub dp_prob_last_draft_slots: Vec<usize>,
     /// Wave 34.5/36C: Rank-0 exact `q(d_j)` probabilities `[orig_stream_idx][0..DSPARK_MAX_K]` from the most recent sharded stochastic draft.
@@ -5345,7 +5351,8 @@ impl DsparkState {
                 None,
             )
         };
-        let markov_emb_tmp_init = vec![0u16; DSPARK_DP_CHUNK_MAX_STREAMS * ds41::DSPARK_MARKOV_RANK];
+        let markov_emb_tmp_init =
+            vec![0u16; DSPARK_DP_CHUNK_MAX_STREAMS.max(1024) * ds41::DSPARK_MARKOV_RANK];
         let markov_emb_tmp = DeviceBuf::from_slice(&markov_emb_tmp_init, stream)?;
         let confidence_weight = if store.tensor_bytes("mtp.2.confidence_head.proj.weight").is_ok() {
             Some(load_u16_hbm(store, "mtp.2.confidence_head.proj.weight", stream)?)
@@ -5668,6 +5675,9 @@ impl DsparkState {
             )?,
             d_dp_prob_out_counts: UvaPinnedBuf::alloc(DSPARK_MAX_DP_PROB_BATCH_STREAMS)?,
             d_dp_prob_dspark_k_limits,
+            d_dp_prob_rej_h_rows: UvaPinnedBuf::alloc(1024)?,
+            d_dp_prob_rej_steps: UvaPinnedBuf::alloc(1024)?,
+            d_dp_prob_rej_out_toks: UvaPinnedBuf::alloc(1024)?,
             dp_prob_last_draft_slots: Vec::new(),
             dp_prob_last_q_probs: Vec::new(),
             dp_prob_last_q_meta: Vec::new(),

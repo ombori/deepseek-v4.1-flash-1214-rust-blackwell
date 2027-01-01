@@ -12739,6 +12739,73 @@ extern "C" int ds_dspark_gather_markov_embed_bf16(
         m_embed, prev_toks, out_emb, n_streams, tok_stride, full_vocab, m_rank));
 }
 
+// Wave 62B: Vectorized uint4 BF16 row gather with zero-padding for rows `n_rows..n_pad_rows`
+// or `row_indices[row] == 0xFFFFFFFFu`. Grid <<<n_pad_rows, 256>>>.
+__global__ void __launch_bounds__(256, 4) gather_rows_bf16_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    const uint32_t* __restrict__ row_indices,
+    uint16_t* __restrict__ dst_bf16,
+    int n_rows,
+    int dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    ds_pdl_wait();
+
+    const uint32_t src_row = (row < n_rows) ? row_indices[row] : 0xFFFFFFFFu;
+    uint16_t* dst = dst_bf16 + static_cast<size_t>(row) * dim;
+    const bool aligned_u4 = ((dim & 7) == 0)
+        && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)
+        && (src_row == 0xFFFFFFFFu
+            || ((reinterpret_cast<uintptr_t>(src_bf16 + static_cast<size_t>(src_row) * dim) & 15u) == 0u));
+
+    if (aligned_u4) {
+        const int n8 = dim >> 3;
+        uint4* dst4 = reinterpret_cast<uint4*>(dst);
+        if (src_row != 0xFFFFFFFFu) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(
+                src_bf16 + static_cast<size_t>(src_row) * dim);
+            for (int i = tid; i < n8; i += 256) {
+                dst4[i] = __ldg(src4 + i);
+            }
+        } else {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            for (int i = tid; i < n8; i += 256) {
+                dst4[i] = z;
+            }
+        }
+    } else {
+        if (src_row != 0xFFFFFFFFu) {
+            const uint16_t* src = src_bf16 + static_cast<size_t>(src_row) * dim;
+            for (int i = tid; i < dim; i += 256) {
+                dst[i] = __ldg(src + i);
+            }
+        } else {
+            for (int i = tid; i < dim; i += 256) {
+                dst[i] = 0u;
+            }
+        }
+    }
+    ds_pdl_trigger();
+}
+
+extern "C" int ds_gather_rows_bf16(
+    const uint16_t* src_bf16,
+    const uint32_t* row_indices,
+    uint16_t* dst_bf16,
+    int n_rows,
+    int n_pad_rows,
+    int dim,
+    ds_stream_t stream) {
+    if (n_pad_rows <= 0 || dim <= 0) return 0;
+    if (n_rows < 0 || n_pad_rows < n_rows || dst_bf16 == nullptr ||
+        (n_rows > 0 && (src_bf16 == nullptr || row_indices == nullptr))) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    return static_cast<int>(ds_launch_pdl(
+        gather_rows_bf16_kernel, n_pad_rows, 256, 0, static_cast<cudaStream_t>(stream),
+        src_bf16, row_indices, dst_bf16, n_rows, dim));
+}
+
 extern "C" void ds_norm_rope_prealloc_current_dev() {
     (void)get_hc_partials();
     ensure_dspark_am_ws();

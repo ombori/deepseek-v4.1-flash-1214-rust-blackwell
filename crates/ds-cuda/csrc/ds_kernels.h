@@ -2437,6 +2437,14 @@ int ds_dspark_gather_markov_embed_bf16(
     int full_vocab,
     int m_rank,
     ds_stream_t stream);
+int ds_gather_rows_bf16(
+    const uint16_t* src_bf16,
+    const uint32_t* row_indices,
+    uint16_t* dst_bf16,
+    int n_rows,
+    int n_pad_rows,
+    int dim,
+    ds_stream_t stream);
 
 // Certified-exact SM103 progressive Q8_0 coarse + exact BF16 refine LM head readout.
 int ds_progressive_lm_head_pack_bf16(
@@ -2722,6 +2730,40 @@ int ds_p2p_sharded_reject_verify_f32(
     uint32_t* out_counts,
     int n_streams,
     int k_steps,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_pass1_f32(
+    int rank,
+    const float* target_local_logits,
+    float* stash_target_logits,
+    const uint32_t* draft_ids,
+    const float* draft_q_probs,
+    const uint32_t* dspark_k_limits,
+    const float* temperatures,
+    const float* top_ps,
+    const uint64_t* rng_seeds,
+    uint32_t* out_tokens,
+    uint32_t* out_counts,
+    int n_streams,
+    int k_steps,
+    int draft_k_stride,
+    int stash_off,
+    int stash_cap,
+    int vocab_off,
+    int local_vocab,
+    ds_stream_t stream);
+int ds_p2p_sharded_reject_verify_pass2_f32(
+    int rank,
+    const float* stash_target_logits,
+    const float* draft_local_logits,
+    const uint32_t* rej_steps,
+    const float* temperatures,
+    const float* top_ps,
+    const float* rej_q_meta_3f,
+    const uint64_t* rng_seeds,
+    uint32_t* out_rej_tokens,
+    int n_rej,
     int vocab_off,
     int local_vocab,
     ds_stream_t stream);
