@@ -1951,11 +1951,19 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     int ring_cap,
     int sw_len,
     float softmax_scale,
-    int min_win_pos = 0) {
-    const int h_idx = blockIdx.x;
+    int min_win_pos = 0,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    const int h_idx = ds_inner_spine_wid(sm_rank, n_heads);
+    if (h_idx < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     const int q_base = static_cast<int>(blockIdx.y) * 16;
     const int q_count = min(16, m - q_base);
-    if (q_count <= 0) return;
+    if (q_count <= 0) {
+        ds_pdl_trigger();
+        return;
+    }
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -5406,14 +5414,23 @@ mla_groupq_presched_kernel(
     int topk,
     int q_grp_size,
     int comp_max_pages,
-    bool fast_contig) {
+    bool fast_contig,
+    const int32_t* __restrict__ sm_rank = nullptr) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     auto& sm = *reinterpret_cast<MlaGroupQPreSchedSmem*>(smem_raw);
 
-    const int qg_idx = static_cast<int>(blockIdx.x);
+    const int q_groups = (m + q_grp_size - 1) / q_grp_size;
+    const int qg_idx = ds_inner_spine_wid(sm_rank, q_groups);
+    if (qg_idx < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     const int q_base = qg_idx * q_grp_size;
     const int q_count = min(q_grp_size, m - q_base);
-    if (q_count <= 0) return;
+    if (q_count <= 0) {
+        ds_pdl_trigger();
+        return;
+    }
 
     ds_pdl_wait();
 
@@ -9587,16 +9604,21 @@ static inline int sparse_mla_attn_rope_dual_impl(
                 out_bf16, dst_fp8, dst_sf, m, n_heads, rope_dim, eff_o_groups, window_size, topk, softmax_scale, min_win_pos);
             return static_cast<int>(cudaGetLastError());
         }
-        // Wave 47D: Single-pass 16-head shared-KV causal sliding-window kernel for Narrow-TP4
+        // Wave 47D / Wave 70B: Single-pass 16-head shared-KV causal sliding-window kernel for Narrow-TP4
         // `c1` / `ctx128k` speculative decode (`m in 2..=8`, `n_heads == 16`, 20 window-only layers).
+        // Static SMEM is ~38.4 KiB -> adding 16 KiB dynamic SMEM forces strictly <=1 CTA/SM on SM120!
         if (mla_decode_causal_win_enabled() && comp_kv_base == nullptr && !is_bounded
             && m >= 2 && m <= 8 && n_heads == 16 && topk == 128 && window_size >= topk + 15
             && seq_slots != nullptr && pos_ids != nullptr) {
-            dim3 g(n_heads, 1);
+            int gx = n_heads;
+            int smem_bytes = 0;
+            const int32_t* sm_rank = nullptr;
+            ds_inner_spine_launch_cfg(ds_cur_dev(), n_heads, 64, 0, &gx, &smem_bytes, &sm_rank, 36 * 1024);
+            dim3 g(gx, 1);
             ds_launch_pdl(
-                sparse_mla_tc_causal_window_kernel<true, OUT_FMT, QKV>, g, 128, 0, st,
+                sparse_mla_tc_causal_window_kernel<true, OUT_FMT, QKV>, g, 128, smem_bytes, st,
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                out_bf16, dst_fp8, dst_sf, m, n_heads, rope_dim, eff_o_groups, window_size, topk, softmax_scale, min_win_pos);
+                out_bf16, dst_fp8, dst_sf, m, n_heads, rope_dim, eff_o_groups, window_size, topk, softmax_scale, min_win_pos, sm_rank);
             return static_cast<int>(cudaGetLastError());
         }
         // Wave 34A / Wave 49: Packed 2-Wave YOCO SWA prefill (`m >= 256`).
@@ -9756,12 +9778,18 @@ static inline int sparse_mla_attn_rope_dual_impl(
                     if constexpr (sizeof(MlaGroupQPreSchedSmem) > 49152) {
                         ensure_mla_smem_attr(reinterpret_cast<const void*>(mla_groupq_presched_kernel), sizeof(MlaGroupQPreSchedSmem));
                     }
+                    int ps_gx = q_groups;
+                    int ps_smem = static_cast<int>(sizeof(MlaGroupQPreSchedSmem));
+                    const int32_t* ps_rank = nullptr;
+                    ds_inner_spine_launch_cfg(
+                        ds_cur_dev(), q_groups, 64, static_cast<int>(sizeof(MlaGroupQPreSchedSmem)),
+                        &ps_gx, &ps_smem, &ps_rank);
                     ds_launch_pdl(
-                        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+                        mla_groupq_presched_kernel, dim3(ps_gx), 512, ps_smem, st,
                         seq_slots + m0, pos_ids + m0,
                         topk_idxs + static_cast<size_t>(m0) * topk,
                         comp_kv_base, comp_page_table,
-                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig);
+                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig, ps_rank);
                 }
                 auto kgq64 = sparse_mla_tc_groupq_splitkv_64h_stage1_kernel<true, true, QKV>;
                 ensure_mla_smem_attr(reinterpret_cast<const void*>(kgq64), sizeof(MlaGroupQSplitKv64hSmem));
@@ -9818,12 +9846,18 @@ static inline int sparse_mla_attn_rope_dual_impl(
                     if constexpr (sizeof(MlaGroupQPreSchedSmem) > 49152) {
                         ensure_mla_smem_attr(reinterpret_cast<const void*>(mla_groupq_presched_kernel), sizeof(MlaGroupQPreSchedSmem));
                     }
+                    int ps_gx = q_groups;
+                    int ps_smem = static_cast<int>(sizeof(MlaGroupQPreSchedSmem));
+                    const int32_t* ps_rank = nullptr;
+                    ds_inner_spine_launch_cfg(
+                        ds_cur_dev(), q_groups, 64, static_cast<int>(sizeof(MlaGroupQPreSchedSmem)),
+                        &ps_gx, &ps_smem, &ps_rank);
                     ds_launch_pdl(
-                        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+                        mla_groupq_presched_kernel, dim3(ps_gx), 512, ps_smem, st,
                         seq_slots + m0, pos_ids + m0,
                         topk_idxs + static_cast<size_t>(m0) * topk,
                         comp_kv_base, comp_page_table,
-                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig);
+                        g_mla_groupq_presched, sub_m, window_size, topk, q_grp, comp_max_pages, fast_contig, ps_rank);
                 }
                 auto kgq16 = sparse_mla_tc_groupq_splitkv_16h_stage1_kernel<true, true, QKV>;
                 if constexpr (sizeof(MlaGroupQSplitKv16hSmem) > 49152) {
@@ -10512,13 +10546,19 @@ int ds_mla_groupq_build_presched(
             reinterpret_cast<const void*>(mla_groupq_presched_kernel),
             sizeof(MlaGroupQPreSchedSmem));
     }
+    int ps_gx = q_groups;
+    int ps_smem = static_cast<int>(sizeof(MlaGroupQPreSchedSmem));
+    const int32_t* ps_rank = nullptr;
+    ds_inner_spine_launch_cfg(
+        ds_cur_dev(), q_groups, 64, static_cast<int>(sizeof(MlaGroupQPreSchedSmem)),
+        &ps_gx, &ps_smem, &ps_rank);
     ds_launch_pdl(
-        mla_groupq_presched_kernel, dim3(q_groups), 512, sizeof(MlaGroupQPreSchedSmem), st,
+        mla_groupq_presched_kernel, dim3(ps_gx), 512, ps_smem, st,
         seq_slots, pos_ids, topk_idxs,
         reinterpret_cast<const void*>(topk_idxs),
         comp_page_table,
         g_mla_groupq_presched + group_offset,
-        m, window_size, topk, q_grp, comp_max_pages, fc);
+        m, window_size, topk, q_grp, comp_max_pages, fc, ps_rank);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -10665,6 +10705,24 @@ int ds_sparse_mla_attn_rope_dual_qkv_bounded_nvfp4_paged(
 
 void ds_attention_prealloc_current_dev() {
     ensure_mla_split_ws();
+}
+
+void ds_attention_init_inner_spine_smem_attrs(void) {
+    const int presched_max = max(
+        DS_INNER_SPINE_MAX_DYN_SMEM,
+        static_cast<int>(sizeof(MlaGroupQPreSchedSmem)));
+    (void)cudaFuncSetAttribute(
+        mla_groupq_presched_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        presched_max);
+    // sparse_mla_tc_causal_window_kernel has ~38.4 KiB static SMEM; 24 KiB opt-in dyn SMEM stays well within 99 KiB.
+    constexpr int CAUSAL_WIN_DYN_MAX = 24 * 1024;
+    (void)cudaFuncSetAttribute(sparse_mla_tc_causal_window_kernel<true, 0, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, CAUSAL_WIN_DYN_MAX);
+    (void)cudaFuncSetAttribute(sparse_mla_tc_causal_window_kernel<true, 0, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, CAUSAL_WIN_DYN_MAX);
+    (void)cudaFuncSetAttribute(sparse_mla_tc_causal_window_kernel<true, 1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, CAUSAL_WIN_DYN_MAX);
+    (void)cudaFuncSetAttribute(sparse_mla_tc_causal_window_kernel<true, 1, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, CAUSAL_WIN_DYN_MAX);
+    (void)cudaFuncSetAttribute(sparse_mla_tc_causal_window_kernel<true, 2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, CAUSAL_WIN_DYN_MAX);
+    (void)cudaFuncSetAttribute(sparse_mla_tc_causal_window_kernel<true, 2, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, CAUSAL_WIN_DYN_MAX);
 }
 
 } // extern "C"

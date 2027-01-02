@@ -187,11 +187,11 @@ __device__ __forceinline__ void cp_async_4_ca_el(
 }
 
 // Wave 70A: Maximum token count M for enabling PTX L2::evict_first on single-pass MoE weight loads
-// (`SAGE_MOE_L2_EF_MAX_M`, default 256; 0 disables all MoE evict_first hints).
+// (`SAGE_MOE_L2_EF_MAX_M`, default 0 = opt-in; e.g. 256 pairs with `SAGE_L2_PERSIST_MIB=64`).
 static int g_sm120_moe_l2_ef_max_m = -1;
 static inline int sm120_moe_l2_ef_max_m() {
     if (g_sm120_moe_l2_ef_max_m < 0) {
-        int val = 256;
+        int val = 0;
         if (const char* env = std::getenv("SAGE_MOE_L2_EF_MAX_M")) {
             char* end = nullptr;
             long parsed = std::strtol(env, &end, 10);
@@ -2606,7 +2606,12 @@ __global__ void __launch_bounds__(MAX_PREFILL_EXPERTS, 1) moe_group_routes_fused
     int topk,
     int n_loaded_experts,
     int tile_max,
-    uint64_t* __restrict__ used_mask_out = nullptr) {
+    uint64_t* __restrict__ used_mask_out = nullptr,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    if (ds_inner_spine_wid(sm_rank, 1) < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     __shared__ int32_t s_cnt[MAX_PREFILL_EXPERTS];
     __shared__ int32_t s_off[MAX_PREFILL_EXPERTS];
     __shared__ uint8_t s_rcnt[MAX_PREFILL_EXPERTS];
@@ -2788,6 +2793,13 @@ __global__ void __launch_bounds__(MAX_PREFILL_EXPERTS, 1) moe_group_routes_fused
     ds_pdl_trigger();
 }
 
+extern "C" void ds_quant_gemm_init_inner_spine_smem_attrs(void) {
+    (void)cudaFuncSetAttribute(
+        moe_group_routes_fused_small_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+}
+
 static inline void sm120_launch_group_routes(
     const int32_t* moe_indices,
     const DsMxfp4ExpertPtrs* experts,
@@ -2806,15 +2818,19 @@ static inline void sm120_launch_group_routes(
         n_loaded_experts <= MAX_PREFILL_EXPERTS &&
         hbm_mask == nullptr &&
         cold_meta_uva == nullptr) {
+        int gx = 1;
+        int smem_bytes = 0;
+        const int32_t* sm_rank = nullptr;
+        ds_inner_spine_launch_cfg(ds_cur_dev(), 1, 64, 0, &gx, &smem_bytes, &sm_rank);
         if (use_pdl) {
             ds_launch_pdl(
-                moe_group_routes_fused_small_kernel, 1, MAX_PREFILL_EXPERTS, 0, st,
+                moe_group_routes_fused_small_kernel, gx, MAX_PREFILL_EXPERTS, smem_bytes, st,
                 moe_indices, experts, hbm_mask, group_ws,
-                m, topk, n_loaded_experts, tile_max, used_mask_out);
+                m, topk, n_loaded_experts, tile_max, used_mask_out, sm_rank);
         } else {
-            moe_group_routes_fused_small_kernel<<<1, MAX_PREFILL_EXPERTS, 0, st>>>(
+            moe_group_routes_fused_small_kernel<<<gx, MAX_PREFILL_EXPERTS, smem_bytes, st>>>(
                 moe_indices, experts, hbm_mask, group_ws,
-                m, topk, n_loaded_experts, tile_max, used_mask_out);
+                m, topk, n_loaded_experts, tile_max, used_mask_out, sm_rank);
         }
         return;
     }

@@ -1,11 +1,150 @@
 #include "ds_common.cuh"
 #include "ds_kernels.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cuda.h>
 #include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
+
+extern "C" {
+void ds_p2p_init_inner_spine_smem_attrs(void);
+void ds_attention_init_inner_spine_smem_attrs(void);
+void ds_cublaslt_init_inner_spine_smem_attrs(void);
+void ds_quant_gemm_init_inner_spine_smem_attrs(void);
+}
+static void ds_norm_rope_init_inner_spine_smem_attrs();
+
+// =============================================================================
+// Wave 70B: Boot-Time SM L2-Fabric Latency Calibration & Outer-Corner GC Probe
+// =============================================================================
+static constexpr uint32_t DS_SM_CAL_TABLE_LEN = 1u << 20; // 4 MiB L2-resident pointer-chase table
+static constexpr uint32_t DS_SM_CAL_STRIDE = 17u * 32u + 1u; // 545 (odd -> coprime to 2^20, ~17 cachelines/hop)
+static constexpr int DS_SM_CAL_WARM_STEPS = 16;
+static constexpr int DS_SM_CAL_TIMED_STEPS = 512;
+
+static std::atomic<const int32_t*> g_sm_rank_by_smid[DS_MAX_GPUS] = {};
+static std::atomic<int> g_sm_count_cached[DS_MAX_GPUS] = {};
+static uint32_t g_sm_min_cycles_cached[DS_MAX_GPUS] = {};
+static uint32_t g_sm_max_cycles_cached[DS_MAX_GPUS] = {};
+static bool g_sm_cal_done[DS_MAX_GPUS] = {};
+static std::mutex g_sm_cal_mu;
+
+__global__ void ds_warm_l2_table_kernel(
+    const uint32_t* __restrict__ table,
+    uint32_t n_elems,
+    uint32_t* __restrict__ sink) {
+    uint32_t acc = 0u;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_elems;
+         i += gridDim.x * blockDim.x) {
+        uint32_t v = 0u;
+        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(table + i));
+        acc ^= v;
+    }
+    if (acc == 0xFFFFFFFFu && threadIdx.x == 0 && blockIdx.x == 0) {
+        sink[0] = acc;
+    }
+}
+
+__global__ void ds_calibrate_sm_l2_kernel(
+    const uint32_t* __restrict__ table,
+    uint32_t* __restrict__ claimed,
+    uint32_t* __restrict__ lat_out,
+    uint32_t* __restrict__ sink_out,
+    int n_steps) {
+    if (threadIdx.x != 0) return;
+    uint32_t smid = 0u;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    if (smid >= 256u) return;
+    if (atomicCAS(&claimed[smid], 0u, 1u) != 0u) return;
+
+    uint32_t idx = (smid * 1031u) & (DS_SM_CAL_TABLE_LEN - 1u);
+#pragma unroll 1
+    for (int i = 0; i < DS_SM_CAL_WARM_STEPS; ++i) {
+        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(idx) : "l"(table + idx));
+    }
+    uint64_t t0 = 0ULL;
+    asm volatile("mov.u64 %0, %%clock64;" : "=l"(t0) :: "memory");
+#pragma unroll 1
+    for (int i = 0; i < n_steps; ++i) {
+        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(idx) : "l"(table + idx));
+    }
+    // Hardware data-dependent predicate prevents ptxas/scoreboard from hoisting clock64() before final load.
+    uint64_t t1 = 0ULL;
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.u32 p, %1, 0xffffffff;\n\t"
+        "@p mov.u64 %0, %%clock64;\n\t"
+        "}"
+        : "+l"(t1) : "r"(idx) : "memory");
+    sink_out[smid] = idx;
+    lat_out[smid] = static_cast<uint32_t>(t1 - t0);
+}
+
+__global__ void ds_probe_gc_l2_kernel(
+    const uint32_t* __restrict__ table,
+    uint32_t* __restrict__ lat_out,
+    uint32_t* __restrict__ sink_out,
+    int n_steps) {
+    if (threadIdx.x != 0) return;
+    const uint32_t bid = blockIdx.x;
+    uint32_t idx = (bid * 4099u + 17u) & (DS_SM_CAL_TABLE_LEN - 1u);
+#pragma unroll 1
+    for (int i = 0; i < DS_SM_CAL_WARM_STEPS; ++i) {
+        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(idx) : "l"(table + idx));
+    }
+    uint64_t t0 = 0ULL;
+    asm volatile("mov.u64 %0, %%clock64;" : "=l"(t0) :: "memory");
+#pragma unroll 1
+    for (int i = 0; i < n_steps; ++i) {
+        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(idx) : "l"(table + idx));
+    }
+    uint64_t t1 = 0ULL;
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.u32 p, %1, 0xffffffff;\n\t"
+        "@p mov.u64 %0, %%clock64;\n\t"
+        "}"
+        : "+l"(t1) : "r"(idx) : "memory");
+    sink_out[bid] = idx;
+    lat_out[bid] = static_cast<uint32_t>(t1 - t0);
+}
+
+static inline bool ds_gc_outer_comm_enabled() {
+    static bool enabled = []() {
+        const char* v = getenv("SAGE_GC_OUTER_COMM");
+        if (!v || !*v) return true;
+        return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+    }();
+    return enabled;
+}
+
+static cudaError_t ds_alloc_l2_chase_table(uint32_t** out_d_table) {
+    uint32_t* d_table = nullptr;
+    cudaError_t err = cudaMalloc(&d_table, static_cast<size_t>(DS_SM_CAL_TABLE_LEN) * sizeof(uint32_t));
+    if (err != cudaSuccess) return err;
+    std::vector<uint32_t> h_table(DS_SM_CAL_TABLE_LEN);
+    const uint32_t mask = DS_SM_CAL_TABLE_LEN - 1u;
+    for (uint32_t i = 0; i < DS_SM_CAL_TABLE_LEN; ++i) {
+        h_table[i] = (i + DS_SM_CAL_STRIDE) & mask;
+    }
+    err = cudaMemcpy(
+        d_table, h_table.data(),
+        static_cast<size_t>(DS_SM_CAL_TABLE_LEN) * sizeof(uint32_t),
+        cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        cudaFree(d_table);
+        return err;
+    }
+    *out_d_table = d_table;
+    return cudaSuccess;
+}
 
 // GPU-first-touch zeroing of hot ATS KV/RoPE ranges so GB300 ATS places hot pages
 // directly in 5 TB/s HBM3e (NUMA Node 1) while overflow [N..1M] stays demand-paged on Grace!
@@ -174,6 +313,160 @@ int ds_cuda_stream_create_priority_level(ds_stream_t* out_stream, int priority_l
     return static_cast<int>(err);
 }
 
+const int32_t* ds_cuda_get_sm_rank_by_smid(int dev_id) {
+    if (dev_id < 0 || dev_id >= DS_MAX_GPUS) return nullptr;
+    return g_sm_rank_by_smid[dev_id].load(std::memory_order_acquire);
+}
+
+int ds_cuda_get_sm_count(int dev_id) {
+    if (dev_id < 0 || dev_id >= DS_MAX_GPUS) return 0;
+    return g_sm_count_cached[dev_id].load(std::memory_order_acquire);
+}
+
+int ds_cuda_calibrate_sm_l2_order(
+    int dev_id,
+    int* out_sm_count,
+    uint32_t* out_min_cycles,
+    uint32_t* out_max_cycles) {
+    if (dev_id < 0 || dev_id >= DS_MAX_GPUS) {
+        return static_cast<int>(cudaErrorInvalidDevice);
+    }
+    std::lock_guard<std::mutex> lk(g_sm_cal_mu);
+    if (g_sm_cal_done[dev_id]) {
+        if (out_sm_count) *out_sm_count = g_sm_count_cached[dev_id].load(std::memory_order_relaxed);
+        if (out_min_cycles) *out_min_cycles = g_sm_min_cycles_cached[dev_id];
+        if (out_max_cycles) *out_max_cycles = g_sm_max_cycles_cached[dev_id];
+        return 0;
+    }
+
+    int prev_dev = -1;
+    (void)cudaGetDevice(&prev_dev);
+    cudaError_t err = cudaSetDevice(dev_id);
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    cudaDeviceProp prop{};
+    err = cudaGetDeviceProperties(&prop, dev_id);
+    if (err != cudaSuccess) {
+        if (prev_dev >= 0 && prev_dev != dev_id) (void)cudaSetDevice(prev_dev);
+        return static_cast<int>(err);
+    }
+    const int sm_count = prop.multiProcessorCount;
+
+    uint32_t* d_table = nullptr;
+    uint32_t* d_claimed = nullptr;
+    uint32_t* d_lat = nullptr;
+    uint32_t* d_sink = nullptr;
+    err = ds_alloc_l2_chase_table(&d_table);
+    if (err == cudaSuccess) err = cudaMalloc(&d_claimed, 256u * sizeof(uint32_t));
+    if (err == cudaSuccess) err = cudaMalloc(&d_lat, 256u * sizeof(uint32_t));
+    if (err == cudaSuccess) err = cudaMalloc(&d_sink, 256u * sizeof(uint32_t));
+    if (err != cudaSuccess) {
+        if (d_sink) cudaFree(d_sink);
+        if (d_lat) cudaFree(d_lat);
+        if (d_claimed) cudaFree(d_claimed);
+        if (d_table) cudaFree(d_table);
+        if (prev_dev >= 0 && prev_dev != dev_id) (void)cudaSetDevice(prev_dev);
+        return static_cast<int>(err);
+    }
+
+    cudaMemset(d_claimed, 0, 256u * sizeof(uint32_t));
+    cudaMemset(d_lat, 0, 256u * sizeof(uint32_t));
+    cudaMemset(d_sink, 0, 256u * sizeof(uint32_t));
+
+    // Warm L2 with 1 coalesced pass over the 4 MiB pointer-chase table.
+    ds_warm_l2_table_kernel<<<sm_count * 2, 256>>>(d_table, DS_SM_CAL_TABLE_LEN, d_sink);
+    err = cudaDeviceSynchronize();
+
+    uint32_t h_claimed[256] = {};
+    uint32_t h_lat[256] = {};
+    int active_cnt = 0;
+    for (int attempt = 0; attempt < 3 && err == cudaSuccess; ++attempt) {
+        const int blocks = sm_count * ((attempt == 0) ? 8 : 16);
+        ds_calibrate_sm_l2_kernel<<<blocks, 32>>>(
+            d_table, d_claimed, d_lat, d_sink, DS_SM_CAL_TIMED_STEPS);
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) break;
+        err = cudaMemcpy(h_claimed, d_claimed, 256u * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) break;
+        active_cnt = 0;
+        for (int s = 0; s < 256; ++s) {
+            if (h_claimed[s] != 0u) ++active_cnt;
+        }
+        if (active_cnt >= sm_count) break;
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(h_lat, d_lat, 256u * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    }
+
+    cudaFree(d_sink);
+    cudaFree(d_lat);
+    cudaFree(d_claimed);
+    cudaFree(d_table);
+
+    if (err != cudaSuccess) {
+        if (prev_dev >= 0 && prev_dev != dev_id) (void)cudaSetDevice(prev_dev);
+        return static_cast<int>(err);
+    }
+
+    struct SmLatEntry {
+        uint32_t lat;
+        int32_t smid;
+    };
+    std::vector<SmLatEntry> entries;
+    entries.reserve(256);
+    for (int s = 0; s < 256; ++s) {
+        if (h_claimed[s] != 0u) {
+            entries.push_back(SmLatEntry{h_lat[s], static_cast<int32_t>(s)});
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const SmLatEntry& a, const SmLatEntry& b) {
+        return (a.lat != b.lat) ? (a.lat < b.lat) : (a.smid < b.smid);
+    });
+
+    uint32_t min_cyc = entries.empty() ? 0u : entries.front().lat;
+    uint32_t max_cyc = entries.empty() ? 0u : entries.back().lat;
+
+    // Only publish LUT if every physical SM was measured (guarantees complete 0..sm_count-1 mapping).
+    if (static_cast<int>(entries.size()) == sm_count && sm_count > 0) {
+        int32_t h_rank[256];
+        for (int s = 0; s < 256; ++s) h_rank[s] = 0x7FFFFFFF;
+        for (int r = 0; r < sm_count; ++r) {
+            h_rank[entries[r].smid] = r;
+        }
+        int32_t* d_rank = nullptr;
+        err = cudaMalloc(&d_rank, 256u * sizeof(int32_t));
+        if (err == cudaSuccess) {
+            err = cudaMemcpy(d_rank, h_rank, 256u * sizeof(int32_t), cudaMemcpyHostToDevice);
+            if (err == cudaSuccess) {
+                // Pre-register MaxDynamicSharedMemorySize on all inner-spine kernels ONCE before capture!
+                ds_norm_rope_init_inner_spine_smem_attrs();
+                ds_p2p_init_inner_spine_smem_attrs();
+                ds_attention_init_inner_spine_smem_attrs();
+                ds_cublaslt_init_inner_spine_smem_attrs();
+                ds_quant_gemm_init_inner_spine_smem_attrs();
+                (void)cudaGetLastError();
+
+                g_sm_count_cached[dev_id].store(sm_count, std::memory_order_release);
+                g_sm_rank_by_smid[dev_id].store(d_rank, std::memory_order_release);
+            } else {
+                cudaFree(d_rank);
+            }
+        }
+    } else {
+        g_sm_count_cached[dev_id].store(sm_count, std::memory_order_release);
+    }
+
+    g_sm_min_cycles_cached[dev_id] = min_cyc;
+    g_sm_max_cycles_cached[dev_id] = max_cyc;
+    g_sm_cal_done[dev_id] = true;
+
+    if (out_sm_count) *out_sm_count = sm_count;
+    if (out_min_cycles) *out_min_cycles = min_cyc;
+    if (out_max_cycles) *out_max_cycles = max_cyc;
+    if (prev_dev >= 0 && prev_dev != dev_id) (void)cudaSetDevice(prev_dev);
+    return 0;
+}
+
 int ds_cuda_green_ctx_create_streams(
     int comm_sm_count,
     ds_stream_t* out_compute_stream,
@@ -200,50 +493,172 @@ int ds_cuda_green_ctx_create_streams(
         if (cuDeviceGet(&dev, dev_id) == CUDA_SUCCESS &&
             cuDeviceGetDevResource(dev, &sm_res, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS &&
             sm_res.sm.smCount >= static_cast<unsigned int>(comm_sm_count + 32)) {
-            CUdevResource comm_res{};
-            CUdevResource rem_res{};
-            unsigned int nb = 1;
-            if (cuDevSmResourceSplitByCount(
-                    &comm_res, &nb, &sm_res, &rem_res, 0,
-                    static_cast<unsigned int>(comm_sm_count)) == CUDA_SUCCESS &&
-                comm_res.sm.smCount >= 8 && rem_res.sm.smCount >= 32) {
-                CUdevResourceDesc desc_comm = nullptr;
-                CUdevResourceDesc desc_comp = nullptr;
-                CUdevResource wq_comm{};
-                wq_comm.type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
-                wq_comm.wqConfig.wqConcurrencyLimit = 2;
-                wq_comm.wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
-                CUdevResource arr_comm[2] = { comm_res, wq_comm };
-                CUdevResource wq_comp{};
-                wq_comp.type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
-                wq_comp.wqConfig.wqConcurrencyLimit = 4;
-                wq_comp.wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
-                CUdevResource arr_comp[2] = { rem_res, wq_comp };
+            CUdevResource wq_comm{};
+            wq_comm.type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
+            wq_comm.wqConfig.wqConcurrencyLimit = 2;
+            wq_comm.wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
+            CUdevResource wq_comp{};
+            wq_comp.type = CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG;
+            wq_comp.wqConfig.wqConcurrencyLimit = 4;
+            wq_comp.wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
 
-                CUresult rc1 = cuDevResourceGenerateDesc(&desc_comm, arr_comm, 2);
-                if (rc1 != CUDA_SUCCESS) rc1 = cuDevResourceGenerateDesc(&desc_comm, &comm_res, 1);
-                CUresult rc2 = cuDevResourceGenerateDesc(&desc_comp, arr_comp, 2);
-                if (rc2 != CUDA_SUCCESS) rc2 = cuDevResourceGenerateDesc(&desc_comp, &rem_res, 1);
+            // Wave 70B: Probe all comm_sm_count-SM partitions via 4 MiB L2 pointer-chase and
+            // assign the SLOWEST outer-corner partition to comm_sms (keeping inner-spine SMs for compute!).
+            if (ds_gc_outer_comm_enabled()) {
+                CUdevResource chunks[32] = {};
+                CUdevResource rem_res{};
+                unsigned int nb = 32;
+                if (cuDevSmResourceSplitByCount(
+                        chunks, &nb, &sm_res, &rem_res, 0,
+                        static_cast<unsigned int>(comm_sm_count)) == CUDA_SUCCESS &&
+                    nb >= 2) {
+                    uint32_t* d_table = nullptr;
+                    uint32_t* d_lat = nullptr;
+                    uint32_t* d_sink = nullptr;
+                    if (ds_alloc_l2_chase_table(&d_table) == CUDA_SUCCESS &&
+                        cudaMalloc(&d_lat, 16u * sizeof(uint32_t)) == CUDA_SUCCESS &&
+                        cudaMalloc(&d_sink, 16u * sizeof(uint32_t)) == CUDA_SUCCESS) {
+                        ds_warm_l2_table_kernel<<<64, 256>>>(d_table, DS_SM_CAL_TABLE_LEN, d_sink);
+                        (void)cudaDeviceSynchronize();
 
-                CUgreenCtx gc_comm = nullptr;
-                CUgreenCtx gc_comp = nullptr;
-                if (rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS &&
-                    cuGreenCtxCreate(&gc_comm, desc_comm, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS &&
-                    cuGreenCtxCreate(&gc_comp, desc_comp, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
-                    CUstream s_comp = nullptr;
-                    CUstream s_aux = nullptr;
-                    CUstream s_comm = nullptr;
-                    if (cuGreenCtxStreamCreate(&s_comp, gc_comp, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
-                        cuGreenCtxStreamCreate(&s_aux, gc_comp, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
-                        cuGreenCtxStreamCreate(&s_comm, gc_comm, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS) {
-                        g_gc_comp[dev_id] = gc_comp;
-                        g_gc_comm[dev_id] = gc_comm;
-                        *out_compute_stream = static_cast<ds_stream_t>(s_comp);
-                        *out_aux_stream = static_cast<ds_stream_t>(s_aux);
-                        *out_comm_stream = static_cast<ds_stream_t>(s_comm);
-                        comp_sms = static_cast<int>(rem_res.sm.smCount);
-                        comm_sms = static_cast<int>(comm_res.sm.smCount);
-                        ok = true;
+                        int slowest_idx = 0;
+                        uint64_t slowest_med2 = 0ULL;
+                        bool probe_ok = true;
+                        for (unsigned int i = 0; i < nb; ++i) {
+                            CUdevResourceDesc tmp_desc = nullptr;
+                            CUgreenCtx tmp_gc = nullptr;
+                            CUstream tmp_st = nullptr;
+                            if (cuDevResourceGenerateDesc(&tmp_desc, &chunks[i], 1) != CUDA_SUCCESS ||
+                                cuGreenCtxCreate(&tmp_gc, tmp_desc, dev, CU_GREEN_CTX_DEFAULT_STREAM) != CUDA_SUCCESS) {
+                                probe_ok = false;
+                                break;
+                            }
+                            if (cuGreenCtxStreamCreate(&tmp_st, tmp_gc, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) {
+                                (void)cuGreenCtxDestroy(tmp_gc);
+                                probe_ok = false;
+                                break;
+                            }
+                            ds_probe_gc_l2_kernel<<<16, 32, 0, reinterpret_cast<cudaStream_t>(tmp_st)>>>(
+                                d_table, d_lat, d_sink, DS_SM_CAL_TIMED_STEPS);
+                            CUresult sr = cuStreamSynchronize(tmp_st);
+                            uint32_t h_lat[16] = {};
+                            cudaError_t cpy = (sr == CUDA_SUCCESS)
+                                ? cudaMemcpy(h_lat, d_lat, 16u * sizeof(uint32_t), cudaMemcpyDeviceToHost)
+                                : cudaErrorUnknown;
+                            (void)cuStreamDestroy(tmp_st);
+                            (void)cuGreenCtxDestroy(tmp_gc);
+                            if (cpy != cudaSuccess) {
+                                probe_ok = false;
+                                break;
+                            }
+                            std::sort(h_lat, h_lat + 16);
+                            uint64_t med2 = static_cast<uint64_t>(h_lat[7]) + static_cast<uint64_t>(h_lat[8]);
+                            if (i == 0 || med2 > slowest_med2) {
+                                slowest_med2 = med2;
+                                slowest_idx = static_cast<int>(i);
+                            }
+                        }
+                        if (probe_ok) {
+                            CUdevResource comm_res = chunks[slowest_idx];
+                            CUdevResource arr_comm[2] = { comm_res, wq_comm };
+                            CUdevResource comp_arr[34] = {};
+                            unsigned int n_comp_sm = 0;
+                            int total_comp_sms = 0;
+                            for (unsigned int i = 0; i < nb; ++i) {
+                                if (static_cast<int>(i) == slowest_idx) continue;
+                                comp_arr[n_comp_sm++] = chunks[i];
+                                total_comp_sms += static_cast<int>(chunks[i].sm.smCount);
+                            }
+                            if (rem_res.sm.smCount > 0) {
+                                comp_arr[n_comp_sm++] = rem_res;
+                                total_comp_sms += static_cast<int>(rem_res.sm.smCount);
+                            }
+                            comp_arr[n_comp_sm] = wq_comp;
+
+                            CUdevResourceDesc desc_comm = nullptr;
+                            CUdevResourceDesc desc_comp = nullptr;
+                            CUresult rc1 = cuDevResourceGenerateDesc(&desc_comm, arr_comm, 2);
+                            if (rc1 != CUDA_SUCCESS) rc1 = cuDevResourceGenerateDesc(&desc_comm, &comm_res, 1);
+                            CUresult rc2 = cuDevResourceGenerateDesc(&desc_comp, comp_arr, n_comp_sm + 1);
+                            if (rc2 != CUDA_SUCCESS) rc2 = cuDevResourceGenerateDesc(&desc_comp, comp_arr, n_comp_sm);
+
+                            CUgreenCtx gc_comm = nullptr;
+                            CUgreenCtx gc_comp = nullptr;
+                            if (rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS &&
+                                cuGreenCtxCreate(&gc_comm, desc_comm, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
+                                if (cuGreenCtxCreate(&gc_comp, desc_comp, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
+                                    CUstream s_comp = nullptr;
+                                    CUstream s_aux = nullptr;
+                                    CUstream s_comm = nullptr;
+                                    if (cuGreenCtxStreamCreate(&s_comp, gc_comp, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                                        cuGreenCtxStreamCreate(&s_aux, gc_comp, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                                        cuGreenCtxStreamCreate(&s_comm, gc_comm, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS) {
+                                        g_gc_comp[dev_id] = gc_comp;
+                                        g_gc_comm[dev_id] = gc_comm;
+                                        *out_compute_stream = static_cast<ds_stream_t>(s_comp);
+                                        *out_aux_stream = static_cast<ds_stream_t>(s_aux);
+                                        *out_comm_stream = static_cast<ds_stream_t>(s_comm);
+                                        comp_sms = total_comp_sms;
+                                        comm_sms = static_cast<int>(comm_res.sm.smCount);
+                                        ok = true;
+                                    } else {
+                                        if (s_comp) (void)cuStreamDestroy(s_comp);
+                                        if (s_aux) (void)cuStreamDestroy(s_aux);
+                                        if (s_comm) (void)cuStreamDestroy(s_comm);
+                                        (void)cuGreenCtxDestroy(gc_comp);
+                                        (void)cuGreenCtxDestroy(gc_comm);
+                                    }
+                                } else {
+                                    (void)cuGreenCtxDestroy(gc_comm);
+                                }
+                            }
+                        }
+                    }
+                    if (d_sink) cudaFree(d_sink);
+                    if (d_lat) cudaFree(d_lat);
+                    if (d_table) cudaFree(d_table);
+                }
+            }
+
+            // Fallback (or SAGE_GC_OUTER_COMM=0): standard nb=1 split.
+            if (!ok) {
+                CUdevResource comm_res{};
+                CUdevResource rem_res{};
+                unsigned int nb = 1;
+                if (cuDevSmResourceSplitByCount(
+                        &comm_res, &nb, &sm_res, &rem_res, 0,
+                        static_cast<unsigned int>(comm_sm_count)) == CUDA_SUCCESS &&
+                    comm_res.sm.smCount >= 8 && rem_res.sm.smCount >= 32) {
+                    CUdevResourceDesc desc_comm = nullptr;
+                    CUdevResourceDesc desc_comp = nullptr;
+                    CUdevResource arr_comm[2] = { comm_res, wq_comm };
+                    CUdevResource arr_comp[2] = { rem_res, wq_comp };
+
+                    CUresult rc1 = cuDevResourceGenerateDesc(&desc_comm, arr_comm, 2);
+                    if (rc1 != CUDA_SUCCESS) rc1 = cuDevResourceGenerateDesc(&desc_comm, &comm_res, 1);
+                    CUresult rc2 = cuDevResourceGenerateDesc(&desc_comp, arr_comp, 2);
+                    if (rc2 != CUDA_SUCCESS) rc2 = cuDevResourceGenerateDesc(&desc_comp, &rem_res, 1);
+
+                    CUgreenCtx gc_comm = nullptr;
+                    CUgreenCtx gc_comp = nullptr;
+                    if (rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS &&
+                        cuGreenCtxCreate(&gc_comm, desc_comm, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS &&
+                        cuGreenCtxCreate(&gc_comp, desc_comp, dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
+                        CUstream s_comp = nullptr;
+                        CUstream s_aux = nullptr;
+                        CUstream s_comm = nullptr;
+                        if (cuGreenCtxStreamCreate(&s_comp, gc_comp, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                            cuGreenCtxStreamCreate(&s_aux, gc_comp, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                            cuGreenCtxStreamCreate(&s_comm, gc_comm, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS) {
+                            g_gc_comp[dev_id] = gc_comp;
+                            g_gc_comm[dev_id] = gc_comm;
+                            *out_compute_stream = static_cast<ds_stream_t>(s_comp);
+                            *out_aux_stream = static_cast<ds_stream_t>(s_aux);
+                            *out_comm_stream = static_cast<ds_stream_t>(s_comm);
+                            comp_sms = static_cast<int>(rem_res.sm.smCount);
+                            comm_sms = static_cast<int>(comm_res.sm.smCount);
+                            ok = true;
+                        }
                     }
                 }
             }
@@ -476,6 +891,7 @@ __global__ void embed_expand_hc_kernel(
     int dim,
     int hc_mult) {
     int tok = blockIdx.x;
+    ds_pdl_wait();
     uint32_t tid = token_ids[tok];
     const uint16_t* src = embed_weight + static_cast<size_t>(tid) * dim;
     uint16_t* dst_base = out_hc + static_cast<size_t>(tok) * hc_mult * dim;
@@ -500,6 +916,7 @@ __global__ void embed_expand_hc_kernel(
                 }
             }
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -512,6 +929,7 @@ __global__ void embed_expand_hc_kernel(
             }
         }
     }
+    ds_pdl_trigger();
 }
 
 __global__ void rmsnorm_bf16_kernel(
@@ -609,6 +1027,7 @@ __global__ void hc_mixes_dot_splitk_kernel(
     const uint4* x4 = reinterpret_cast<const uint4*>(x_hc + static_cast<size_t>(tok) * hc_dim);
     const float4* fn4 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(row) * hc_dim);
 
+    ds_pdl_wait();
     float acc = 0.0f;
     for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
         uint4 xv = __ldg(x4 + i);
@@ -643,6 +1062,7 @@ __global__ void hc_mixes_dot_splitk_kernel(
             partials[(static_cast<size_t>(tok) * mix_hc + row) * HC_K_SPLITS + split] = tot;
         }
     }
+    ds_pdl_trigger();
 }
 
 // Stage 2: Parallel rsqrt(mean(x_hc^2) + eps) + 16-Lane Warp-Shuffle Sinkhorn-20 (<0.2 us!)
@@ -664,6 +1084,7 @@ __global__ void hc_sinkhorn_finalize_kernel(
     const uint4* x4 = reinterpret_cast<const uint4*>(x_hc + static_cast<size_t>(tok) * hc_dim);
     int hc_dim8 = hc_dim >> 3;
 
+    ds_pdl_wait();
     float sq = 0.0f;
     for (int i = threadIdx.x; i < hc_dim8; i += blockDim.x) {
         uint4 xv = x4[i];
@@ -748,6 +1169,7 @@ __global__ void hc_sinkhorn_finalize_kernel(
             out_comb[static_cast<size_t>(tok) * 16 + lane] = val;
         }
     }
+    ds_pdl_trigger();
 }
 
 __device__ __forceinline__ void hc_cp_async_16(void* smem_ptr, const void* glob_ptr) {
@@ -812,12 +1234,14 @@ __global__ void __launch_bounds__(256, 3) hc_mixes_dot_sq_m16_kernel(
     int t_end = min(t_start + tiles_per_split, num_k_tiles);
 
     if (t_start >= t_end) {
+        ds_pdl_wait();
         int tot = tok_cnt * 25;
         for (int idx = tid; idx < tot; idx += 256) {
             int m = idx / 25;
             int r = idx - m * 25;
             partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = 0.0f;
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -853,6 +1277,7 @@ __global__ void __launch_bounds__(256, 3) hc_mixes_dot_sq_m16_kernel(
         }
     }
 
+    ds_pdl_wait();
     issue_x(t_start, 0);
 
     float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
@@ -949,6 +1374,7 @@ __global__ void __launch_bounds__(256, 3) hc_mixes_dot_sq_m16_kernel(
                   + (sm.s_red[6][m][r] + sm.s_red[7][m][r]);
         partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = sum;
     }
+    ds_pdl_trigger();
 }
 
 // SM120 Large-Batch M=64 Exact-FP32 (3-term lossless TF32) HC Mixes Dot + Sq:
@@ -981,12 +1407,14 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_kernel(
     int t_end = min(t_start + tiles_per_split, num_k_tiles);
 
     if (t_start >= t_end) {
+        ds_pdl_wait();
         int tot = tok_cnt * 25;
         for (int idx = tid; idx < tot; idx += 256) {
             int m = idx / 25;
             int r = idx - m * 25;
             partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = 0.0f;
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -1029,6 +1457,7 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_kernel(
         }
     }
 
+    ds_pdl_wait();
     issue_x(t_start, 0);
 
     float d0a_0 = 0.f, d0a_1 = 0.f, d0a_2 = 0.f, d0a_3 = 0.f;
@@ -1184,6 +1613,7 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_kernel(
                   + (sm.s_red[2][m][r] + sm.s_red[3][m][r]);
         partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = sum;
     }
+    ds_pdl_trigger();
 }
 
 // =============================================================================
@@ -1280,12 +1710,14 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_bf16_kernel(
     const int t_end = min(t_start + tiles_per_split, num_k_tiles);
 
     if (t_start >= t_end) {
+        ds_pdl_wait();
         int tot = tok_cnt * 25;
         for (int idx = tid; idx < tot; idx += 256) {
             int m = idx / 25;
             int r = idx - m * 25;
             partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = 0.0f;
         }
+        ds_pdl_trigger();
         return;
     }
 
@@ -1371,11 +1803,12 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_bf16_kernel(
         cvt_store(fn_r0 + 16, v2);
     };
 
-    // Prologue: overlap tile-0 x_hc cp.async with tile-0 hc_fn L2 load + BF16 split!
-    issue_x(t_start, 0);
+    // Prologue: hoist static hc_fn load + BF16 split BEFORE ds_pdl_wait(), then issue tile-0 x_hc cp.async!
     float4 fn_v0, fn_v1, fn_v2;
     load_fn_regs(t_start, fn_v0, fn_v1, fn_v2);
     store_fn_smem(fn_v0, fn_v1, fn_v2);
+    ds_pdl_wait();
+    issue_x(t_start, 0);
 
     float d0a_0 = 0.f, d0a_1 = 0.f, d0a_2 = 0.f, d0a_3 = 0.f;
     float d1a_0 = 0.f, d1a_1 = 0.f, d1a_2 = 0.f, d1a_3 = 0.f;
@@ -1545,6 +1978,7 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m64_bf16_kernel(
                   + (sm.s_red[2][m][r] + sm.s_red[3][m][r]);
         partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = sum;
     }
+    ds_pdl_trigger();
 }
 
 // Wave 65B / 69B env knob: SAGE_HC_M64_BF16
@@ -1900,7 +2334,14 @@ __global__ void __launch_bounds__(128, 8) hc_sinkhorn_finalize_fast_kernel(
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int tok = static_cast<int>(blockIdx.x) * 4 + warp;
-    if (tok >= n_tokens) return;
+    float sc0 = hc_scale[0];
+    float sc1 = hc_scale[1];
+    float sc2 = hc_scale[2];
+    ds_pdl_wait();
+    if (tok >= n_tokens) {
+        ds_pdl_trigger();
+        return;
+    }
 
     float v = 0.0f;
     if (lane < 25) {
@@ -1916,10 +2357,6 @@ __global__ void __launch_bounds__(128, 8) hc_sinkhorn_finalize_fast_kernel(
 
     float rsqrt_val = rsqrtf(v / static_cast<float>(hc_dim) + norm_eps);
     rsqrt_val = __shfl_sync(0xFFFFFFFFu, rsqrt_val, 24);
-
-    float sc0 = hc_scale[0];
-    float sc1 = hc_scale[1];
-    float sc2 = hc_scale[2];
 
     if (lane < 4) {
         float p = v * rsqrt_val * sc0 + hc_base[lane];
@@ -1965,6 +2402,7 @@ __global__ void __launch_bounds__(128, 8) hc_sinkhorn_finalize_fast_kernel(
     if (lane < 16) {
         out_comb[static_cast<size_t>(tok) * 16 + lane] = val;
     }
+    ds_pdl_trigger();
 }
 
 // Fused hc_pre + RMSNorm in 1 kernel!
@@ -2054,8 +2492,14 @@ __global__ void hc_pre_rmsnorm_5120_kernel(
     __half* __restrict__ out_f16,
     uint8_t* __restrict__ out_fp8,
     uint8_t* __restrict__ out_sf,
-    float eps) {
-    int tok = blockIdx.x;
+    float eps,
+    int n_tokens = 0,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    int tok = ds_inner_spine_wid(sm_rank, n_tokens);
+    if (tok < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     int tid = threadIdx.x; // 0..639 (640 * 8 = 5120)
     const uint4* x4 = reinterpret_cast<const uint4*>(x_hc + static_cast<size_t>(tok) * 4 * 5120);
     const float* pm = pre_mix + static_cast<size_t>(tok) * 4;
@@ -2125,6 +2569,21 @@ __global__ void hc_pre_rmsnorm_5120_kernel(
         emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, tid);
     }
     ds_pdl_trigger();
+}
+
+static void ds_norm_rope_init_inner_spine_smem_attrs() {
+    (void)cudaFuncSetAttribute(
+        hc_pre_rmsnorm_5120_kernel<false, false>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+    (void)cudaFuncSetAttribute(
+        hc_pre_rmsnorm_5120_kernel<true, false>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+    (void)cudaFuncSetAttribute(
+        hc_pre_rmsnorm_5120_kernel<false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
 }
 
 // Vectorized uint4 (128-bit, 8 BF16/load) 512-thread hc_pre + RMSNorm (generic fallback)
@@ -2437,6 +2896,7 @@ __global__ void __launch_bounds__(320, 2) hc_post_pre_rmsnorm_5120_prefill_320_m
     const float* pm = next_pre_mix + static_cast<size_t>(tok) * 4;
     uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * (4 * DIM));
 
+    ds_pdl_wait();
     float2 v1[4];
     float2 sq2 = make_float2(0.0f, 0.0f);
 #pragma unroll
@@ -2525,6 +2985,7 @@ __global__ void __launch_bounds__(320, 2) hc_post_pre_rmsnorm_5120_prefill_320_m
         on4[idx] = ob;
         emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, idx);
     }
+    ds_pdl_trigger();
 }
 
 // Fused 640-thread Cross-Operator / Cross-Layer Megakernel:
@@ -2735,6 +3196,7 @@ __global__ void engram_gate_kernel(
     const uint16_t* qw = q_weight + static_cast<size_t>(c) * dim;
     const uint16_t* kw = k_weight + static_cast<size_t>(c) * dim;
 
+    ds_pdl_wait();
     float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
     if ((dim & 7) == 0) {
         const int dim8 = dim >> 3;
@@ -2836,6 +3298,7 @@ __global__ void engram_gate_kernel(
             h_ptr[d] = f32_to_bf16(hv + g * vv);
         }
     }
+    ds_pdl_trigger();
 }
 
 // Coalesced 1-CTA-per-token 256-thread (8-warp) RoPE for rope_dim==64: loads pos & cos_sin once per
@@ -2856,11 +3319,13 @@ __global__ void __launch_bounds__(256, 4) rope_bf16_tok_r64_kernel(
     const float s = inverse ? -cs.y : cs.y;
     const int offset = head_dim - 64;
     uint16_t* tok_base = x + static_cast<size_t>(tok) * n_heads * head_dim + offset + lane * 2;
+    ds_pdl_wait();
     for (int head = warp; head < n_heads; head += 8) {
         __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(tok_base + static_cast<size_t>(head) * head_dim);
         float2 f = __bfloat1622float2(*p2);
         *p2 = __floats2bfloat162_rn(f.x * c - f.y * s, f.x * s + f.y * c);
     }
+    ds_pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256, 4) rope_bf16_tok_r128_kernel(
@@ -2879,11 +3344,13 @@ __global__ void __launch_bounds__(256, 4) rope_bf16_tok_r128_kernel(
     const float s = inverse ? -cs.y : cs.y;
     const int offset = head_dim - 128;
     uint16_t* tok_base = x + static_cast<size_t>(tok) * n_heads * head_dim + offset + pair * 2;
+    ds_pdl_wait();
     for (int head = sub; head < n_heads; head += 4) {
         __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(tok_base + static_cast<size_t>(head) * head_dim);
         float2 f = __bfloat1622float2(*p2);
         *p2 = __floats2bfloat162_rn(f.x * c - f.y * s, f.x * s + f.y * c);
     }
+    ds_pdl_trigger();
 }
 
 __global__ void rope_bf16_kernel(
@@ -3444,6 +3911,7 @@ __global__ void compressor_pool_norm_bf16_kernel(
     int dim2 = head_dim >> 1;
     int pos = pos_ids[tok];
     int seq_slot = seq_slots[tok];
+    ds_pdl_wait();
 
     float2 kv_val = (tid < dim2)
         ? reinterpret_cast<const float2*>(comp_kv_f32 + static_cast<size_t>(tok) * head_dim)[tid]
@@ -3467,6 +3935,7 @@ __global__ void compressor_pool_norm_bf16_kernel(
                     reinterpret_cast<float2*>(sc_state_f32 + state_off)[tid] = sc_val;
                 }
             }
+            ds_pdl_trigger();
             return; // Wait for 2nd token of pair!
         }
         if (tid < dim2) {
@@ -3516,6 +3985,7 @@ __global__ void compressor_pool_norm_bf16_kernel(
         reinterpret_cast<__nv_bfloat162*>(out_latent_bf16 + static_cast<size_t>(tok) * head_dim)[tid] =
             __floats2bfloat162_rn(kv_val.x * inv_rms * wf.x, kv_val.y * inv_rms * wf.y);
     }
+    ds_pdl_trigger();
 }
 
 // Wave 38: CP4 odd-end ratio==2 dangling-even compressor state pack/scatter (4096 B = 512 F32 kv + 512 F32 sc).
@@ -3711,14 +4181,21 @@ __global__ void indexer_append_k_and_rope_latent_fp4_kernel(
     int tok = blockIdx.x;
     int tid = threadIdx.x; // 0..255
     int pos = pos_ids[tok];
-    if (((pos + 1) % compress_ratio) != 0) return;
+    if (((pos + 1) % compress_ratio) != 0) {
+        ds_pdl_trigger();
+        return;
+    }
 
     int comp_slot = pos / compress_ratio;
-    if (comp_slot >= max_comp_len) return;
+    if (comp_slot >= max_comp_len) {
+        ds_pdl_trigger();
+        return;
+    }
     int group_pos = pos + 1 - compress_ratio;
     int seq_slot = seq_slots[tok];
     size_t phys_idx = ds_kv_phys_idx(page_table, seq_slot, max_pages, max_comp_len, comp_slot);
     const float* cs = cos_sin + static_cast<size_t>(group_pos) * rope_dim;
+    ds_pdl_wait();
 
     // 1. Index K: 128 dims = 64 pairs (threads 0..63, warps 0..1) -> MXFP4 per-32 (68 B/tok)
     int kdim2 = index_head_dim >> 1; // 64
@@ -3787,6 +4264,7 @@ __global__ void indexer_append_k_and_rope_latent_fp4_kernel(
             cdst[256 + (tid >> 3)] = sf;
         }
     }
+    ds_pdl_trigger();
 }
 
 // Wave 38: CP4 compact 16B-aligned packed FP4 KV row (288 B compress_kv + 68 B index_k + 12 B zero pad = 368 B).
@@ -4184,9 +4662,12 @@ __global__ void build_window_topk_idxs_kernel(
     int ring_cap) {
     int tok = blockIdx.x;
     int t = threadIdx.x;
-    if (t >= window_size) return;
-    int pos = pos_ids[tok];
-    topk_idxs[static_cast<size_t>(tok) * window_size + t] = (t <= pos) ? ((pos - t) % ring_cap) : -1;
+    ds_pdl_wait();
+    if (t < window_size) {
+        int pos = pos_ids[tok];
+        topk_idxs[static_cast<size_t>(tok) * window_size + t] = (t <= pos) ? ((pos - t) % ring_cap) : -1;
+    }
+    ds_pdl_trigger();
 }
 
 // Masks sliding-window top-k slots [0..window_size) whose source position (pos - t) < min_win_pos
@@ -4219,14 +4700,19 @@ __global__ void mask_window_topk_per_slot_before_pos_kernel(
     int tok = blockIdx.x;
     int slot = seq_slots[tok];
     int min_p = (slot >= 0) ? __ldg(slot_min_win_pos + slot) : 0;
-    if (min_p <= 0) return;
+    if (min_p <= 0) {
+        ds_pdl_trigger();
+        return;
+    }
     int pos = pos_ids[tok];
     int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
+    ds_pdl_wait();
     for (int t = threadIdx.x; t < window_size; t += blockDim.x) {
         if (pos - t < min_p) {
             out_row[t] = -1;
         }
     }
+    ds_pdl_trigger();
 }
 
 // Extract h.mean(dim=2) from [B, hc_mult, dim] into out_main_hidden[tok, target_slot, dim] for DSpark!
@@ -4240,31 +4726,34 @@ __global__ void extract_hc_mean_bf16_kernel(
     int tok = blockIdx.y;
     int dim8 = dim >> 3;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= dim8) return;
-    const uint4* x4 = reinterpret_cast<const uint4*>(x_hc + static_cast<size_t>(tok) * hc_mult * dim);
-    uint4 u0 = __ldg(x4 + idx);
-    uint4 u1 = __ldg(x4 + dim8 + idx);
-    uint4 u2 = __ldg(x4 + 2 * dim8 + idx);
-    uint4 u3 = __ldg(x4 + 3 * dim8 + idx);
-    const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
-    const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u2);
-    const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&u3);
-    uint4 ov;
-    __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+    ds_pdl_wait();
+    if (idx < dim8) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(x_hc + static_cast<size_t>(tok) * hc_mult * dim);
+        uint4 u0 = __ldg(x4 + idx);
+        uint4 u1 = __ldg(x4 + dim8 + idx);
+        uint4 u2 = __ldg(x4 + 2 * dim8 + idx);
+        uint4 u3 = __ldg(x4 + 3 * dim8 + idx);
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u2);
+        const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&u3);
+        uint4 ov;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float2 f0 = __bfloat1622float2(b0[j]);
-        float2 f1 = __bfloat1622float2(b1[j]);
-        float2 f2 = __bfloat1622float2(b2[j]);
-        float2 f3 = __bfloat1622float2(b3[j]);
-        ob[j] = __floats2bfloat162_rn(
-            (f0.x + f1.x + f2.x + f3.x) * 0.25f,
-            (f0.y + f1.y + f2.y + f3.y) * 0.25f);
+        for (int j = 0; j < 4; ++j) {
+            float2 f0 = __bfloat1622float2(b0[j]);
+            float2 f1 = __bfloat1622float2(b1[j]);
+            float2 f2 = __bfloat1622float2(b2[j]);
+            float2 f3 = __bfloat1622float2(b3[j]);
+            ob[j] = __floats2bfloat162_rn(
+                (f0.x + f1.x + f2.x + f3.x) * 0.25f,
+                (f0.y + f1.y + f2.y + f3.y) * 0.25f);
+        }
+        uint4* dst4 = reinterpret_cast<uint4*>(
+            out_main_hidden + (static_cast<size_t>(tok) * n_targets + target_slot) * dim);
+        dst4[idx] = ov;
     }
-    uint4* dst4 = reinterpret_cast<uint4*>(
-        out_main_hidden + (static_cast<size_t>(tok) * n_targets + target_slot) * dim);
-    dst4[idx] = ov;
+    ds_pdl_trigger();
 }
 
 // Build DSpark-5 bidirectional block attention indices for `n_streams` concurrent streams:
@@ -9879,9 +10368,9 @@ int ds_embed_expand_hc_bf16(
     int hc_mult,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    embed_expand_hc_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        token_ids, embed_weight, out_hc, dim, hc_mult);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        embed_expand_hc_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+        token_ids, embed_weight, out_hc, dim, hc_mult));
 }
 
 int ds_rmsnorm_strided_bf16(
@@ -9958,22 +10447,27 @@ int ds_hc_mixes_sinkhorn_bf16(
             k_splits = (max_k_tiles + tiles_per_split - 1) / tiles_per_split;
             dim3 dot_grid(k_splits, n_m_tiles);
             if (bf16_mode == 2) {
-                hc_mixes_dot_sq_m64_bf16_kernel<false><<<dot_grid, 256, 0, st>>>(
+                ds_launch_pdl(
+                    hc_mixes_dot_sq_m64_bf16_kernel<false>, dot_grid, 256, 0, st,
                     x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
             } else {
-                hc_mixes_dot_sq_m64_bf16_kernel<true><<<dot_grid, 256, 0, st>>>(
+                ds_launch_pdl(
+                    hc_mixes_dot_sq_m64_bf16_kernel<true>, dot_grid, 256, 0, st,
                     x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
             }
-            hc_sinkhorn_finalize_fast_kernel<false><<<(n_tokens + 3) / 4, 128, 0, st>>>(
+            ds_launch_pdl(
+                hc_sinkhorn_finalize_fast_kernel<false>, (n_tokens + 3) / 4, 128, 0, st,
                 partials, hc_scale, hc_base, out_pre, out_post, out_comb,
                 n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
             return static_cast<int>(cudaGetLastError());
         }
         int k_splits = min(HC_MAX_SPLITS, min(max_k_tiles, max(1, 188 / n_m_tiles)));
         dim3 dot_grid(k_splits, n_m_tiles);
-        hc_mixes_dot_sq_m64_kernel<<<dot_grid, 256, 0, st>>>(
+        ds_launch_pdl(
+            hc_mixes_dot_sq_m64_kernel, dot_grid, 256, 0, st,
             x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
-        hc_sinkhorn_finalize_fast_kernel<false><<<(n_tokens + 3) / 4, 128, 0, st>>>(
+        ds_launch_pdl(
+            hc_sinkhorn_finalize_fast_kernel<false>, (n_tokens + 3) / 4, 128, 0, st,
             partials, hc_scale, hc_base, out_pre, out_post, out_comb,
             n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
         return static_cast<int>(cudaGetLastError());
@@ -9981,18 +10475,22 @@ int ds_hc_mixes_sinkhorn_bf16(
     if (n_tokens >= 32 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 255) == 0) {
         int k_splits = (n_tokens <= 256) ? 8 : (n_tokens <= 512) ? 5 : 4;
         dim3 dot_grid(k_splits, (n_tokens + 15) / 16);
-        hc_mixes_dot_sq_m16_kernel<<<dot_grid, 256, 0, st>>>(
+        ds_launch_pdl(
+            hc_mixes_dot_sq_m16_kernel, dot_grid, 256, 0, st,
             x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
-        hc_sinkhorn_finalize_fast_kernel<false><<<(n_tokens + 3) / 4, 128, 0, st>>>(
+        ds_launch_pdl(
+            hc_sinkhorn_finalize_fast_kernel<false>, (n_tokens + 3) / 4, 128, 0, st,
             partials, hc_scale, hc_base, out_pre, out_post, out_comb,
             n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
         return static_cast<int>(cudaGetLastError());
     }
     int mix_hc = (2 + hc_mult) * hc_mult;
     dim3 dot_grid(mix_hc * HC_K_SPLITS, n_tokens);
-    hc_mixes_dot_splitk_kernel<<<dot_grid, 128, 0, st>>>(
+    ds_launch_pdl(
+        hc_mixes_dot_splitk_kernel, dot_grid, 128, 0, st,
         x_hc, hc_fn, partials, hc_dim, hc_mult);
-    hc_sinkhorn_finalize_kernel<<<n_tokens, 256, 0, st>>>(
+    ds_launch_pdl(
+        hc_sinkhorn_finalize_kernel, n_tokens, 256, 0, st,
         x_hc, partials, hc_scale, hc_base, out_pre, out_post, out_comb,
         hc_dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
     return static_cast<int>(cudaGetLastError());
@@ -10011,9 +10509,13 @@ int ds_hc_pre_rmsnorm_bf16(
     if (n_tokens <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (dim == 5120 && hc_mult == 4) {
+        int gx = n_tokens;
+        int smem_bytes = 0;
+        const int32_t* sm_rank = nullptr;
+        ds_inner_spine_launch_cfg(ds_cur_dev(), n_tokens, 64, 0, &gx, &smem_bytes, &sm_rank);
         return static_cast<int>(ds_launch_pdl(
-            hc_pre_rmsnorm_5120_kernel<false, false>, n_tokens, 640, 0, st,
-            x_hc, pre_mix, weight, out_norm, nullptr, nullptr, nullptr, eps));
+            hc_pre_rmsnorm_5120_kernel<false, false>, gx, 640, smem_bytes, st,
+            x_hc, pre_mix, weight, out_norm, nullptr, nullptr, nullptr, eps, n_tokens, sm_rank));
     } else {
         hc_pre_rmsnorm_bf16_kernel<false><<<n_tokens, 512, 0, st>>>(
             x_hc, pre_mix, weight, out_norm, nullptr, dim, hc_mult, eps);
@@ -10035,9 +10537,13 @@ int ds_hc_pre_rmsnorm_bf16_and_moe_f16(
     auto st = static_cast<cudaStream_t>(stream);
     __half* dst_f16 = ds_moe_get_a_f16_ptr();
     if (dim == 5120 && hc_mult == 4) {
+        int gx = n_tokens;
+        int smem_bytes = 0;
+        const int32_t* sm_rank = nullptr;
+        ds_inner_spine_launch_cfg(ds_cur_dev(), n_tokens, 64, 0, &gx, &smem_bytes, &sm_rank);
         return static_cast<int>(ds_launch_pdl(
-            hc_pre_rmsnorm_5120_kernel<true, false>, n_tokens, 640, 0, st,
-            x_hc, pre_mix, weight, out_norm, dst_f16, nullptr, nullptr, eps));
+            hc_pre_rmsnorm_5120_kernel<true, false>, gx, 640, smem_bytes, st,
+            x_hc, pre_mix, weight, out_norm, dst_f16, nullptr, nullptr, eps, n_tokens, sm_rank));
     } else {
         hc_pre_rmsnorm_bf16_kernel<true><<<n_tokens, 512, 0, st>>>(
             x_hc, pre_mix, weight, out_norm, dst_f16, dim, hc_mult, eps);
@@ -10060,9 +10566,13 @@ int ds_hc_pre_rmsnorm_mxfp8_bf16(
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
     ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
     if (dim == 5120 && hc_mult == 4) {
+        int gx = n_tokens;
+        int smem_bytes = 0;
+        const int32_t* sm_rank = nullptr;
+        ds_inner_spine_launch_cfg(ds_cur_dev(), n_tokens, 64, 0, &gx, &smem_bytes, &sm_rank);
         return static_cast<int>(ds_launch_pdl(
-            hc_pre_rmsnorm_5120_kernel<false, true>, n_tokens, 640, 0, st,
-            x_hc, pre_mix, weight, out_norm, nullptr, dst_fp8, dst_sf, eps));
+            hc_pre_rmsnorm_5120_kernel<false, true>, gx, 640, smem_bytes, st,
+            x_hc, pre_mix, weight, out_norm, nullptr, dst_fp8, dst_sf, eps, n_tokens, sm_rank));
     } else {
         hc_pre_rmsnorm_bf16_kernel<false><<<n_tokens, 512, 0, st>>>(
             x_hc, pre_mix, weight, out_norm, nullptr, dim, hc_mult, eps);
@@ -10239,9 +10749,10 @@ int ds_hc_post_pre_rmsnorm_5120_bf16(
             next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, 0, eps));
     } else if (add_mode == 0 && (out_extra == 2 || out_extra == 4)) {
         if (n_tokens >= 64 && sub_out != nullptr) {
-            hc_post_pre_rmsnorm_5120_prefill_320_mxfp8_kernel<<<n_tokens, 320, 0, st>>>(
+            return static_cast<int>(ds_launch_pdl(
+                hc_post_pre_rmsnorm_5120_prefill_320_mxfp8_kernel, n_tokens, 320, 0, st,
                 sub_out, residual, post_mix, comb_mix, out_hc,
-                next_pre_mix, norm_weight, out_norm, dst_fp8, dst_sf, eps);
+                next_pre_mix, norm_weight, out_norm, dst_fp8, dst_sf, eps));
         } else {
             return static_cast<int>(ds_launch_pdl(
                 hc_post_pre_rmsnorm_5120_kernel<false, false, false, true>, n_tokens, 640, 0, st,
@@ -10286,9 +10797,9 @@ int ds_engram_gate_bf16(
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
     dim3 grid(n_tokens, hc_mult);
-    engram_gate_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        x_hc, kv_proj, q_weight, k_weight, dim, hc_mult, eps);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        engram_gate_kernel, grid, 256, 0, static_cast<cudaStream_t>(stream),
+        x_hc, kv_proj, q_weight, k_weight, dim, hc_mult, eps));
 }
 
 int ds_rope_bf16(
@@ -10303,14 +10814,14 @@ int ds_rope_bf16(
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
     if (rope_dim == 64 && (head_dim & 1) == 0) {
-        rope_bf16_tok_r64_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, cos_sin, pos_ids, n_heads, head_dim, inverse);
-        return static_cast<int>(cudaGetLastError());
+        return static_cast<int>(ds_launch_pdl(
+            rope_bf16_tok_r64_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+            x, cos_sin, pos_ids, n_heads, head_dim, inverse));
     }
     if (rope_dim == 128 && (head_dim & 1) == 0) {
-        rope_bf16_tok_r128_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, cos_sin, pos_ids, n_heads, head_dim, inverse);
-        return static_cast<int>(cudaGetLastError());
+        return static_cast<int>(ds_launch_pdl(
+            rope_bf16_tok_r128_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+            x, cos_sin, pos_ids, n_heads, head_dim, inverse));
     }
     dim3 grid(n_tokens, n_heads);
     rope_bf16_kernel<<<grid, rope_dim / 2, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -10599,10 +11110,10 @@ int ds_compressor_pool_norm_bf16(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    compressor_pool_norm_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        compressor_pool_norm_bf16_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
         comp_kv_f32, comp_sc_f32, norm_w, kv_state_f32, sc_state_f32,
-        pos_ids, seq_slots, out_latent_bf16, n_tokens, head_dim, compress_ratio, eps);
-    return static_cast<int>(cudaGetLastError());
+        pos_ids, seq_slots, out_latent_bf16, n_tokens, head_dim, compress_ratio, eps));
 }
 
 int ds_indexer_append_k_and_rope_latent_bf16(
@@ -10648,11 +11159,11 @@ int ds_indexer_append_k_and_rope_latent_fp4(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    indexer_append_k_and_rope_latent_fp4_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        indexer_append_k_and_rope_latent_fp4_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
-        index_k_cache, compress_kv_cache, nullptr, 0, max_comp_len, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+        index_k_cache, compress_kv_cache, static_cast<const int32_t*>(nullptr), 0, max_comp_len, compress_ratio,
+        head_dim, index_head_dim, rope_dim, eps));
 }
 
 int ds_indexer_append_k_and_rope_latent_fp4_paged(
@@ -10675,11 +11186,11 @@ int ds_indexer_append_k_and_rope_latent_fp4_paged(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    indexer_append_k_and_rope_latent_fp4_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        indexer_append_k_and_rope_latent_fp4_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
         index_k_pool, compress_kv_pool, page_table, max_pages, max_comp_len, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+        head_dim, index_head_dim, rope_dim, eps));
 }
 
 int ds_indexer_append_k_and_rope_latent_fp4_pack_linear(
@@ -10825,9 +11336,9 @@ int ds_build_window_topk_idxs_ring(
     int ring_cap,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    build_window_topk_idxs_kernel<<<n_tokens, window_size, 0, static_cast<cudaStream_t>(stream)>>>(
-        pos_ids, topk_idxs, window_size, ring_cap);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        build_window_topk_idxs_kernel, n_tokens, window_size, 0, static_cast<cudaStream_t>(stream),
+        pos_ids, topk_idxs, window_size, ring_cap));
 }
 
 int ds_build_window_topk_idxs(
@@ -10864,9 +11375,9 @@ int ds_mask_window_topk_per_slot_before_pos(
     ds_stream_t stream) {
     if (n_tokens <= 0 || window_size <= 0 || slot_min_win_pos == nullptr) return 0;
     int threads = min(window_size, 256);
-    mask_window_topk_per_slot_before_pos_kernel<<<n_tokens, threads, 0, static_cast<cudaStream_t>(stream)>>>(
-        pos_ids, seq_slots, slot_min_win_pos, topk_idxs, row_stride, window_size);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        mask_window_topk_per_slot_before_pos_kernel, n_tokens, threads, 0, static_cast<cudaStream_t>(stream),
+        pos_ids, seq_slots, slot_min_win_pos, topk_idxs, row_stride, window_size));
 }
 
 int ds_indexer_score_topk_candidates_ring_strided_bf16(
@@ -11152,9 +11663,9 @@ int ds_extract_hc_mean_bf16(
     if (n_tokens <= 0) return 0;
     int dim8 = dim >> 3;
     dim3 grid((dim8 + 127) / 128, n_tokens);
-    extract_hc_mean_bf16_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        x_hc, out_main_hidden, target_slot, n_targets, dim, hc_mult);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        extract_hc_mean_bf16_kernel, grid, 128, 0, static_cast<cudaStream_t>(stream),
+        x_hc, out_main_hidden, target_slot, n_targets, dim, hc_mult));
 }
 
 int ds_build_dspark_topk_idxs(

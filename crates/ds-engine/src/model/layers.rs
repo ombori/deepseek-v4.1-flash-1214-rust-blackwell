@@ -4760,7 +4760,7 @@ impl Gb300ModelRunner {
 
         // 3. PCIe Collective #1 — Attn AR + HC-Post + FFN Norm (+ MXFP8 Aux Prequant when shared_w13 uses MXFP8)!
         let narrow_sw13 = layer.shared_w13_tp.as_ref().unwrap_or(&layer.shared_w13);
-        let narrow_out_extra = if b >= 2 && narrow_sw13.nvfp4_for_m(b).is_none() {
+        let narrow_out_extra = if narrow_sw13.nvfp4_for_m(b).is_none() {
             4
         } else {
             0

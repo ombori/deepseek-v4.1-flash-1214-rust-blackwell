@@ -2225,10 +2225,10 @@ fn wave58a_dp_split_attn_ag_counts_edge_cases_and_strip_bound() {
 
 #[test]
 fn l2_persist_env_parsing() {
-    assert_eq!(parse_l2_persist_mib(None), 64, "default persisting L2 MiB");
+    assert_eq!(parse_l2_persist_mib(None), 0, "default persisting L2 MiB (opt-in)");
     assert_eq!(
         parse_l2_persist_mib(Some("")),
-        64,
+        0,
         "empty value falls back to default"
     );
     assert_eq!(
@@ -2243,7 +2243,7 @@ fn l2_persist_env_parsing() {
     );
     assert_eq!(
         parse_l2_persist_mib(Some("invalid")),
-        64,
+        0,
         "invalid value falls back to default"
     );
 

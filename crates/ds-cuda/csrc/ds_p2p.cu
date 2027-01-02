@@ -2076,24 +2076,58 @@ p2p_allreduce_hc_post_norm_5120_kernel(
     uint8_t* __restrict__ out_fp8,
     uint8_t* __restrict__ out_sf,
     float eps,
-    DsP2pKernelArgs args) {
+    DsP2pKernelArgs args,
+    int n_tokens = 0,
+    const int32_t* __restrict__ sm_rank = nullptr) {
     constexpr int DIM = 5120;
     constexpr int DIM8 = 640;
     constexpr int CTA_WARPS = DIM8 >> 5; // 20 warps
-    const int tok = static_cast<int>(blockIdx.x);
+    const int tok = ds_inner_spine_wid(sm_rank, n_tokens);
+    if (tok < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int col8 = tid;
-    const int n_blks = static_cast<int>(gridDim.x);
+    const int n_blks = (n_tokens > 0) ? n_tokens : static_cast<int>(gridDim.x);
     const int rank = args.rank;
     const int n_gpus = args.n_gpus;
-
-    ds_pdl_wait();
 
     __shared__ uint32_t s_epoch;
     __shared__ uint32_t s_bar_gen;
     __shared__ uint8_t s_own[16];
     __shared__ float s_warp[CTA_WARPS];
     __shared__ uint4 s_q8_pkt[(P2P_MODE == 3 || P2P_MODE == 4) ? 344 : 1];
+
+    // Wave 70B: Hoist static norm_weight, prior-layer residual, and P2P epoch loads + address
+    // calculations BEFORE ds_pdl_wait() so GDDR7/L2 latency hides behind predecessor tail wave!
+    const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * 4 * DIM);
+    const float* post = post_mix + static_cast<size_t>(tok) * 4;
+    const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
+    uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * 4 * DIM);
+    uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (DO_NORM) {
+        wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + col8);
+    }
+    const uint4 r0 = __ldg(rt4 + col8);
+    const uint4 r1 = __ldg(rt4 + DIM8 + col8);
+    const uint4 r2 = __ldg(rt4 + 2 * DIM8 + col8);
+    const uint4 r3 = __ldg(rt4 + 3 * DIM8 + col8);
+
+    if constexpr (P2P_MODE == 1 || P2P_MODE == 2 || P2P_MODE == 3 || P2P_MODE == 4) {
+        if (tid == 0) {
+            if constexpr (P2P_MODE == 4) {
+                s_epoch = ld_acquire_gpu_u32(&args.my_ctrl[P2P_LOCAL_CTRL_PKT_EPOCH_OFF + tok]) + 1u;
+            } else {
+                s_epoch = ld_acquire_gpu_u32(&args.my_ctrl[0]) + 1u;
+                if constexpr (P2P_MODE == 2) {
+                    s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[3]);
+                }
+            }
+        }
+    }
+
+    ds_pdl_wait();
 
     if constexpr (SRC_MODE == 2) {
         if (tid < topk && tid < 16) {
@@ -2107,18 +2141,6 @@ p2p_allreduce_hc_post_norm_5120_kernel(
                 own = (ep.w2 != nullptr && ds_replica_owns_tok(ep.is_hbm, tok));
             }
             s_own[tid] = own ? 1u : 0u;
-        }
-    }
-    if constexpr (P2P_MODE == 1 || P2P_MODE == 2 || P2P_MODE == 3 || P2P_MODE == 4) {
-        if (tid == 0) {
-            if constexpr (P2P_MODE == 4) {
-                s_epoch = ld_acquire_gpu_u32(&args.my_ctrl[P2P_LOCAL_CTRL_PKT_EPOCH_OFF + tok]) + 1u;
-            } else {
-                s_epoch = ld_acquire_gpu_u32(&args.my_ctrl[0]) + 1u;
-                if constexpr (P2P_MODE == 2) {
-                    s_bar_gen = ld_acquire_gpu_u32(&args.my_ctrl[3]);
-                }
-            }
         }
     }
     if constexpr (SRC_MODE == 2 || P2P_MODE == 1 || P2P_MODE == 2 || P2P_MODE == 3 || P2P_MODE == 4) {
@@ -2231,7 +2253,7 @@ p2p_allreduce_hc_post_norm_5120_kernel(
                     }
                 }
             }
-            if (blockIdx.x == 0) {
+            if (tok == 0) {
                 if (tid < n_gpus && tid != rank) {
                     const uint32_t* my_flag = &args.peer_flags[rank][tid];
                     while (ld_acquire_sys_u32(my_flag) < epoch) {}
@@ -2418,7 +2440,7 @@ p2p_allreduce_hc_post_norm_5120_kernel(
                     }
                 }
             }
-            if (blockIdx.x == 0) {
+            if (tok == 0) {
                 if (tid < n_gpus && tid != rank) {
                     const uint32_t* my_flag = &args.peer_flags[rank][tid];
                     while (ld_acquire_sys_u32(my_flag) < epoch) {}
@@ -2473,15 +2495,7 @@ p2p_allreduce_hc_post_norm_5120_kernel(
 
     // 3. Fused HC-Post (+ optional HC-Pre + RMSNorm + swizzled MXFP8 quant),
     //    bit-exact with hc_post_pre_rmsnorm_5120_kernel in ds_norm_rope.cu!
-    const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * 4 * DIM);
-    const float* post = post_mix + static_cast<size_t>(tok) * 4;
-    const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
-    uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * 4 * DIM);
-
-    const uint4 r0 = __ldg(rt4 + col8);
-    const uint4 r1 = __ldg(rt4 + DIM8 + col8);
-    const uint4 r2 = __ldg(rt4 + 2 * DIM8 + col8);
-    const uint4 r3 = __ldg(rt4 + 3 * DIM8 + col8);
+    //    (`rt4`, `post`, `comb`, `dst4`, `r0..r3`, and `wv` were hoisted before `ds_pdl_wait()`!)
     const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
     const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
     const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
@@ -2531,7 +2545,6 @@ p2p_allreduce_hc_post_norm_5120_kernel(
     }
 
     if constexpr (DO_NORM) {
-        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + col8);
         float2 sq2 = make_float2(0.0f, 0.0f);
 #pragma unroll
         for (int j = 0; j < 4; ++j) sq2 = p2p_ar_hc_fma_f32x2(vals[j], vals[j], sq2);
@@ -2593,34 +2606,65 @@ static inline cudaError_t p2p_launch_ar_hc_post_norm_5120_extra(
     uint8_t* out_sf,
     float eps,
     DsP2pKernelArgs args) {
-    const int grid_x = n_tokens;
+    int grid_x = n_tokens;
+    int smem_bytes = 0;
+    const int32_t* sm_rank = nullptr;
+    ds_inner_spine_launch_cfg(ds_cur_dev(), n_tokens, 64, 0, &grid_x, &smem_bytes, &sm_rank);
     const int block_x = 640;
     if (out_extra == -1) {
         return ds_launch_pdl(
             p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, false, false>,
-            grid_x, block_x, 0, st,
+            grid_x, block_x, smem_bytes, st,
             src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
             residual, post_mix, comb_mix, out_hc,
             next_pre_mix, norm_weight, out_norm,
-            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr), eps, args);
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr), eps, args,
+            n_tokens, sm_rank);
     } else if (out_extra == 0) {
         return ds_launch_pdl(
             p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, true, false>,
-            grid_x, block_x, 0, st,
+            grid_x, block_x, smem_bytes, st,
             src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
             residual, post_mix, comb_mix, out_hc,
             next_pre_mix, norm_weight, out_norm,
-            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr), eps, args);
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr), eps, args,
+            n_tokens, sm_rank);
     } else if (out_extra == 2 || out_extra == 4) {
         return ds_launch_pdl(
             p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, true, true>,
-            grid_x, block_x, 0, st,
+            grid_x, block_x, smem_bytes, st,
             src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
             residual, post_mix, comb_mix, out_hc,
             next_pre_mix, norm_weight, out_norm,
-            out_fp8, out_sf, eps, args);
+            out_fp8, out_sf, eps, args,
+            n_tokens, sm_rank);
     }
     return cudaErrorInvalidValue;
+}
+
+template <int SRC_MODE, int P2P_MODE>
+static inline void ds_p2p_reg_ar_hc_smem() {
+    (void)cudaFuncSetAttribute(
+        p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, false, false>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+    (void)cudaFuncSetAttribute(
+        p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, true, false>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+    (void)cudaFuncSetAttribute(
+        p2p_allreduce_hc_post_norm_5120_kernel<SRC_MODE, P2P_MODE, true, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+}
+
+template <int SRC_MODE>
+static inline void ds_p2p_reg_ar_hc_src() {
+    ds_p2p_reg_ar_hc_smem<SRC_MODE, 0>();
+    ds_p2p_reg_ar_hc_smem<SRC_MODE, 1>();
+    ds_p2p_reg_ar_hc_smem<SRC_MODE, 2>();
+    ds_p2p_reg_ar_hc_smem<SRC_MODE, 3>();
+    ds_p2p_reg_ar_hc_smem<SRC_MODE, 4>();
 }
 
 extern "C" {
@@ -3741,6 +3785,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_sample_f32_kernel(
     const uint32_t epoch = s_epoch;
     const uint32_t slot = epoch & 1u;
 
+    ds_pdl_wait();
     const float inv_t = (inv_temps != nullptr) ? inv_temps[row] : 0.0f;
     const uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[row] : 0ULL;
     const float* row_ptr = local_logits + static_cast<size_t>(row) * local_vocab;
@@ -3845,6 +3890,7 @@ __global__ void __launch_bounds__(256, 4) p2p_sharded_sample_f32_kernel(
             if (out_ids != nullptr) out_ids[r] = bi;
         }
     }
+    ds_pdl_trigger();
 }
 
 // Arbitrary-N Sharded DSpark-5 Markov + Greedy Argmax (2-stage multi-CTA across all SMs!).
@@ -3880,6 +3926,7 @@ __global__ void __launch_bounds__(256, 4) p2p_dspark_markov_stage1_f32_kernel(
     __shared__ float s_vals[8][8];
     __shared__ uint32_t s_idxs[8][8];
 
+    ds_pdl_wait();
     for (int s_base = 0; s_base < n_streams; s_base += 8) {
         const int g_cnt = min(8, n_streams - s_base);
         if (tid < g_cnt) {
@@ -3983,6 +4030,7 @@ __global__ void __launch_bounds__(256, 4) p2p_dspark_markov_stage1_f32_kernel(
         }
         __syncthreads();
     }
+    ds_pdl_trigger();
 }
 
 // Stage 2 (`<<<n_streams, 128>>>`): reduces 128 Stage-1 tile winners per stream, exchanges 8 bytes/stream
@@ -4009,6 +4057,7 @@ __global__ void __launch_bounds__(128, 8) p2p_dspark_markov_stage2_p2p_kernel(
         s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
     }
 
+    ds_pdl_wait();
     uint64_t pk = part_in[static_cast<size_t>(row) * P2P_MARKOV_TILES + tid];
     float best_v = __uint_as_float(static_cast<uint32_t>(pk >> 32));
     uint32_t best_i = static_cast<uint32_t>(pk & 0xFFFFFFFFu);
@@ -4081,6 +4130,7 @@ __global__ void __launch_bounds__(128, 8) p2p_dspark_markov_stage2_p2p_kernel(
             if (out_toks != nullptr) out_toks[static_cast<size_t>(r) * tok_stride] = bi;
         }
     }
+    ds_pdl_trigger();
 }
 
 // Per-rank slice descriptor (in floats) for 1-shot small FP32 P2P All-Gather (e.g. confidence scores).
@@ -4882,9 +4932,9 @@ int ds_p2p_sharded_sample_f32(
         return ds_argmax_f32(local_logits, out_ids, m, local_vocab, stream);
     }
     DsP2pKernelArgs args = make_p2p_args(rank);
-    p2p_sharded_sample_f32_kernel<<<m, 256, 0, st>>>(
-        local_logits, inv_temps, rng_seeds, out_ids, m, vocab_off, local_vocab, args);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        p2p_sharded_sample_f32_kernel, m, 256, 0, st,
+        local_logits, inv_temps, rng_seeds, out_ids, m, vocab_off, local_vocab, args));
 }
 
 int ds_p2p_dspark_markov_sharded_argmax_ex_f32(
@@ -4916,13 +4966,15 @@ int ds_p2p_dspark_markov_sharded_argmax_ex_f32(
     }
     uint64_t* part_buf = g_p2p.markov_part_buf[rank];
     DsP2pKernelArgs args = make_p2p_args(rank);
-    p2p_dspark_markov_stage1_f32_kernel<<<P2P_MARKOV_TILES, 256, 0, st>>>(
+    cudaError_t e1 = ds_launch_pdl(
+        p2p_dspark_markov_stage1_f32_kernel, P2P_MARKOV_TILES, 256, 0, st,
         local_logits, m_embed, m_head, prev_toks, part_buf,
         n_streams, row_stride, tok_stride, vocab_off, local_vocab, full_vocab, m_rank,
         markov_sharded);
-    p2p_dspark_markov_stage2_p2p_kernel<<<n_streams, P2P_MARKOV_TILES, 0, st>>>(
-        part_buf, out_toks, n_streams, tok_stride, args);
-    return static_cast<int>(cudaGetLastError());
+    if (e1 != cudaSuccess) return static_cast<int>(e1);
+    return static_cast<int>(ds_launch_pdl(
+        p2p_dspark_markov_stage2_p2p_kernel, n_streams, P2P_MARKOV_TILES, 0, st,
+        part_buf, out_toks, n_streams, tok_stride, args));
 }
 
 int ds_p2p_dspark_markov_sharded_argmax_f32(
@@ -10581,9 +10633,13 @@ __global__ void p2p_prog_lm_head_mxfp8_prep_quant_kernel(
     uint32_t* __restrict__ ws_cand_count,
     int m,
     int hidden,
-    int pad_k) {
-    int rm = static_cast<int>(blockIdx.x);
-    if (rm >= m) return;
+    int pad_k,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    int rm = ds_inner_spine_wid(sm_rank, m);
+    if (rm < 0 || rm >= m) {
+        ds_pdl_trigger();
+        return;
+    }
 
     int warp = static_cast<int>(threadIdx.x) >> 5;
     int lane = static_cast<int>(threadIdx.x) & 31;
@@ -10593,6 +10649,7 @@ __global__ void p2p_prog_lm_head_mxfp8_prep_quant_kernel(
     const uint16_t* src_row = x_bf16 + static_cast<size_t>(rm) * hidden;
     uint8_t* dst_row = act_fp8 + static_cast<size_t>(rm) * hidden;
 
+    ds_pdl_wait();
     float sum_x_sq = 0.0f;
     float sum_err_sq = 0.0f;
     for (int kb = warp; kb < k_blks; kb += n_warps) {
@@ -10649,6 +10706,7 @@ __global__ void p2p_prog_lm_head_mxfp8_prep_quant_kernel(
         ws_floor_key[rm] = 0u;
         ws_cand_count[rm] = 0u;
     }
+    ds_pdl_trigger();
 }
 
 __global__ void p2p_prog_lm_head_local_floor_kernel(
@@ -10665,6 +10723,7 @@ __global__ void p2p_prog_lm_head_local_floor_kernel(
     bool active = (v < local_vocab);
     int warp = static_cast<int>(threadIdx.x) >> 5;
     int lane = static_cast<int>(threadIdx.x) & 31;
+    int n_warps = static_cast<int>(blockDim.x) >> 5;
 
     float2 meta = active ? __ldg(w_row_meta + v) : make_float2(0.0f, 0.0f);
     uint32_t global_v = static_cast<uint32_t>(vocab_off + v);
@@ -10672,6 +10731,7 @@ __global__ void p2p_prog_lm_head_local_floor_kernel(
     __shared__ float s_lb[8];
     __shared__ uint32_t s_fin[8];
 
+    ds_pdl_wait();
     const int rm_start = static_cast<int>(blockIdx.y) * 16;
     const int rm_end = min(m, rm_start + 16);
     for (int rm = rm_start; rm < rm_end; ++rm) {
@@ -10702,7 +10762,7 @@ __global__ void p2p_prog_lm_head_local_floor_kernel(
         if (threadIdx.x == 0) {
             bool any_f = false;
             float best_lb = -3.402823466e38f;
-            for (int w = 0; w < 8; ++w) {
+            for (int w = 0; w < n_warps; ++w) {
                 if (s_fin[w]) {
                     if (!any_f || s_lb[w] > best_lb) {
                         best_lb = s_lb[w];
@@ -10716,13 +10776,19 @@ __global__ void p2p_prog_lm_head_local_floor_kernel(
         }
         __syncthreads();
     }
+    ds_pdl_trigger();
 }
 
 // 1-CTA 1-hop PCIe BAR1 P2P allreduce-max of `ws_floor_key[0..m]` (4 B/row via peer_argmax!).
 __global__ void __launch_bounds__(256, 4) p2p_prog_lm_head_allreduce_floor_kernel(
     uint32_t* __restrict__ ws_floor_key,
     int m,
-    DsP2pKernelArgs args) {
+    DsP2pKernelArgs args,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    if (ds_inner_spine_wid(sm_rank, 1) < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int rank = args.rank;
     const int n_gpus = args.n_gpus;
@@ -10735,6 +10801,7 @@ __global__ void __launch_bounds__(256, 4) p2p_prog_lm_head_allreduce_floor_kerne
     const uint32_t epoch = s_epoch;
     const uint32_t slot = epoch & 1u;
 
+    ds_pdl_wait();
     for (int r = tid; r < m; r += 256) {
         uint64_t fk = static_cast<uint64_t>(ws_floor_key[r]);
         args.peer_argmax[rank][slot][rank * P2P_MAX_ARGMAX_M + r] = fk;
@@ -10768,6 +10835,7 @@ __global__ void __launch_bounds__(256, 4) p2p_prog_lm_head_allreduce_floor_kerne
         }
         ws_floor_key[r] = best_fk;
     }
+    ds_pdl_trigger();
 }
 
 __global__ void p2p_prog_lm_head_filter_kernel(
@@ -10784,34 +10852,38 @@ __global__ void p2p_prog_lm_head_filter_kernel(
     int local_vocab,
     int max_cands) {
     int v = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (v >= local_vocab) return;
+    bool active = (v < local_vocab);
 
-    float2 meta = __ldg(w_row_meta + v);
+    float2 meta = active ? __ldg(w_row_meta + v) : make_float2(0.0f, 0.0f);
     uint32_t global_v = static_cast<uint32_t>(vocab_off + v);
 
-    const int rm_start = static_cast<int>(blockIdx.y) * 16;
-    const int rm_end = min(m, rm_start + 16);
-    for (int rm = rm_start; rm < rm_end; ++rm) {
-        float2 xm = ws_x_meta[rm];
-        float inv_t = (inv_temps != nullptr) ? inv_temps[rm] : 0.0f;
-        uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[rm] : 0ULL;
-        uint32_t fkey = ws_floor_key[rm];
-        float floor_val = p2p_prog_ordered_u32_to_float(fkey);
-        uint16_t cb = ws_coarse_bf16[static_cast<size_t>(rm) * local_vocab + v];
-        bool fin = false;
-        float lb_unused = 0.0f;
-        float ub = 0.0f;
-        p2p_prog_mxfp8_score_bounds(
-            cb, xm.x, xm.y, meta.x, meta.y,
-            inv_t, seed, global_v,
-            &fin, &lb_unused, &ub);
-        if (!fin || fkey == 0u || !p2p_prog_is_finite_f32(floor_val) || !(ub < floor_val)) {
-            uint32_t slot = atomicAdd(&ws_cand_count[rm], 1u);
-            if (slot < static_cast<uint32_t>(max_cands)) {
-                ws_cand_ids[static_cast<size_t>(rm) * max_cands + slot] = static_cast<uint32_t>(v);
+    ds_pdl_wait();
+    if (active) {
+        const int rm_start = static_cast<int>(blockIdx.y) * 16;
+        const int rm_end = min(m, rm_start + 16);
+        for (int rm = rm_start; rm < rm_end; ++rm) {
+            float2 xm = ws_x_meta[rm];
+            float inv_t = (inv_temps != nullptr) ? inv_temps[rm] : 0.0f;
+            uint64_t seed = (rng_seeds != nullptr) ? rng_seeds[rm] : 0ULL;
+            uint32_t fkey = ws_floor_key[rm];
+            float floor_val = p2p_prog_ordered_u32_to_float(fkey);
+            uint16_t cb = ws_coarse_bf16[static_cast<size_t>(rm) * local_vocab + v];
+            bool fin = false;
+            float lb_unused = 0.0f;
+            float ub = 0.0f;
+            p2p_prog_mxfp8_score_bounds(
+                cb, xm.x, xm.y, meta.x, meta.y,
+                inv_t, seed, global_v,
+                &fin, &lb_unused, &ub);
+            if (!fin || fkey == 0u || !p2p_prog_is_finite_f32(floor_val) || !(ub < floor_val)) {
+                uint32_t slot = atomicAdd(&ws_cand_count[rm], 1u);
+                if (slot < static_cast<uint32_t>(max_cands)) {
+                    ws_cand_ids[static_cast<size_t>(rm) * max_cands + slot] = static_cast<uint32_t>(v);
+                }
             }
         }
     }
+    ds_pdl_trigger();
 }
 
 // Sharded exact BF16 refine + 1-hop BAR1 P2P winner reduce:
@@ -10831,9 +10903,13 @@ __global__ void __launch_bounds__(256, 4) p2p_prog_lm_head_refine_p2p_kernel(
     int local_vocab,
     int hidden,
     int max_cands,
-    DsP2pKernelArgs args) {
-    const int rm = static_cast<int>(blockIdx.x);
-    if (rm >= m) return;
+    DsP2pKernelArgs args,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    const int rm = ds_inner_spine_wid(sm_rank, m);
+    if (rm < 0 || rm >= m) {
+        ds_pdl_trigger();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -10845,6 +10921,7 @@ __global__ void __launch_bounds__(256, 4) p2p_prog_lm_head_refine_p2p_kernel(
     __shared__ uint32_t s_idxs[8];
     __shared__ int s_is_last;
 
+    ds_pdl_wait();
     if (tid == 0) {
         s_epoch = (n_gpus > 1) ? (ld_acquire_gpu_u32(&args.my_ctrl[12]) + 1u) : 0u;
     }
@@ -10975,6 +11052,25 @@ __global__ void __launch_bounds__(256, 4) p2p_prog_lm_head_refine_p2p_kernel(
             if (out_ids != nullptr) out_ids[r] = bi;
         }
     }
+    ds_pdl_trigger();
+}
+
+void ds_p2p_init_inner_spine_smem_attrs(void) {
+    ds_p2p_reg_ar_hc_src<0>();
+    ds_p2p_reg_ar_hc_src<1>();
+    ds_p2p_reg_ar_hc_src<2>();
+    (void)cudaFuncSetAttribute(
+        p2p_prog_lm_head_mxfp8_prep_quant_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+    (void)cudaFuncSetAttribute(
+        p2p_prog_lm_head_allreduce_floor_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
+    (void)cudaFuncSetAttribute(
+        p2p_prog_lm_head_refine_p2p_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
 }
 
 int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
@@ -11007,9 +11103,11 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
         return static_cast<int>(cudaErrorInvalidValue);
     }
     auto st = static_cast<cudaStream_t>(stream);
+    const int dev_id = ds_cur_dev();
     const int k_blks = hidden >> 5;
     const int pad_k = ((k_blks + 3) / 4) * 4;
-    const int fx = (local_vocab + 255) / 256;
+    // Wave 70C-1: 128-thread CTAs double grid saturation (253 CTAs vs 127 CTAs on 188-SM GB202).
+    const int fx = (local_vocab + 127) / 128;
     const dim3 fgrid(fx, (m + 15) / 16);
 
     uint8_t* act_fp8 = nullptr;
@@ -11017,23 +11115,26 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
     ds_cublaslt_get_main_act_ptrs(&act_fp8, &act_sf);
 
     // Step 1: Dynamic MXFP8 activation quant + exact (||x||_2, ||x - x_hat||_2) + reset floor/count
-    p2p_prog_lm_head_mxfp8_prep_quant_kernel<<<m, 256, 0, st>>>(
+    int prep_gx = m, prep_smem = 0;
+    const int32_t* prep_rank = nullptr;
+    ds_inner_spine_launch_cfg(dev_id, m, 64, 0, &prep_gx, &prep_smem, &prep_rank);
+    cudaError_t err = ds_launch_pdl(
+        p2p_prog_lm_head_mxfp8_prep_quant_kernel, prep_gx, 256, prep_smem, st,
         h_bf16, act_fp8, act_sf, reinterpret_cast<float2*>(ws_x_meta),
-        ws_floor_key, ws_cand_count, m, hidden, pad_k);
-    cudaError_t err = cudaGetLastError();
+        ws_floor_key, ws_cand_count, m, hidden, pad_k, prep_rank);
     if (err != cudaSuccess) return static_cast<int>(err);
 
-    // Step 1b: SM120 MXFP8 coarse GEMM (small-M kernel for m<=32, cuBLASLt MXFP8 for m=33..512) -> ws_coarse_bf16
+    // Step 1b: SM120 MXFP8 coarse GEMM (small-M kernel for m<=64, cuBLASLt MXFP8 for m=65..512) -> ws_coarse_bf16
     int lt_err = ds_cublaslt_mxfp8_gemm_bf16_prequant(
         w_mxfp8_shard, w_sf_shard, ws_coarse_bf16, m, local_vocab, hidden, stream);
     if (lt_err != 0) return lt_err;
 
     // Step 2: Local certified lower-bound floor -> 1-hop BAR1 P2P allreduce_max across ranks (4 B/row)
-    p2p_prog_lm_head_local_floor_kernel<<<fgrid, 256, 0, st>>>(
+    err = ds_launch_pdl(
+        p2p_prog_lm_head_local_floor_kernel, fgrid, 128, 0, st,
         ws_coarse_bf16, reinterpret_cast<const float2*>(w_row_meta_shard),
         reinterpret_cast<const float2*>(ws_x_meta), inv_temps, rng_seeds,
         ws_floor_key, m, vocab_off, local_vocab);
-    err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
     DsP2pKernelArgs args = (g_p2p.n_gpus > 1) ? make_p2p_args(my_rank) : DsP2pKernelArgs{};
@@ -11041,24 +11142,31 @@ int ds_p2p_progressive_lm_head_select_mxfp8_bf16(
         args.rank = 0;
         args.n_gpus = 1;
     } else {
-        p2p_prog_lm_head_allreduce_floor_kernel<<<1, 256, 0, st>>>(ws_floor_key, m, args);
-        err = cudaGetLastError();
+        int ar_gx = 1, ar_smem = 0;
+        const int32_t* ar_rank = nullptr;
+        ds_inner_spine_launch_cfg(dev_id, 1, 64, 0, &ar_gx, &ar_smem, &ar_rank);
+        err = ds_launch_pdl(
+            p2p_prog_lm_head_allreduce_floor_kernel, ar_gx, 256, ar_smem, st,
+            ws_floor_key, m, args, ar_rank);
         if (err != cudaSuccess) return static_cast<int>(err);
     }
 
     // Step 3: Filter local_vocab rows against global floor -> ws_cand_ids, ws_cand_count
-    p2p_prog_lm_head_filter_kernel<<<fgrid, 256, 0, st>>>(
+    err = ds_launch_pdl(
+        p2p_prog_lm_head_filter_kernel, fgrid, 128, 0, st,
         ws_coarse_bf16, reinterpret_cast<const float2*>(w_row_meta_shard),
         reinterpret_cast<const float2*>(ws_x_meta), inv_temps, rng_seeds,
         ws_floor_key, ws_cand_ids, ws_cand_count, m, vocab_off, local_vocab, max_cands);
-    err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
     // Step 4: Sharded exact BF16 refine (0 rows read when n_cand==0!) + 8 B/row BAR1 P2P winner reduce
-    p2p_prog_lm_head_refine_p2p_kernel<<<m, 256, 0, st>>>(
+    int ref_gx = m, ref_smem = 0;
+    const int32_t* ref_rank = nullptr;
+    ds_inner_spine_launch_cfg(dev_id, m, 64, 0, &ref_gx, &ref_smem, &ref_rank);
+    return static_cast<int>(ds_launch_pdl(
+        p2p_prog_lm_head_refine_p2p_kernel, ref_gx, 256, ref_smem, st,
         h_bf16, w_bf16_shard, ws_cand_ids, ws_cand_count, inv_temps, rng_seeds, out_ids,
-        m, vocab_off, local_vocab, hidden, max_cands, args);
-    return static_cast<int>(cudaGetLastError());
+        m, vocab_off, local_vocab, hidden, max_cands, args, ref_rank));
 }
 
 // =============================================================================

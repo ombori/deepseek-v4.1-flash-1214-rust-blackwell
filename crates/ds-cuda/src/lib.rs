@@ -785,6 +785,19 @@ pub mod ffi {
             out_compute_sms: *mut i32,
             out_comm_sms: *mut i32,
         ) -> i32;
+        /// Calibrates per-SM L2-fabric latency via a 4 MiB pointer-chase table, uploads the
+        /// sorted `%smid -> rank` LUT for 1-CTA/SM inner-spine pigeonhole placement, and
+        /// pre-registers dynamic shared memory attributes before any CUDA Graph capture.
+        pub fn ds_cuda_calibrate_sm_l2_order(
+            dev_id: i32,
+            out_sm_count: *mut i32,
+            out_min_cycles: *mut u32,
+            out_max_cycles: *mut u32,
+        ) -> i32;
+        /// Returns the device-resident `%smid -> rank` LUT pointer for `dev_id` (or null if uncalibrated).
+        pub fn ds_cuda_get_sm_rank_by_smid(dev_id: i32) -> *const i32;
+        /// Returns the cached physical SM count for `dev_id` (or `0` if uncalibrated).
+        pub fn ds_cuda_get_sm_count(dev_id: i32) -> i32;
         /// Destroys a stream; the caller must have synced it and finished every graph that captured it.
         pub fn ds_cuda_stream_destroy(stream: DsStream) -> i32;
         /// Blockes until every operation queued on `stream` has completed.
@@ -3941,6 +3954,38 @@ impl Gb300Device {
             initial_free_bytes: free_b,
             total_bytes: total_b,
         })
+    }
+
+    /// Calibrates per-SM L2-fabric latency on this device and publishes the `%smid -> rank` LUT
+    /// for spatial inner-spine CTA placement (also pre-registering dynamic SMEM attributes before
+    /// any CUDA Graph capture).
+    ///
+    /// Returns `(sm_count, min_cycles, max_cycles)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if CUDA device selection, calibration buffer allocation, or kernel execution fails.
+    pub fn calibrate_sm_l2_order(&self) -> Result<(usize, u32, u32)> {
+        let mut sm_count = 0i32;
+        let mut min_cycles = 0u32;
+        let mut max_cycles = 0u32;
+        check_cuda(
+            // SAFETY: stack locals written by CUDA calibration helper on success.
+            unsafe {
+                ffi::ds_cuda_calibrate_sm_l2_order(
+                    self.device_id,
+                    &raw mut sm_count,
+                    &raw mut min_cycles,
+                    &raw mut max_cycles,
+                )
+            },
+            "ds_cuda_calibrate_sm_l2_order",
+        )?;
+        Ok((
+            usize::try_from(sm_count).unwrap_or(0),
+            min_cycles,
+            max_cycles,
+        ))
     }
 }
 

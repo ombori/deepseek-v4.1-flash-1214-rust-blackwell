@@ -477,8 +477,10 @@ static inline int sm120_mxfp8_smallm_max_m(int n, int k) {
     }();
     if (override_m >= 0) return override_m;
     if (!sm120_mxfp8_smallm_v2_enabled()) return 16;
-    // M_TILE=32: grid_m=1 for m<=32 (zero B reload for any shape), grid_m=2 for m<=64 on <=24MB weights
-    // (Narrow-TP4 wq_a_kv/wq_b/wo_a/wo_b_tp/shared_w13/w2 & Wide-DP4 wq_a_kv stay 100% L2-resident).
+    // Wave 70C-1: M_TILE=64 uses grid_m=1 (reads B strictly ONCE -> zero B reload even when >24MB,
+    // fixing ProgressiveMxfp8 lm_head [32320, 5120] at b=33..64!).
+    if (sm120_mxfp8_m64_enabled()) return 64;
+    // M_TILE=32 fallback: grid_m=1 for m<=32 (zero B reload for any shape), grid_m=2 for m<=64 on <=24MB weights.
     const size_t weight_bytes = static_cast<size_t>(n) * static_cast<size_t>(k);
     return (weight_bytes <= (24ULL << 20)) ? 64 : 32;
 }
@@ -3853,8 +3855,14 @@ __global__ void __launch_bounds__(160, 6) rmsnorm_act_quant_mxfp8_1280_v160_kern
     uint8_t* __restrict__ out_fp8,         // [M, 1280]
     uint8_t* __restrict__ out_sf,          // [pad_M * pad_K]
     int pad_k,
-    float eps) {
-    const int row = blockIdx.x;
+    float eps,
+    int m = 0,
+    const int32_t* __restrict__ sm_rank = nullptr) {
+    const int row = ds_inner_spine_wid(sm_rank, m);
+    if (row < 0) {
+        ds_pdl_trigger();
+        return;
+    }
     const int tid = threadIdx.x; // 0..159 -> 160 * 8 = 1280
     const int lane = tid & 31;
     const int warp = tid >> 5;   // 0..4
@@ -3928,6 +3936,13 @@ __global__ void __launch_bounds__(160, 6) rmsnorm_act_quant_mxfp8_1280_v160_kern
         *reinterpret_cast<uint32_t*>(out_sf + swizzle_sf_idx(row, blk, pad_k)) = packed4;
     }
     ds_pdl_trigger();
+}
+
+void ds_cublaslt_init_inner_spine_smem_attrs(void) {
+    (void)cudaFuncSetAttribute(
+        rmsnorm_act_quant_mxfp8_1280_v160_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        DS_INNER_SPINE_MAX_DYN_SMEM);
 }
 
 __global__ void rmsnorm_act_quant_mxfp8_1280_kernel(
@@ -4079,9 +4094,15 @@ static int cublaslt_rmsnorm_mxfp8_gemm_bf16_impl(
     int k_blks = k >> 5;
     int pad_k = ((k_blks + 3) / 4) * 4;
     if (k == 1280 && (in_stride & 7) == 0) {
+        int gx = m;
+        int smem_bytes = 0;
+        const int32_t* sm_rank = nullptr;
+        if (!use_aux) {
+            ds_inner_spine_launch_cfg(ds_cur_dev(), m, 64, 0, &gx, &smem_bytes, &sm_rank);
+        }
         ds_launch_pdl(
-            rmsnorm_act_quant_mxfp8_1280_v160_kernel, m, 160, 0, st,
-            a_bf16, in_stride, norm_w, a_fp8, a_sf, pad_k, eps);
+            rmsnorm_act_quant_mxfp8_1280_v160_kernel, gx, 160, smem_bytes, st,
+            a_bf16, in_stride, norm_w, a_fp8, a_sf, pad_k, eps, m, sm_rank);
     } else if (k == 1280) {
         rmsnorm_act_quant_mxfp8_1280_kernel<<<m, 640, 0, st>>>(
             a_bf16, in_stride, norm_w, a_fp8, a_sf, pad_k, eps);
@@ -4759,9 +4780,13 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided_out(
         int k_blks = k >> 5;
         int pad_k = ((k_blks + 3) / 4) * 4;
         if (k == 1280 && (in_stride & 7) == 0) {
+            int gx = m;
+            int smem_bytes = 0;
+            const int32_t* sm_rank = nullptr;
+            ds_inner_spine_launch_cfg(ds_cur_dev(), m, 64, 0, &gx, &smem_bytes, &sm_rank);
             ds_launch_pdl(
-                rmsnorm_act_quant_mxfp8_1280_v160_kernel, m, 160, 0, st,
-                a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);
+                rmsnorm_act_quant_mxfp8_1280_v160_kernel, gx, 160, smem_bytes, st,
+                a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps, m, sm_rank);
         } else if (k == 1280) {
             rmsnorm_act_quant_mxfp8_1280_kernel<<<m, 640, 0, st>>>(
                 a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);

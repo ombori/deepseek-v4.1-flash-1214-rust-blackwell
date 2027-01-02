@@ -4946,7 +4946,8 @@ impl Gb300ModelRunner {
 
         // 1. Aux stream: 1/N TP-sliced Shared Expert on ALL ranks (`ev_fork_ffn` already waited in attn)!
         check_cuda(
-            // SAFETY: `act_fp8_aux/sf_aux` prequantized by `out_extra=4` when MXFP8 runs for `b_global >= 2`.
+            // SAFETY: `act_fp8_aux/sf_aux` prequantized by `narrow_out_extra=4` for all `b_global >= 1`
+            // (routing `m == 1` `shared_w13_tp` [1152, 5120] to SM120 MXFP8 `NW2_KW2 sk=5` = 360 CTAs!).
             unsafe {
                 if let Some(nv) = sw13.nvfp4_for_m(b_global) {
                     ffi::ds_cublaslt_wht16_nvfp4_gemm_bf16_aux(
@@ -4958,17 +4959,6 @@ impl Gb300ModelRunner {
                         count_i32(sw13.n),
                         count_i32(sw13.k),
                         nv.alpha,
-                        aux,
-                    )
-                } else if b_global == 1 {
-                    ffi::ds_fp8_block32_gemm_bf16(
-                        self.scratch.h_norm.as_ptr(),
-                        sw13.weight.as_ptr(),
-                        sw13.scale.as_ptr(),
-                        dp.ffn_gate.as_ptr().cast_mut(),
-                        1,
-                        count_i32(sw13.n),
-                        count_i32(sw13.k),
                         aux,
                     )
                 } else {

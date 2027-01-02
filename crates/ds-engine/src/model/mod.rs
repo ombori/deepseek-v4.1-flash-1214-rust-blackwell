@@ -1442,17 +1442,18 @@ impl L2PersistTarget {
     }
 }
 
-/// Wave 70A: Parses `SAGE_L2_PERSIST_MIB` (default `64`; `0` disables persisting L2 entirely).
+/// Wave 70A: Parses `SAGE_L2_PERSIST_MIB` (default `0` = off; opt-in e.g. `64` for 128K `C=1`
+/// YOCO KV pinning `+12.6%`, trading off global L2 capacity for dense/high-C batches).
 #[must_use]
 pub(super) fn parse_l2_persist_mib(raw: Option<&str>) -> usize {
     let Some(raw) = raw else {
-        return 64;
+        return 0;
     };
     let s = raw.trim();
     if s.is_empty() {
-        return 64;
+        return 0;
     }
-    s.parse::<usize>().unwrap_or(64)
+    s.parse::<usize>().unwrap_or(0)
 }
 
 #[must_use]
@@ -6260,6 +6261,7 @@ impl Gb300ModelRunner {
     pub fn load_single_layer_probe(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
         let t0 = Instant::now();
         let device = Gb300Device::init()?;
+        let _ = device.calibrate_sm_l2_order()?;
         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
@@ -6774,6 +6776,16 @@ impl Gb300ModelRunner {
                 scope.spawn(move || {
                     let res: Result<Box<Self>> = (|| {
                         let device = Gb300Device::init_on(dev_id)?;
+                        let (sm_count, l2_min_cycles, l2_max_cycles) =
+                            device.calibrate_sm_l2_order()?;
+                        if ep_rank == 0 {
+                            info!(
+                                sm_count,
+                                l2_min_cycles,
+                                l2_max_cycles,
+                                "Calibrated GB202 %smid L2-fabric latency order for inner-spine placement"
+                            );
+                        }
                         // SAFETY: per-device cuBLASLt handle + workspace initialization on `dev_id`.
                         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
                         let stream = device.create_stream_with_priority(StreamPriority::High)?;

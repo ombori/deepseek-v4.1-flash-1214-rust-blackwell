@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "ds_pdl.cuh"
 
@@ -179,4 +181,71 @@ __device__ __forceinline__ bool ds_argmax_better(
     if (cand_i == DS_INVALID_TOKEN_ID || !isfinite(cand_v)) return false;
     if (cur_i == DS_INVALID_TOKEN_ID) return true;
     return (cand_v > cur_v) || (cand_v == cur_v && cand_i < cur_i);
+}
+
+// =============================================================================
+// Wave 70B: Spatial %smid Inner-Spine 1-CTA/SM Pigeonhole Placement Helpers
+// =============================================================================
+extern "C" {
+const int32_t* ds_cuda_get_sm_rank_by_smid(int dev_id);
+int ds_cuda_get_sm_count(int dev_id);
+}
+
+static constexpr int DS_INNER_SPINE_TARGET_SMEM = 52 * 1024;
+static constexpr int DS_INNER_SPINE_MAX_DYN_SMEM = 65536;
+
+// Runtime A/B toggle: SAGE_SMID_INNER_SPINE (default ON; "0" / "false" / "off" disables).
+static inline bool ds_smid_inner_spine_enabled() {
+    static bool enabled = []() {
+        const char* v = getenv("SAGE_SMID_INNER_SPINE");
+        if (!v || !*v) return true;
+        return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+    }();
+    return enabled;
+}
+
+// Maps executing CTA's physical %smid to work index 0..n_work-1 via boot-calibrated L2 rank LUT.
+// When sm_rank == nullptr (fallback / disabled), returns blockIdx.x directly.
+// Returns -1 on outer-ring idle CTAs (caller exits immediately after ds_pdl_trigger()).
+__device__ __forceinline__ int ds_inner_spine_wid(
+    const int32_t* __restrict__ sm_rank, int n_work) {
+    if (!sm_rank) return static_cast<int>(blockIdx.x);
+    uint32_t smid = 0;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    int wid = __ldg(sm_rank + (smid & 255u));
+    return (wid < n_work) ? wid : -1;
+}
+
+// Computes 1-CTA/SM pigeonhole launch parameters for non-overlapped <=max_n_work main-stream kernels.
+// On SM120 (100 KiB SMEM/SM), total_smem >= 52 KiB forces strictly <= 1 CTA/SM, guaranteeing
+// exact 1-to-1 placement of sm_count CTAs across all physical SMs with 0 atomics and 100%
+// CUDA-Graph safety. Only activates after boot-time ds_cuda_calibrate_sm_l2_order() has set
+// cudaFuncAttributeMaxDynamicSharedMemorySize and published sm_rank.
+static inline void ds_inner_spine_launch_cfg(
+    int dev_id,
+    int n_work,
+    int max_n_work,
+    int base_smem_bytes,
+    int* out_grid_x,
+    int* out_smem_bytes,
+    const int32_t** out_sm_rank,
+    int static_smem_bytes = 0) {
+    const int32_t* sm_rank = ds_cuda_get_sm_rank_by_smid(dev_id);
+    const int sm_count = ds_cuda_get_sm_count(dev_id);
+    const int total_base = base_smem_bytes + static_smem_bytes;
+    if (ds_smid_inner_spine_enabled()
+        && n_work > 0 && n_work <= max_n_work
+        && sm_count >= 128
+        && total_base <= DS_INNER_SPINE_TARGET_SMEM
+        && sm_rank != nullptr) {
+        *out_grid_x = sm_count;
+        int req_dyn = DS_INNER_SPINE_TARGET_SMEM - static_smem_bytes;
+        if (req_dyn < base_smem_bytes) req_dyn = base_smem_bytes;
+        *out_smem_bytes = req_dyn;
+        *out_sm_rank = sm_rank;
+    } else {
+        *out_grid_x = n_work;
+        *out_smem_bytes = base_smem_bytes;
+        *out_sm_rank = nullptr;
+    }
 }

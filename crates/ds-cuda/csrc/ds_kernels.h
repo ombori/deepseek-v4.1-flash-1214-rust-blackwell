@@ -46,6 +46,13 @@ int ds_cuda_green_ctx_create_streams(
     ds_stream_t* out_comm_stream,
     int* out_compute_sms,
     int* out_comm_sms);
+int ds_cuda_calibrate_sm_l2_order(
+    int dev_id,
+    int* out_sm_count,
+    uint32_t* out_min_cycles,
+    uint32_t* out_max_cycles);
+const int32_t* ds_cuda_get_sm_rank_by_smid(int dev_id);
+int ds_cuda_get_sm_count(int dev_id);
 int ds_cuda_stream_destroy(ds_stream_t stream);
 int ds_cuda_stream_sync(ds_stream_t stream);
 int ds_cuda_stream_query(ds_stream_t stream);
