@@ -6116,18 +6116,17 @@ static inline RingRsFmt ring_reducescatter_fmt() {
     static int cached = -1;
     if (cached < 0) {
         const char* env = getenv("SAGE_RING_RS_FMT");
-        if (!env || env[0] == '\0' || ce_rs_str_eq_ci(env, "fp4") ||
-            ce_rs_str_eq_ci(env, "nvfp4") || ce_rs_str_eq_ci(env, "e2m1") ||
-            ce_rs_str_eq_ci(env, "4")) {
-            cached = RING_RS_FP4;
+        if (!env || env[0] == '\0' || ce_rs_str_eq_ci(env, "q8") ||
+            ce_rs_str_eq_ci(env, "int8") || ce_rs_str_eq_ci(env, "8")) {
+            cached = RING_RS_Q8;
         } else if (ce_rs_str_eq_ci(env, "int6") || ce_rs_str_eq_ci(env, "q6") ||
                    ce_rs_str_eq_ci(env, "6")) {
             cached = RING_RS_INT6;
-        } else if (ce_rs_str_eq_ci(env, "q8") || ce_rs_str_eq_ci(env, "int8") ||
-                   ce_rs_str_eq_ci(env, "8")) {
-            cached = RING_RS_Q8;
-        } else {
+        } else if (ce_rs_str_eq_ci(env, "fp4") || ce_rs_str_eq_ci(env, "nvfp4") ||
+                   ce_rs_str_eq_ci(env, "e2m1") || ce_rs_str_eq_ci(env, "4")) {
             cached = RING_RS_FP4;
+        } else {
+            cached = RING_RS_Q8;
         }
     }
     return static_cast<RingRsFmt>(cached);

@@ -63,14 +63,15 @@ fn rs_zero_src_f32_enabled() -> bool {
     })
 }
 
-/// Wave 66B / 69B: Target backbone MXFP8 `lm_head` (`SAGE_TARGET_LM_HEAD_MXFP8`, default ON,
-/// opt out via `=0|false`; `0 MiB` extra VRAM — reuses already-packed `ProgressiveLmHeadMxfp8`).
+/// Wave 66B: Opt-in target backbone MXFP8 `lm_head` (`SAGE_TARGET_LM_HEAD_MXFP8=1|true`,
+/// default OFF so target logits stay on native checkpoint BF16; `0 MiB` extra VRAM when enabled
+/// by reusing already-packed `ProgressiveLmHeadMxfp8`).
 #[inline]
 fn target_lm_head_mxfp8_env() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SAGE_TARGET_LM_HEAD_MXFP8")
-            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
@@ -98,17 +99,22 @@ fn rs_slices_mode_env() -> RsSlicesMode {
     })
 }
 
-/// Wave 67A / 69B: True when `SAGE_RING_RS_FMT` selects a sub-Q8 wire format (`fp4` default,
-/// or `int6`/`q6`/`6`), where `Med(RS) < Med(W2)` makes front-loaded `[12, 12, 10, 6]` slicing
-/// shrink the exposed Slice 3 tail by ~40% vs even `[10, 10, 10, 10]`.
+/// Wave 67A: True when `SAGE_RING_RS_FMT` explicitly opts into a sub-Q8 wire format
+/// (`fp4`/`nvfp4`/`e2m1`/`4` or `int6`/`q6`/`6`; default is `q8`), where `Med(RS) < Med(W2)`
+/// makes front-loaded `[12, 12, 10, 6]` slicing shrink the exposed Slice 3 tail vs even `[10; 4]`.
 #[inline]
 fn ring_rs_sub_q8_env() -> bool {
     static SUB_Q8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUB_Q8.get_or_init(|| {
-        std::env::var("SAGE_RING_RS_FMT").ok().is_none_or(|v| {
+        std::env::var("SAGE_RING_RS_FMT").is_ok_and(|v| {
             let s = v.trim();
-            s.is_empty()
-                || !(s.eq_ignore_ascii_case("q8") || s.eq_ignore_ascii_case("int8") || s == "8")
+            s.eq_ignore_ascii_case("fp4")
+                || s.eq_ignore_ascii_case("nvfp4")
+                || s.eq_ignore_ascii_case("e2m1")
+                || s == "4"
+                || s.eq_ignore_ascii_case("int6")
+                || s.eq_ignore_ascii_case("q6")
+                || s == "6"
         })
     })
 }
@@ -677,15 +683,16 @@ pub(super) fn tiled_w2_rs_enabled() -> bool {
         .get_or_init(|| std::env::var("SAGE_TILED_W2_RS").is_ok_and(|v| v == "1" || v == "true"))
 }
 
-/// Wave 62A / 69B: Live DP-Attention Outlier-16 Exact-MX W4A4 routed MoE with `2,992 B/tok`
+/// Wave 62A: Opt-in DP-Attention Outlier-16 Exact-MX W4A4 routed MoE with `2,992 B/tok`
 /// packed PCIe All-Gather, `M_TILE=128` Outlier-16 W13, and `M_TILE=128` 2-pass `36 KiB` static
-/// SMEM Exact-MX W2 colslice (`SAGE_MOE_OUTLIER16_W4A4`, default ON; opt out via `=0|false`).
+/// SMEM Exact-MX W2 colslice (`SAGE_MOE_OUTLIER16_W4A4=1|true`, default OFF so MoE stays on
+/// native W4A8: native MXFP4 expert weights × MXFP8 activations).
 #[inline]
 pub(super) fn moe_outlier16_w4a4_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SAGE_MOE_OUTLIER16_W4A4")
-            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
