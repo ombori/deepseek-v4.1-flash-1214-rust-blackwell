@@ -194,12 +194,13 @@ int ds_cuda_get_sm_count(int dev_id);
 static constexpr int DS_INNER_SPINE_TARGET_SMEM = 52 * 1024;
 static constexpr int DS_INNER_SPINE_MAX_DYN_SMEM = 65536;
 
-// Runtime A/B toggle: SAGE_SMID_INNER_SPINE (default ON; "0" / "false" / "off" disables).
+// Runtime A/B toggle: SAGE_SMID_INNER_SPINE (default OFF — software SMEM pigeonhole with early exit
+// drops inner CTAs during GigaThread dispatch stagger / aux_stream overlap; keep opt-in for experiments).
 static inline bool ds_smid_inner_spine_enabled() {
     static bool enabled = []() {
         const char* v = getenv("SAGE_SMID_INNER_SPINE");
-        if (!v || !*v) return true;
-        return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+        if (!v || !*v) return false;
+        return (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "on") == 0);
     }();
     return enabled;
 }

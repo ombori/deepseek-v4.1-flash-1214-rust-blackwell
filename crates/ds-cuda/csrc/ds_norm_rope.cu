@@ -119,8 +119,8 @@ __global__ void ds_probe_gc_l2_kernel(
 static inline bool ds_gc_outer_comm_enabled() {
     static bool enabled = []() {
         const char* v = getenv("SAGE_GC_OUTER_COMM");
-        if (!v || !*v) return true;
-        return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+        if (!v || !*v) return false;
+        return (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "on") == 0);
     }();
     return enabled;
 }

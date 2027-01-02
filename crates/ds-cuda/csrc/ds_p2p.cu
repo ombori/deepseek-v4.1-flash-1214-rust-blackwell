@@ -2054,7 +2054,9 @@ __global__ void __launch_bounds__(640, 1) p2p_masked_topk_pack_5120_bf16_kernel(
 //   Grid = (n_tokens), Block = (640) = 20 warps x 8 BF16 = 5,120 elems/CTA (10 KiB coalesced contiguous
 //   BAR1 burst per token, ZERO cross-CTA sum_sq global spin-wait, single shared-memory warp reduction!).
 //   SRC_MODE: 0=BF16 only, 1=BF16+F32, 2=BF16+masked TopK F32 partials
-//   P2P_MODE: 0=single-GPU/epilogue-only, 1=1-shot 1-CTA (n_tokens==1), 2=2-hop RHD 1-CTA/tok (2..=16, pow2 N)
+//   P2P_MODE: 0=single-GPU/epilogue-only, 1=1-shot 1-CTA (n_tokens==1), 2=2-hop RHD 1-CTA/tok (2..=16, pow2 N),
+//             3=1-hop Q8 shared barrier, 4=1-hop Q8 lock-free per-CTA pipe,
+//             5=receive-only lossless BF16 1-shot (preceding wo_b_tp epilogue already pushed over BAR1)
 //   DO_NORM:  false (out_extra==-1), true (out_extra in {0, 2, 4})
 //   WRITE_MXFP8: false (out_extra in {-1, 0}), true (out_extra in {2, 4})
 template <int SRC_MODE, int P2P_MODE, bool DO_NORM, bool WRITE_MXFP8>
@@ -2129,6 +2131,15 @@ p2p_allreduce_hc_post_norm_5120_kernel(
 
     ds_pdl_wait();
 
+    // Wave 70C-2B: For P2P_MODE == 5, the immediately preceding wo_b_tp kernel writes the new
+    // epoch E into my_ctrl[0] with st_release_gpu_u32 right before exiting, so we MUST read
+    // my_ctrl[0] AFTER ds_pdl_wait() (no +1u!) while keeping r0..r3 / wv / post / comb hoisted above.
+    if constexpr (P2P_MODE == 5) {
+        if (tid == 0) {
+            s_epoch = ld_acquire_gpu_u32(&args.my_ctrl[0]);
+        }
+    }
+
     if constexpr (SRC_MODE == 2) {
         if (tid < topk && tid < 16) {
             bool own = true;
@@ -2143,7 +2154,7 @@ p2p_allreduce_hc_post_norm_5120_kernel(
             s_own[tid] = own ? 1u : 0u;
         }
     }
-    if constexpr (SRC_MODE == 2 || P2P_MODE == 1 || P2P_MODE == 2 || P2P_MODE == 3 || P2P_MODE == 4) {
+    if constexpr (SRC_MODE == 2 || P2P_MODE == 1 || P2P_MODE == 2 || P2P_MODE == 3 || P2P_MODE == 4 || P2P_MODE == 5) {
         __syncthreads();
     }
 
@@ -2487,6 +2498,41 @@ p2p_allreduce_hc_post_norm_5120_kernel(
             a[3].x += static_cast<float>(static_cast<int8_t>((q2.y >> 16) & 0xFFu)) * sc;
             a[3].y += static_cast<float>(static_cast<int8_t>((q2.y >> 24) & 0xFFu)) * sc;
         }
+        v = p2p_ar_hc_pack_f32x8_to_bf16(a);
+        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sv[j] = __bfloat1622float2(sb[j]);
+    } else if constexpr (P2P_MODE == 5) {
+        // Wave 70C-2B: Receive-only lossless native BF16 1-shot AllReduce (`1 <= n_tokens <= 16`).
+        // Preceding wo_b_tp epilogue already pushed BF16 rows over BAR1 into peer_recv[peer][slot]
+        // and published my_ctrl[0] = epoch & peer_flags[peer][rank] = epoch.
+        const uint32_t epoch = s_epoch;
+        const uint32_t slot = epoch & 1u;
+        if (tid < n_gpus && tid != rank) {
+            const uint32_t* my_flag = &args.peer_flags[rank][tid];
+            while (ld_acquire_sys_u32(my_flag) < epoch) {}
+        }
+        __syncthreads();
+
+        const size_t tok_u4 = static_cast<size_t>(tok) * DIM8 + col8;
+        float2 a[4] = {
+            make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
+            make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
+        };
+        for (int p = 0; p < n_gpus; ++p) {
+            uint4 pv = (p == rank)
+                ? v
+                : reinterpret_cast<const uint4*>(
+                      args.peer_recv[rank][slot] + static_cast<size_t>(p) * args.peer_stride_bytes)[tok_u4];
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fj = __bfloat1622float2(p2[j]);
+                a[j].x += fj.x;
+                a[j].y += fj.y;
+            }
+        }
+        // Round to BF16 and unpack back to FP32 so output matches unfused AR + hc_post bit-for-bit!
         v = p2p_ar_hc_pack_f32x8_to_bf16(a);
         const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&v);
 #pragma unroll
@@ -3183,6 +3229,33 @@ int ds_p2p_allreduce_add_f32_to_bf16(
     return 0;
 }
 
+static_assert(DS_P2P_EPILOGUE_MAX_GPUS == DS_MAX_GPUS, "DS_P2P_EPILOGUE_MAX_GPUS must match DS_MAX_GPUS");
+
+int ds_p2p_get_epilogue_args(int rank, DsP2pEpilogueArgs* out) {
+    if (!out || !g_p2p.p2p_enabled || g_p2p.n_gpus < 2 || g_p2p.n_gpus > DS_P2P_EPILOGUE_MAX_GPUS
+        || rank < 0 || rank >= g_p2p.n_gpus) {
+        return -1;
+    }
+    if (g_p2p.local_ctrl[rank] == nullptr || g_p2p.max_bytes_per_peer == 0) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->rank = rank;
+    out->n_gpus = g_p2p.n_gpus;
+    out->my_ctrl = g_p2p.local_ctrl[rank];
+    out->peer_stride_bytes = g_p2p.max_bytes_per_peer;
+    for (int p = 0; p < g_p2p.n_gpus; ++p) {
+        if (g_p2p.recv_buf[p][0] == nullptr || g_p2p.recv_buf[p][1] == nullptr
+            || g_p2p.peer_flags[p] == nullptr) {
+            return -1;
+        }
+        out->peer_recv[p][0] = g_p2p.recv_buf[p][0];
+        out->peer_recv[p][1] = g_p2p.recv_buf[p][1];
+        out->peer_flags[p] = g_p2p.peer_flags[p];
+    }
+    return 0;
+}
+
 uint32_t* ds_p2p_get_w2_ctrl_ptr(int rank) {
     if (rank < 0 || rank >= DS_MAX_GPUS) return nullptr;
     return g_p2p.local_ctrl[rank];
@@ -3209,7 +3282,7 @@ int ds_p2p_allreduce_hc_post_norm_5120_bf16(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    if (src_mode < 0 || src_mode > 2) return static_cast<int>(cudaErrorInvalidValue);
+    if (src_mode < 0 || src_mode > 3) return static_cast<int>(cudaErrorInvalidValue);
     if (out_extra != -1 && out_extra != 0 && out_extra != 2 && out_extra != 4) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -3233,7 +3306,7 @@ int ds_p2p_allreduce_hc_post_norm_5120_bf16(
         DsP2pKernelArgs args{};
         args.rank = 0;
         args.n_gpus = 1;
-        if (src_mode == 0) {
+        if (src_mode == 0 || src_mode == 3) {
             return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<0, 0>(
                 out_extra, n_tokens, st, src_bf16, src_f32, experts, moe_indices, topk, n_loaded_experts,
                 residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
@@ -3255,6 +3328,18 @@ int ds_p2p_allreduce_hc_post_norm_5120_bf16(
     DsP2pKernelArgs args = make_p2p_args(rank);
     const size_t msg_bytes = static_cast<size_t>(n_tokens) * 5120 * sizeof(uint16_t);
     const bool pow2_gpus = (g_p2p.n_gpus >= 2) && ((g_p2p.n_gpus & (g_p2p.n_gpus - 1)) == 0);
+
+    // Fast Path 0 (Wave 70C-2B): Receive-only lossless native BF16 1-shot AR + HC + Norm + MXFP8
+    // (preceding wo_b_tp epilogue already pushed local BF16 rows over BAR1 and published my_ctrl[0] & peer_flags).
+    if (src_mode == 3) {
+        if (n_tokens > 16 || msg_bytes > g_p2p.max_bytes_per_peer) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return static_cast<int>(p2p_launch_ar_hc_post_norm_5120_extra<0, 5>(
+            out_extra, n_tokens, st, src_bf16, nullptr, nullptr, nullptr, 0, 0,
+            residual, post_mix, comb_mix, out_hc, next_pre_mix, norm_weight, out_norm,
+            dst_fp8, dst_sf, eps, args));
+    }
 
     // Fast Path 1: n_tokens == 1 -> 1-shot 1-CTA register-resident P2P AR + HC + Norm + MXFP8
     if (n_tokens == 1 && msg_bytes <= g_p2p.max_bytes_per_peer) {
@@ -11059,6 +11144,7 @@ void ds_p2p_init_inner_spine_smem_attrs(void) {
     ds_p2p_reg_ar_hc_src<0>();
     ds_p2p_reg_ar_hc_src<1>();
     ds_p2p_reg_ar_hc_src<2>();
+    ds_p2p_reg_ar_hc_smem<0, 5>();
     (void)cudaFuncSetAttribute(
         p2p_prog_lm_head_mxfp8_prep_quant_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,

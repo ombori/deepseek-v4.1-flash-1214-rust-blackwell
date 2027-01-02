@@ -460,6 +460,55 @@ static inline bool sm120_wob_sk2_enabled() {
     return enabled;
 }
 
+// Wave 70C-2B: Opt-in Fused-Epilogue 1-Shot BAR1 PCIe P2P on wo_b_tp (lossless native BF16, default 0 = OFF;
+// block-Q8 P2P_MODE=4 is faster on PCIe 5.0 at m>=2 because BF16 moves 2x bytes. Set =1..16 to opt in).
+static inline int sm120_wob_p2p_fused_max_m() {
+    static int max_m = []() {
+        const char* v = getenv("SAGE_WOB_P2P_FUSED");
+        if (!v || !*v) return 0;
+        if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0) return 0;
+        if (strcmp(v, "true") == 0 || strcmp(v, "on") == 0) return 8;
+        int parsed = atoi(v);
+        if (parsed <= 0) return 0;
+        return (parsed > 16) ? 16 : parsed;
+    }();
+    return max_m;
+}
+
+__device__ __forceinline__ void sm120_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void sm120_st_release_gpu_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t sm120_ld_acquire_gpu_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ uint32_t sm120_atom_add_acq_rel_gpu_u32(uint32_t* ptr, uint32_t inc) {
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old) : "l"(ptr), "r"(inc) : "memory");
+    return old;
+}
+
+struct DsEmptyP2pArgs {
+    uint8_t _unused;
+};
+
+template <bool B, typename T, typename F>
+struct DsCondType {
+    using type = T;
+};
+template <typename T, typename F>
+struct DsCondType<false, T, F> {
+    using type = F;
+};
+
 static inline int sm120_mxfp8_m_tiles(int m) {
     if (m <= 16) return 1;
     if (m <= 64 && sm120_mxfp8_m64_enabled()) return 1;
@@ -540,7 +589,9 @@ __device__ __forceinline__ void sm120_mma_m16n8k32_e4m3(
 
 // Wave 45B: Pipelined cp.async scales (s_bsf/s_asf) + pre-PDL static weight preload +
 // unioned SMEM (s_red aliases pipe) + M_TILE in {8, 16, 32} + single-kernel self-resetting Split-K!
-template <int NWARPS, int KWARPS, int STAGES = 4, int M_TILE = 16, bool SPLIT_K_OUT = false>
+// Wave 70C-2B: Optional P2P_PUSH epilogue fuses lossless native BF16 1-shot BAR1 PCIe P2P directly
+// into wo_b_tp (gridDim.y == 1, NT == 16, M_TILE in {8, 16}, m <= M_TILE).
+template <int NWARPS, int KWARPS, int STAGES = 4, int M_TILE = 16, bool SPLIT_K_OUT = false, bool P2P_PUSH = false>
 __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizzled_sk_kernel(
     const uint8_t* __restrict__ a_fp8,
     const uint8_t* __restrict__ a_sf_sw,
@@ -550,7 +601,8 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
     float* __restrict__ part_f32,
     uint32_t* __restrict__ splitk_sem,
     int m, int n, int k, int pad_k_a,
-    int k_full, int k_start, int pad_k_b, int c_ld, int split_k, int m_tiles) {
+    int k_full, int k_start, int pad_k_b, int c_ld, int split_k, int m_tiles,
+    typename DsCondType<P2P_PUSH, DsP2pEpilogueArgs, DsEmptyP2pArgs>::type p2p) {
     constexpr int NT = NWARPS * 8;
     constexpr int THREADS = NWARPS * KWARPS * 32;
     constexpr int A_ROWS = M_TILE;
@@ -595,6 +647,8 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
         uint32_t is_last;
     };
     __shared__ alignas(128) SmemUnion smem;
+    __shared__ uint32_t s_p2p_epoch;
+    __shared__ uint4 s_p2p_out[P2P_PUSH ? M_TILE : 1][P2P_PUSH ? 2 : 1];
 
     const int k_tiles = k >> 7;
     const int k_blks = k >> 5;
@@ -921,6 +975,65 @@ __global__ void __launch_bounds__(NWARPS * KWARPS * 32) sm120_mxfp8_smallm_swizz
                 }
             }
             __syncthreads();
+        }
+        ds_pdl_trigger();
+        return;
+    }
+
+    if constexpr (P2P_PUSH) {
+        static_assert(!SPLIT_K_OUT && NT == 16 && M_ITERS == 1 && (M_TILE == 8 || M_TILE == 16),
+                      "P2P_PUSH requires NW2_KW2, non-split-K, M_TILE in {8, 16}");
+
+        if (tid == 0) {
+            s_p2p_epoch = sm120_ld_acquire_gpu_u32(&p2p.my_ctrl[0]) + 1u;
+        }
+        if (kw == 0) {
+            const int col_u32 = nw * 4 + kg;
+            if (g < m) {
+                __nv_bfloat162 out_lo = __floats2bfloat162_rn(d0[0], d1[0]);
+                reinterpret_cast<uint32_t*>(&s_p2p_out[g][0])[col_u32] =
+                    *reinterpret_cast<const uint32_t*>(&out_lo);
+            }
+            if (!M_LE_8 && g + 8 < m) {
+                __nv_bfloat162 out_hi = __floats2bfloat162_rn(d2[0], d3[0]);
+                reinterpret_cast<uint32_t*>(&s_p2p_out[g + 8][0])[col_u32] =
+                    *reinterpret_cast<const uint32_t*>(&out_hi);
+            }
+        }
+        __syncthreads();
+
+        const uint32_t epoch = s_p2p_epoch;
+        const uint32_t slot = epoch & 1u;
+        if (tid < m * 2) {
+            const int r = tid >> 1;
+            const int half = tid & 1;
+            const uint4 v = s_p2p_out[r][half];
+            const size_t col_off = static_cast<size_t>(cta_n0) + static_cast<size_t>(half << 3);
+            *reinterpret_cast<uint4*>(c_bf16 + static_cast<size_t>(r) * c_ld + col_off) = v;
+
+            const size_t peer_byte_off =
+                static_cast<size_t>(p2p.rank) * p2p.peer_stride_bytes
+                + (static_cast<size_t>(r) * n + col_off) * sizeof(uint16_t);
+            for (int step = 1; step < p2p.n_gpus; ++step) {
+                int peer = p2p.rank + step;
+                if (peer >= p2p.n_gpus) peer -= p2p.n_gpus;
+                *reinterpret_cast<uint4*>(p2p.peer_recv[peer][slot] + peer_byte_off) = v;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            __threadfence_system();
+            const uint32_t done = sm120_atom_add_acq_rel_gpu_u32(&p2p.my_ctrl[1], 1u) + 1u;
+            if (done == gridDim.x) {
+                p2p.my_ctrl[1] = 0u;
+                sm120_st_release_gpu_u32(&p2p.my_ctrl[0], epoch);
+                for (int step = 1; step < p2p.n_gpus; ++step) {
+                    int peer = p2p.rank + step;
+                    if (peer >= p2p.n_gpus) peer -= p2p.n_gpus;
+                    sm120_st_release_sys_u32(&p2p.peer_flags[peer][p2p.rank], epoch);
+                }
+            }
         }
         ds_pdl_trigger();
         return;
@@ -1437,28 +1550,28 @@ static inline cudaError_t dispatch_sm120_mxfp8_smallm_mtile(
         return ds_launch_pdl(
             sm120_mxfp8_smallm_swizzled_sk_kernel<NWARPS, KWARPS, 4, 8, SPLIT_K_OUT>, grid, 128, 0, st,
             a_fp8, a_sf_sw, b_fp8, b_sf_sw, c_bf16, part_f32, splitk_sem,
-            m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, 1);
+            m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, 1, DsEmptyP2pArgs{});
     }
     if (m <= 16) {
         dim3 grid(n_tiles, SPLIT_K_OUT ? split_k : 1);
         return ds_launch_pdl(
             sm120_mxfp8_smallm_swizzled_sk_kernel<NWARPS, KWARPS, 4, 16, SPLIT_K_OUT>, grid, 128, 0, st,
             a_fp8, a_sf_sw, b_fp8, b_sf_sw, c_bf16, part_f32, splitk_sem,
-            m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, 1);
+            m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, 1, DsEmptyP2pArgs{});
     }
     if (m > 32 && m <= 64 && sm120_mxfp8_m64_enabled()) {
         dim3 grid(n_tiles, SPLIT_K_OUT ? split_k : 1);
         return ds_launch_pdl(
             sm120_mxfp8_smallm_swizzled_sk_kernel<NWARPS, KWARPS, 3, 64, SPLIT_K_OUT>, grid, 128, 0, st,
             a_fp8, a_sf_sw, b_fp8, b_sf_sw, c_bf16, part_f32, splitk_sem,
-            m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, 1);
+            m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, 1, DsEmptyP2pArgs{});
     }
     const int m_tiles = (m + 31) >> 5;
     dim3 grid(n_tiles * m_tiles, SPLIT_K_OUT ? split_k : 1);
     return ds_launch_pdl(
         sm120_mxfp8_smallm_swizzled_sk_kernel<NWARPS, KWARPS, 4, 32, SPLIT_K_OUT>, grid, 128, 0, st,
         a_fp8, a_sf_sw, b_fp8, b_sf_sw, c_bf16, part_f32, splitk_sem,
-        m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, m_tiles);
+        m, n, k, pad_k_a, k_full, k_start, pad_k_b, out_ld, split_k, m_tiles, DsEmptyP2pArgs{});
 }
 
 static inline cudaError_t launch_sm120_mxfp8_smallm_swizzled(
@@ -4589,6 +4702,98 @@ int ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant(
     return ds_cublaslt_mxfp8_gemm_bf16(
         o_lora_scratch_bf16, wo_b_fp8, wo_b_scale_swizzled, out_bf16,
         m, out_dim, n_total, stream);
+}
+
+// Wave 70C-2B: Fused grouped wo_a -> MXFP8 + wo_b_tp with fused lossless native BF16 1-shot BAR1 PCIe P2P
+// push directly in the wo_b_tp epilogue (`m <= SAGE_WOB_P2P_FUSED`, default 8, tunable up to 16).
+// Sets `*out_did_p2p_push = 1` when BAR1 push + peer_flags release occurred (caller then passes `src_mode = 3`
+// to `ds_p2p_allreduce_hc_post_norm_5120_bf16`), or `0` on exact fallback.
+int ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant_p2p(
+    const uint8_t* wo_a_fp8,
+    const uint8_t* wo_a_scale_swizzled,
+    const uint8_t* wo_b_fp8,
+    const uint8_t* wo_b_scale_swizzled,
+    uint16_t* o_lora_scratch_bf16,
+    uint16_t* out_bf16,
+    int m,
+    int o_groups,
+    int o_lora_rank,
+    int group_in_dim,
+    int out_dim,
+    int p2p_rank,
+    int* out_did_p2p_push,
+    ds_stream_t stream) {
+    if (out_did_p2p_push) *out_did_p2p_push = 0;
+    if (m <= 0 || out_dim <= 0) return 0;
+    const int n_total = o_groups * o_lora_rank;
+#ifndef DS_ENABLE_TCGEN05
+    const int max_p2p_m = sm120_wob_p2p_fused_max_m();
+    DsP2pEpilogueArgs p2p{};
+    if (max_p2p_m > 0
+        && p2p_rank >= 0
+        && m >= 1 && m <= max_p2p_m && m <= 16
+        && out_dim == 5120
+        && o_groups > 0 && o_lora_rank > 0 && group_in_dim > 0 && n_total > 0
+        && sm120_mxfp8_smallm_v2_enabled() && sm120_mxfp8_single_sk_enabled()
+        && sm120_mxfp8_smallm_mode() == 1
+        && m <= sm120_mxfp8_smallm_max_m(n_total, group_in_dim)
+        && m <= sm120_mxfp8_smallm_max_m(out_dim, n_total)
+        && (o_lora_rank & 127) == 0 && (group_in_dim & 127) == 0
+        && (out_dim & 15) == 0 && (n_total & 31) == 0
+        && ds_p2p_get_epilogue_args(p2p_rank, &p2p) == 0
+        && static_cast<size_t>(m) * static_cast<size_t>(out_dim) * sizeof(uint16_t) <= p2p.peer_stride_bytes) {
+        lt_ctx().ensure_init();
+        auto st = static_cast<cudaStream_t>(stream);
+        const size_t ws_sz = lt_ctx().ws_bytes;
+        const int m_tiles = sm120_mxfp8_m_tiles(m);
+        const int k_blks_out = n_total >> 5;
+        const int pad_m_out = ((m + 127) / 128) * 128;
+        const int base_ctas = (o_lora_rank >> 4) * o_groups * m_tiles;
+        const int k_tiles = group_in_dim >> 7;
+        const int split_k = choose_sm120_split_k(
+            base_ctas, k_tiles, m, n_total, ws_sz, lt_ctx().sm_count);
+        const bool fits_buffers =
+            (m_tiles == 1)
+            && (static_cast<size_t>(split_k) * m * n_total * sizeof(float) <= ws_sz)
+            && (static_cast<size_t>(m) * n_total <= 256ULL * 8192ULL)
+            && (static_cast<size_t>(pad_m_out) * k_blks_out <= 256ULL * 256ULL)
+            && (m_tiles * k_blks_out <= SM120_MAX_SPLITK_SEM);
+        if (fits_buffers) {
+            const int k_blks = group_in_dim >> 5;
+            const int pad_k = ((k_blks + 3) / 4) * 4;
+            float* part_f32 = static_cast<float*>(lt_ctx().workspace[0]);
+            cudaError_t err = dispatch_sm120_mxfp8_grouped_mtile<2, 2, true, true>(
+                lt_ctx().act_fp8, lt_ctx().act_sf, wo_a_fp8, wo_a_scale_swizzled,
+                nullptr, lt_ctx().act_fp8_wob, lt_ctx().act_sf_wob, part_f32, lt_ctx().splitk_sem[0],
+                m, o_groups, 0, o_lora_rank, group_in_dim, pad_k, split_k, st);
+            if (err != cudaSuccess) return static_cast<int>(err);
+
+            const int k_blks_wob = n_total >> 5;
+            const int pad_k_wob = ((k_blks_wob + 3) / 4) * 4;
+            const int n_tiles = out_dim >> 4;
+            dim3 grid(n_tiles, 1);
+            if (m <= 8) {
+                err = ds_launch_pdl(
+                    sm120_mxfp8_smallm_swizzled_sk_kernel<2, 2, 4, 8, false, true>, grid, 128, 0, st,
+                    lt_ctx().act_fp8_wob, lt_ctx().act_sf_wob, wo_b_fp8, wo_b_scale_swizzled,
+                    out_bf16, static_cast<float*>(nullptr), static_cast<uint32_t*>(nullptr),
+                    m, out_dim, n_total, pad_k_wob, n_total, 0, pad_k_wob, out_dim, 1, 1, p2p);
+            } else {
+                err = ds_launch_pdl(
+                    sm120_mxfp8_smallm_swizzled_sk_kernel<2, 2, 4, 16, false, true>, grid, 128, 0, st,
+                    lt_ctx().act_fp8_wob, lt_ctx().act_sf_wob, wo_b_fp8, wo_b_scale_swizzled,
+                    out_bf16, static_cast<float*>(nullptr), static_cast<uint32_t*>(nullptr),
+                    m, out_dim, n_total, pad_k_wob, n_total, 0, pad_k_wob, out_dim, 1, 1, p2p);
+            }
+            if (err != cudaSuccess) return static_cast<int>(err);
+            if (out_did_p2p_push) *out_did_p2p_push = 1;
+            return 0;
+        }
+    }
+#endif
+    return ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant(
+        wo_a_fp8, wo_a_scale_swizzled, wo_b_fp8, wo_b_scale_swizzled,
+        o_lora_scratch_bf16, out_bf16, m, o_groups, o_lora_rank, group_in_dim, out_dim, stream);
 }
 
 // Wave 23B: TP-sliced grouped wo_a over compact local groups [0..local_groups) mapped to

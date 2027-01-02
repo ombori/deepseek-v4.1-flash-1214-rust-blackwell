@@ -2179,6 +2179,23 @@ pub mod ffi {
             out_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Wave 70C-2B: Fused grouped `wo_a` + `wo_b_tp` with lossless native BF16 1-shot BAR1 PCIe P2P push in epilogue.
+        pub fn ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant_p2p(
+            wo_a_fp8: *const u8,
+            wo_a_scale_swizzled: *const u8,
+            wo_b_fp8: *const u8,
+            wo_b_scale_swizzled: *const u8,
+            o_lora_scratch_bf16: *mut u16,
+            out_bf16: *mut u16,
+            m: i32,
+            o_groups: i32,
+            o_lora_rank: i32,
+            group_in_dim: i32,
+            out_dim: i32,
+            p2p_rank: i32,
+            out_did_p2p_push: *mut i32,
+            stream: DsStream,
+        ) -> i32;
         /// Wave 23B: TP-sliced grouped `wo_a` projection over compact local groups `[0..local_groups)`.
         pub fn ds_cublaslt_grouped_wo_a_mxfp8_prequant_slice(
             wo_a_fp8: *const u8,

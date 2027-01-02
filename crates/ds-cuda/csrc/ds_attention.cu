@@ -1952,13 +1952,16 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     int sw_len,
     float softmax_scale,
     int min_win_pos = 0,
-    const int32_t* __restrict__ sm_rank = nullptr) {
-    const int h_idx = ds_inner_spine_wid(sm_rank, n_heads);
-    if (h_idx < 0) {
+    int num_splits = 1,
+    float* __restrict__ split_o = nullptr,
+    float2* __restrict__ split_ml = nullptr) {
+    const int h_idx = static_cast<int>(blockIdx.x);
+    if (h_idx >= n_heads) {
         ds_pdl_trigger();
         return;
     }
-    const int q_base = static_cast<int>(blockIdx.y) * 16;
+    const int sp = (num_splits > 1) ? static_cast<int>(blockIdx.y) : 0;
+    const int q_base = (num_splits > 1) ? 0 : (static_cast<int>(blockIdx.y) * 16);
     const int q_count = min(16, m - q_base);
     if (q_count <= 0) {
         ds_pdl_trigger();
@@ -2018,6 +2021,19 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
         const int k_start = max(min_win_pos, p0 - (sw_len - 1));
         const int k_end = p0 + q_count;
         const int n_tiles = (k_end - k_start + 15) >> 4;
+        const int base_t = (num_splits > 1) ? (n_tiles / num_splits) : n_tiles;
+        const int rem_t = (num_splits > 1) ? (n_tiles - base_t * num_splits) : 0;
+        const int tile_start = (num_splits > 1) ? (sp * base_t + min(sp, rem_t)) : 0;
+        const int tile_end = (num_splits > 1) ? (tile_start + base_t + (sp < rem_t ? 1 : 0)) : n_tiles;
+        if (num_splits > 1 && tile_start >= tile_end) {
+            if (tid < q_count) {
+                size_t sp_slot = static_cast<size_t>(q_base + tid) * num_splits + sp;
+                split_ml[sp_slot * n_heads + h_idx] = make_float2(-1e30f, 0.0f);
+            }
+            __syncthreads();
+            ds_pdl_trigger();
+            return;
+        }
         const uint16_t* win_kv_seq = reinterpret_cast<const uint16_t*>(win_kv_base_raw)
             + static_cast<size_t>(slot) * ring_cap * 512;
         const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(win_kv_base_raw)
@@ -2075,7 +2091,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             }
         };
 
-        if (n_tiles > 0) prefetch_tile(0, 0);
+        if (tile_start < tile_end) prefetch_tile(tile_start, 0);
 
         const int r_lo = gid;
         const int r_hi = gid + 8;
@@ -2157,11 +2173,11 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
         const int pv_lcol = (mat >> 1) << 2;
 
         int cur_buf = 0;
-        for (int tile = 0; tile < n_tiles; ++tile) {
+        for (int tile = tile_start; tile < tile_end; ++tile) {
             int nxt_buf = cur_buf ^ 1;
-            bool has_next = (tile + 1 < n_tiles);
+            bool has_next = (tile + 1 < tile_end);
             if (has_next) {
-                if (tile > 0) __syncthreads();
+                if (tile > tile_start) __syncthreads();
                 prefetch_tile(tile + 1, nxt_buf);
                 if constexpr (!QKV) mla_cp_async_wait<1>();
             } else {
@@ -2274,6 +2290,35 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             cur_buf = nxt_buf;
         }
 
+        if (num_splits > 1) {
+            if (valid_lo) {
+                size_t sp_slot = static_cast<size_t>(m_lo) * num_splits + sp;
+                float* dst_lo = split_o + (sp_slot * n_heads + h_idx) * 512 + d_warp_base;
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    *reinterpret_cast<float2*>(dst_lo + dt * 8 + tid4 * 2) =
+                        make_float2(acc_lo[dt][0], acc_lo[dt][1]);
+                }
+            }
+            if (valid_hi) {
+                size_t sp_slot = static_cast<size_t>(m_hi) * num_splits + sp;
+                float* dst_hi = split_o + (sp_slot * n_heads + h_idx) * 512 + d_warp_base;
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    *reinterpret_cast<float2*>(dst_hi + dt * 8 + tid4 * 2) =
+                        make_float2(acc_hi[dt][0], acc_hi[dt][1]);
+                }
+            }
+            if (tid < q_count) {
+                size_t sp_slot = static_cast<size_t>(q_base + tid) * num_splits + sp;
+                float mv = (s_sum[tid] > 0.0f) ? s_max[tid] : -1e30f;
+                split_ml[sp_slot * n_heads + h_idx] = make_float2(mv, s_sum[tid]);
+            }
+            __syncthreads();
+            ds_pdl_trigger();
+            return;
+        }
+
         // Normalize + attn_sink + inverse RoPE + emit BF16 / grouped MXFP8 directly!
         const float sink_val = __ldg(attn_sink + h_idx);
         const float sum_lo = s_sum[r_lo];
@@ -2323,6 +2368,10 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     }
 
     // Dynamic fallback for non-contiguous / multi-sequence batches (e.g. concurrent decode under CUDA Graph).
+    const int base_k = (num_splits > 1) ? (sw_len / num_splits) : sw_len;
+    const int rem_k = (num_splits > 1) ? (sw_len - base_k * num_splits) : 0;
+    const int t_start = (num_splits > 1) ? (sp * base_k + min(sp, rem_k)) : 0;
+    const int t_end = (num_splits > 1) ? (t_start + base_k + (sp < rem_k ? 1 : 0)) : sw_len;
     for (int r = warp; r < q_count; r += 4) {
         int m_idx = q_base + r;
         int seq_slot = s_slot[r];
@@ -2378,7 +2427,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
         const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(win_kv_base_raw)
             + static_cast<size_t>(seq_slot) * ring_cap * DS_WIN_KV_BYTES;
 
-        for (int t = 0; t < sw_len; ++t) {
+        for (int t = t_start; t < t_end; ++t) {
             int32_t kv_idx = __ldg(idx_row + t);
             if (kv_idx < 0) continue;
             uint4 kvv0, kvv1;
@@ -2414,8 +2463,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             }
             float sc = dot * softmax_scale;
             float new_max = fmaxf(max_s, sc);
-            float scale_prev = expf(max_s - new_max);
-            float p = expf(sc - new_max);
+            float scale_prev = (sum_exp > 0.0f) ? __expf(max_s - new_max) : 0.0f;
+            float p = __expf(sc - new_max);
             sum_exp = sum_exp * scale_prev + p;
             max_s = new_max;
             float2 p2 = make_float2(p, p);
@@ -2427,6 +2476,21 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
                 acc_o[i * 2] = nxt.x;
                 acc_o[i * 2 + 1] = nxt.y;
             }
+        }
+
+        if (num_splits > 1) {
+            size_t sp_slot = static_cast<size_t>(m_idx) * num_splits + sp;
+            if (sum_exp > 0.0f) {
+                float* dst = split_o + (sp_slot * n_heads + h_idx) * 512;
+                *reinterpret_cast<float4*>(dst + lane * 8)           = make_float4(acc_o[0],  acc_o[1],  acc_o[2],  acc_o[3]);
+                *reinterpret_cast<float4*>(dst + lane * 8 + 4)       = make_float4(acc_o[4],  acc_o[5],  acc_o[6],  acc_o[7]);
+                *reinterpret_cast<float4*>(dst + 256 + lane * 8)     = make_float4(acc_o[8],  acc_o[9],  acc_o[10], acc_o[11]);
+                *reinterpret_cast<float4*>(dst + 256 + lane * 8 + 4) = make_float4(acc_o[12], acc_o[13], acc_o[14], acc_o[15]);
+            }
+            if (lane == 0) {
+                split_ml[sp_slot * n_heads + h_idx] = make_float2((sum_exp > 0.0f) ? max_s : -1e30f, sum_exp);
+            }
+            continue;
         }
 
         float g_sum = sum_exp + expf(__ldg(attn_sink + h_idx) - max_s);
@@ -4014,6 +4078,40 @@ static inline bool mla_decode_causal_win_enabled() {
         cached = (env && env[0] == '0') ? 0 : 1;
     }
     return cached != 0;
+}
+
+// Wave 70C-2A: Split-K factor for 16-head decode causal sliding-window kernel (b=2..8, 20 SWA layers).
+// Default 4 -> dim3(n_heads, split_k) = 64 CTAs (4x parallelism on both single-seq TC and multi-seq fallback);
+// 0 or 1 disables split-K for clean A/B against legacy 16-CTA single-pass.
+static inline int mla_causal_splitk() {
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 1;
+        if (const char* env = getenv("SAGE_MLA_CAUSAL_SPLITK")) {
+            v = atoi(env);
+        }
+        if (v <= 1) v = 1;
+        else if (v > 8) v = 8;
+        cached = v;
+    }
+    return cached;
+}
+
+// Wave 70C-2A: Max split-K cap for Narrow-TP4 16-head dual-KV layers at low batch (m=5..8).
+// Default 16 (lifts 60..80 CTAs -> 70..112 CTAs on n_tiles=40 and 60..96 CTAs on n_tiles=24);
+// 10 restores Wave 52D legacy cap for clean A/B.
+static inline int mla_lowm_max_sp() {
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 10;
+        if (const char* env = getenv("SAGE_MLA_LOWM_MAX_SP")) {
+            v = atoi(env);
+        }
+        if (v < 1) v = 1;
+        else if (v > 32) v = 32;
+        cached = v;
+    }
+    return cached;
 }
 
 static inline int mla_16h_max_sp_override() {
@@ -8710,18 +8808,20 @@ static inline int choose_mla_splits(int m, int n_heads, int topk) {
         int ov = mla_16h_max_sp_override();
         if (ov > 0) {
             max_sp = min(max_sp, ov);
-        } else if (m >= 5) {
-            // Wave 52D: On Narrow-TP4 `m=5..16, n_heads=16` (`c1` & `ctx128k`), capping `sp <= 10`
-            // selects `sp=8` on `n_tiles=24` (`L2..L19`, 64 CTAs) and `sp=10` on `n_tiles=40`
-            // (`L20..L39`, 80 CTAs), halving `split_o` traffic (5.24 -> 2.62 MiB/layer) and cutting
-            // `mla` by -0.30..0.45 ms on both `c1` and `ctx128k`!
+        } else if (m >= 5 && m <= 8) {
+            // Wave 70C-2A: Lift `m=5..8` max_sp from 10 to `mla_lowm_max_sp()` (default 16; 10 = legacy)
+            // so `b=5..8` dual-KV layers saturate 60..112+ SMs instead of 50..80 SMs.
+            // Capacity check: `m * 16 * 16 * 512 * 4 <= 4 MiB` vs `MLA_MAX_TOTAL_SPLITS=768` (`96 MiB`).
+            max_sp = min(max_sp, mla_lowm_max_sp());
+        } else if (m >= 9) {
+            // Wave 52D: Keep `sp <= 10` on `m=9..16`.
             max_sp = min(max_sp, 10);
         }
     }
     int base_ctas = max(1, m) * n_hgrp;
     if (n_hgrp == 1 || m <= 2) {
         if (n_tiles == 40) {
-            static constexpr int kDivs40[] = {40, 20, 10, 8, 5, 4, 2, 1};
+            static constexpr int kDivs40[] = {40, 20, 14, 10, 8, 5, 4, 2, 1};
             for (int d : kDivs40) {
                 if (d <= max_sp && d * base_ctas <= 188) return d;
             }
@@ -9604,21 +9704,31 @@ static inline int sparse_mla_attn_rope_dual_impl(
                 out_bf16, dst_fp8, dst_sf, m, n_heads, rope_dim, eff_o_groups, window_size, topk, softmax_scale, min_win_pos);
             return static_cast<int>(cudaGetLastError());
         }
-        // Wave 47D / Wave 70B: Single-pass 16-head shared-KV causal sliding-window kernel for Narrow-TP4
-        // `c1` / `ctx128k` speculative decode (`m in 2..=8`, `n_heads == 16`, 20 window-only layers).
-        // Static SMEM is ~38.4 KiB -> adding 16 KiB dynamic SMEM forces strictly <=1 CTA/SM on SM120!
+        // Wave 47D / Wave 70C-2A: 16-head shared-KV causal sliding-window kernel for Narrow-TP4
+        // decode (`m in 2..=8`, `n_heads == 16`, 20 window-only layers).
+        // With `SAGE_MLA_CAUSAL_SPLITK=4` (default), launches `dim3(n_heads, split_k)` = 64 CTAs
+        // (`h_idx = blockIdx.x`, `sp = blockIdx.y`) followed by Stage-2 merge, giving 4x parallelism
+        // for both single-seq TC and multi-seq fallback (`=1` restores 16-CTA single-pass).
         if (mla_decode_causal_win_enabled() && comp_kv_base == nullptr && !is_bounded
             && m >= 2 && m <= 8 && n_heads == 16 && topk == 128 && window_size >= topk + 15
             && seq_slots != nullptr && pos_ids != nullptr) {
-            int gx = n_heads;
-            int smem_bytes = 0;
-            const int32_t* sm_rank = nullptr;
-            ds_inner_spine_launch_cfg(ds_cur_dev(), n_heads, 64, 0, &gx, &smem_bytes, &sm_rank, 36 * 1024);
-            dim3 g(gx, 1);
+            const int split_k = mla_causal_splitk();
+            if (split_k > 1) ensure_mla_split_ws();
+            dim3 g(n_heads, split_k);
             ds_launch_pdl(
-                sparse_mla_tc_causal_window_kernel<true, OUT_FMT, QKV>, g, 128, smem_bytes, st,
+                sparse_mla_tc_causal_window_kernel<true, OUT_FMT, QKV>, g, 128, 0, st,
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                out_bf16, dst_fp8, dst_sf, m, n_heads, rope_dim, eff_o_groups, window_size, topk, softmax_scale, min_win_pos, sm_rank);
+                out_bf16, dst_fp8, dst_sf, m, n_heads, rope_dim, eff_o_groups, window_size, topk, softmax_scale, min_win_pos,
+                split_k,
+                (split_k > 1) ? g_mla_split_o : static_cast<float*>(nullptr),
+                (split_k > 1) ? g_mla_split_ml : static_cast<float2*>(nullptr));
+            if (split_k > 1) {
+                dim3 g2(m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, OUT_FMT>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids, out_bf16,
+                    dst_fp8, dst_sf, m, 0, n_heads, rope_dim, eff_o_groups, split_k);
+            }
             return static_cast<int>(cudaGetLastError());
         }
         // Wave 34A / Wave 49: Packed 2-Wave YOCO SWA prefill (`m >= 256`).

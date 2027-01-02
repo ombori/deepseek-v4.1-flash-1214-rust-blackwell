@@ -4611,6 +4611,7 @@ impl Gb300ModelRunner {
         let pad_k_woa = ((group_in_dim >> 5) + 3) / 4 * 4;
         let wo_a_w_off = my_g_start * ds41::O_LORA_RANK * group_in_dim;
         let wo_a_sf_off = ((my_g_start * ds41::O_LORA_RANK) >> 7) * (pad_k_woa >> 2) * 512;
+        let mut did_p2p_push: i32 = 0;
         if let Some(nv) = narrow_wo_a_nv {
             let wo_a_nv_w_off = my_g_start * ds41::O_LORA_RANK * (group_in_dim / 2);
             let wo_a_nv_sf_off = my_g_start * ds41::O_LORA_RANK * (group_in_dim / 16);
@@ -4689,31 +4690,61 @@ impl Gb300ModelRunner {
                 )?;
             }
         } else if let Some(ref w_tp) = layer.wo_b_tp {
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "aligned group slice offsets into wo_a weight/scales and fused wo_a->MXFP8->wo_b launch are one stream op"
-                )]
-                // SAFETY: `act_fp8/act_sf` holds compact `[0..my_g_count)` groups from local MLA above;
-                // `wo_b_tp` is boot-time K-sliced `[5120, my_g_count * O_LORA_RANK]`.
-                unsafe {
-                    ffi::ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant(
-                        layer.wo_a.weight.as_ptr().add(wo_a_w_off),
-                        layer.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
-                        w_tp.weight.as_ptr(),
-                        w_tp.scale_swizzled.as_ptr(),
-                        self.scratch.o_lora.as_ptr().cast_mut(),
-                        sub_out_p,
-                        count_i32(b),
-                        count_i32(my_g_count),
-                        count_i32(ds41::O_LORA_RANK),
-                        count_i32(group_in_dim),
-                        count_i32(w_tp.n),
-                        s,
-                    )
-                },
-                "narrow_tp_grouped_wo_a_wo_b_tp",
-            )?;
+            if fused_ar_norm && b <= 16 && self.ep_size >= 2 {
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "aligned group slice offsets into wo_a weight/scales and fused wo_a->MXFP8->wo_b+P2P launch are one stream op"
+                    )]
+                    // SAFETY: `act_fp8/act_sf` holds compact `[0..my_g_count)` groups from local MLA above;
+                    // `wo_b_tp` is boot-time K-sliced `[5120, my_g_count * O_LORA_RANK]`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant_p2p(
+                            layer.wo_a.weight.as_ptr().add(wo_a_w_off),
+                            layer.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
+                            w_tp.weight.as_ptr(),
+                            w_tp.scale_swizzled.as_ptr(),
+                            self.scratch.o_lora.as_ptr().cast_mut(),
+                            sub_out_p,
+                            count_i32(b),
+                            count_i32(my_g_count),
+                            count_i32(ds41::O_LORA_RANK),
+                            count_i32(group_in_dim),
+                            count_i32(w_tp.n),
+                            count_i32(self.ep_rank),
+                            &raw mut did_p2p_push,
+                            s,
+                        )
+                    },
+                    "narrow_tp_grouped_wo_a_wo_b_tp_p2p",
+                )?;
+            } else {
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "aligned group slice offsets into wo_a weight/scales and fused wo_a->MXFP8->wo_b launch are one stream op"
+                    )]
+                    // SAFETY: `act_fp8/act_sf` holds compact `[0..my_g_count)` groups from local MLA above;
+                    // `wo_b_tp` is boot-time K-sliced `[5120, my_g_count * O_LORA_RANK]`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant(
+                            layer.wo_a.weight.as_ptr().add(wo_a_w_off),
+                            layer.wo_a.scale_swizzled.as_ptr().add(wo_a_sf_off),
+                            w_tp.weight.as_ptr(),
+                            w_tp.scale_swizzled.as_ptr(),
+                            self.scratch.o_lora.as_ptr().cast_mut(),
+                            sub_out_p,
+                            count_i32(b),
+                            count_i32(my_g_count),
+                            count_i32(ds41::O_LORA_RANK),
+                            count_i32(group_in_dim),
+                            count_i32(w_tp.n),
+                            s,
+                        )
+                    },
+                    "narrow_tp_grouped_wo_a_wo_b_tp",
+                )?;
+            }
         } else {
             check_cuda(
                 #[expect(
@@ -4767,8 +4798,10 @@ impl Gb300ModelRunner {
         };
         if fused_ar_norm && b <= 16 {
             self.ev_join_attn.wait_on(stream)?;
+            let attn_ar_src_mode = if did_p2p_push != 0 { 3 } else { 0 };
             check_cuda(
-                // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers when `shared_w13` uses MXFP8.
+                // SAFETY: live device buffers; `out_extra=4` writes prequant MXFP8 into `aux` buffers when `shared_w13` uses MXFP8;
+                // `src_mode=3` runs receive-only lossless BF16 1-shot AR after `wo_b_tp` epilogue BAR1 push.
                 unsafe {
                     ffi::ds_p2p_allreduce_hc_post_norm_5120_bf16(
                         count_i32(self.ep_rank),
@@ -4778,7 +4811,7 @@ impl Gb300ModelRunner {
                         std::ptr::null(),
                         0,
                         0,
-                        0,
+                        attn_ar_src_mode,
                         h_a,
                         post_mix_p,
                         comb_mix_p,

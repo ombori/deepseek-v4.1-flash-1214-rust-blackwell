@@ -1369,6 +1369,22 @@ int ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant(
     int out_dim,
     ds_stream_t stream);
 
+int ds_cublaslt_grouped_wo_a_wo_b_mxfp8_prequant_p2p(
+    const uint8_t* wo_a_fp8,
+    const uint8_t* wo_a_scale_swizzled,
+    const uint8_t* wo_b_fp8,
+    const uint8_t* wo_b_scale_swizzled,
+    uint16_t* o_lora_scratch_bf16,
+    uint16_t* out_bf16,
+    int m,
+    int o_groups,
+    int o_lora_rank,
+    int group_in_dim,
+    int out_dim,
+    int p2p_rank,
+    int* out_did_p2p_push,
+    ds_stream_t stream);
+
 int ds_cublaslt_grouped_wo_a_mxfp8_prequant_slice(
     const uint8_t* wo_a_fp8,
     const uint8_t* wo_a_scale_swizzled,
@@ -2809,6 +2825,19 @@ int ds_p2p_allreduce_add_f32_to_bf16(
     uint16_t* dst_bf16,
     int n_elems,
     ds_stream_t stream);
+#define DS_P2P_EPILOGUE_MAX_GPUS 16
+
+typedef struct {
+    int rank;
+    int n_gpus;
+    uint8_t* peer_recv[DS_P2P_EPILOGUE_MAX_GPUS][2];
+    uint32_t* peer_flags[DS_P2P_EPILOGUE_MAX_GPUS];
+    uint32_t* my_ctrl;
+    size_t peer_stride_bytes;
+} DsP2pEpilogueArgs;
+
+int ds_p2p_get_epilogue_args(int rank, DsP2pEpilogueArgs* out);
+
 uint32_t* ds_p2p_get_w2_ctrl_ptr(int rank);
 int ds_p2p_allreduce_hc_post_norm_5120_bf16(
     int rank,

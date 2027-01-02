@@ -7410,47 +7410,103 @@ impl Gb300ModelRunner {
                 sync_ms = t.elapsed().as_secs_f64() * 1e3;
             }
         } else if graph_hit {
-            {
-                let launch_st = if use_gc_dec {
-                    &self.gc_compute_stream
-                } else {
-                    &self.stream
-                };
-                self.dp_scratch.as_ref().expect("checked Some").graphs[&gkey].launch(launch_st)?;
-                let _ = launch_st.is_idle();
-            }
+            // Wave 70D Deadlock Fix: Under CUDA 13.5, `cuGraphLaunch` on a large 40-layer PDL
+            // graph can block inside the driver waiting for GPU pushbuffer space while Layer 1's
+            // `wait_uva_flag_u32_kernel` is already spinning on `d_engram_ready`.
+            // - For `exec_b_global <= 64`, gather Engram eagerly BEFORE `launch` (~5–15 us, zero
+            //   thread-spawn tax, zero GPU spin cycles).
+            // - For `exec_b_global > 64`, overlap Engram gather on a scoped thread concurrently
+            //   with `graphs[&gkey].launch(launch_st)` so `uva_store_release` ALWAYS fires even
+            //   if `cuGraphLaunch` blocks inside the driver!
+            let launch_st = if use_gc_dec {
+                &self.gc_compute_stream
+            } else {
+                &self.stream
+            };
+            let graph = &self.dp_scratch.as_ref().expect("checked Some").graphs[&gkey];
             if let (Some(ptrs), Some(hasher)) =
                 (self.engram_table_ptrs, self.engram_hasher.as_deref())
             {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                let mut guard = EngramFlagGuard {
-                    ready_ptr: rp,
-                    epoch,
-                    done0: false,
-                    done1: false,
-                };
-                let te0 = prof_enabled.then(std::time::Instant::now);
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                if let Some(t) = te0 {
-                    eng0_ms = t.elapsed().as_secs_f64() * 1e3;
+                if exec_b_global <= 64 {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    let mut guard = EngramFlagGuard {
+                        ready_ptr: rp,
+                        epoch,
+                        done0: false,
+                        done1: false,
+                    };
+                    let te0 = prof_enabled.then(std::time::Instant::now);
+                    gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                    if let Some(t) = te0 {
+                        eng0_ms = t.elapsed().as_secs_f64() * 1e3;
+                    }
+                    // SAFETY: live portable pinned flag cell 0.
+                    unsafe {
+                        uva_store_release(rp, epoch);
+                    }
+                    guard.done0 = true;
+                    let te1 = prof_enabled.then(std::time::Instant::now);
+                    gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                    if let Some(t) = te1 {
+                        eng1_ms = t.elapsed().as_secs_f64() * 1e3;
+                    }
+                    // SAFETY: `d_engram_ready` holds 2 words.
+                    let rp1 = unsafe { rp.add(1) };
+                    // SAFETY: live portable pinned flag cell 1.
+                    unsafe {
+                        uva_store_release(rp1, epoch);
+                    }
+                    guard.done1 = true;
+                    graph.launch(launch_st)?;
+                    let _ = launch_st.is_idle();
+                } else {
+                    let engram_emb_uva = &mut self.scratch.engram_emb_uva;
+                    let d_engram_ready = &mut self.scratch.d_engram_ready;
+                    let (launch_res, engram_res): (Result<()>, Result<(f64, f64)>) =
+                        std::thread::scope(|sc| {
+                            let h = sc.spawn(|| -> Result<(f64, f64)> {
+                                let rp = d_engram_ready.as_mut_ptr();
+                                let mut guard = EngramFlagGuard {
+                                    ready_ptr: rp,
+                                    epoch,
+                                    done0: false,
+                                    done1: false,
+                                };
+                                let te0 = prof_enabled.then(std::time::Instant::now);
+                                gather_engram(0, ptrs, hasher, engram_emb_uva)?;
+                                let e0 = te0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                                // SAFETY: live portable pinned flag cell 0.
+                                unsafe {
+                                    uva_store_release(rp, epoch);
+                                }
+                                guard.done0 = true;
+                                let te1 = prof_enabled.then(std::time::Instant::now);
+                                gather_engram(1, ptrs, hasher, engram_emb_uva)?;
+                                let e1 = te1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                                // SAFETY: `d_engram_ready` holds 2 words.
+                                let rp1 = unsafe { rp.add(1) };
+                                // SAFETY: live portable pinned flag cell 1.
+                                unsafe {
+                                    uva_store_release(rp1, epoch);
+                                }
+                                guard.done1 = true;
+                                Ok((e0, e1))
+                            });
+                            let lr = graph.launch(launch_st);
+                            let _ = launch_st.is_idle();
+                            let er = h.join().unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("engram gather thread panicked"))
+                            });
+                            (lr, er)
+                        });
+                    let (e0, e1) = engram_res?;
+                    eng0_ms = e0;
+                    eng1_ms = e1;
+                    launch_res?;
                 }
-                // SAFETY: live portable pinned flag cell.
-                unsafe {
-                    uva_store_release(rp, epoch);
-                }
-                guard.done0 = true;
-                let te1 = prof_enabled.then(std::time::Instant::now);
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                if let Some(t) = te1 {
-                    eng1_ms = t.elapsed().as_secs_f64() * 1e3;
-                }
-                // SAFETY: `d_engram_ready` holds 2 words.
-                let rp1 = unsafe { rp.add(1) };
-                // SAFETY: live portable pinned flag cell.
-                unsafe {
-                    uva_store_release(rp1, epoch);
-                }
-                guard.done1 = true;
+            } else {
+                graph.launch(launch_st)?;
+                let _ = launch_st.is_idle();
             }
             let tp = prof_enabled.then(std::time::Instant::now);
             post_step_hook();
@@ -7458,19 +7514,15 @@ impl Gb300ModelRunner {
                 post_ms = t.elapsed().as_secs_f64() * 1e3;
             }
             let ts = prof_enabled.then(std::time::Instant::now);
-            if use_gc_dec {
-                self.gc_compute_stream.sync()?;
-            } else {
-                self.stream.sync()?;
-            }
+            launch_st.sync()?;
             if let Some(t) = ts {
                 sync_ms = t.elapsed().as_secs_f64() * 1e3;
             }
         } else {
             if use_gc_dec {
                 // SM-partitioned CUDA Green Context Decode (`172 Compute SMs` + `16 Comm SMs`):
-                // Pre-warm plans on GC streams, launch eager step asynchronously, overlap 100% of
-                // Engram gather behind Layers 0..13, then capture the GC CUDA Graph!
+                // Pre-warm plans on GC streams, gather Engram BEFORE launching eager kernels
+                // (prevents pushbuffer deadlock on `wait_uva_flag_u32`), then capture GC CUDA Graph!
                 let strip_limit = dp_single_wave_strip_limit(self.scratch.attn_strip_cap);
                 let attn_ag_halves = dp_use_attn_ag_overlap(
                     exec_b_global,
@@ -7494,21 +7546,6 @@ impl Gb300ModelRunner {
                     attn_ag_halves,
                     true,
                 )?;
-                self.record_dp_full_step(
-                    exec_local_b0,
-                    exec_b_global,
-                    0,
-                    &exec_rank_counts,
-                    lm_head_mode,
-                    skip_lm_head,
-                    encoder_only,
-                    false,
-                    false,
-                    can_sharded_sample && has_top_p,
-                    ctx_bucket,
-                    &self.gc_compute_stream,
-                )?;
-                let _ = self.gc_compute_stream.is_idle();
                 if let (Some(ptrs), Some(hasher)) =
                     (self.engram_table_ptrs, self.engram_hasher.as_deref())
                 {
@@ -7524,7 +7561,7 @@ impl Gb300ModelRunner {
                     if let Some(t) = te0 {
                         eng0_ms = t.elapsed().as_secs_f64() * 1e3;
                     }
-                    // SAFETY: live portable pinned flag cell.
+                    // SAFETY: live portable pinned flag cell 0.
                     unsafe {
                         uva_store_release(rp, epoch);
                     }
@@ -7536,7 +7573,7 @@ impl Gb300ModelRunner {
                     }
                     // SAFETY: `d_engram_ready` holds 2 words.
                     let rp1 = unsafe { rp.add(1) };
-                    // SAFETY: live portable pinned flag cell.
+                    // SAFETY: live portable pinned flag cell 1.
                     unsafe {
                         uva_store_release(rp1, epoch);
                     }
@@ -7554,6 +7591,21 @@ impl Gb300ModelRunner {
                         uva_store_release(rp1, epoch);
                     }
                 }
+                self.record_dp_full_step(
+                    exec_local_b0,
+                    exec_b_global,
+                    0,
+                    &exec_rank_counts,
+                    lm_head_mode,
+                    skip_lm_head,
+                    encoder_only,
+                    false,
+                    false,
+                    can_sharded_sample && has_top_p,
+                    ctx_bucket,
+                    &self.gc_compute_stream,
+                )?;
+                let _ = self.gc_compute_stream.is_idle();
                 let tp = prof_enabled.then(std::time::Instant::now);
                 post_step_hook();
                 if let Some(t) = tp {
