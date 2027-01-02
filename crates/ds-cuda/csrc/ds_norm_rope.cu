@@ -302,6 +302,88 @@ int ds_cuda_device_sync(void) {
     return static_cast<int>(cudaDeviceSynchronize());
 }
 
+static inline cudaAccessProperty ds_map_access_property(int prop) {
+    switch (prop) {
+        case 1:
+            return cudaAccessPropertyStreaming;
+        case 2:
+            return cudaAccessPropertyPersisting;
+        case 0:
+        default:
+            return cudaAccessPropertyNormal;
+    }
+}
+
+int ds_cuda_device_set_persisting_l2(
+    size_t req_bytes,
+    size_t* out_set_bytes,
+    size_t* out_max_persist_bytes,
+    size_t* out_max_window_bytes) {
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    cudaDeviceProp prop{};
+    err = cudaGetDeviceProperties(&prop, dev);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    const size_t max_persist = static_cast<size_t>(prop.persistingL2CacheMaxSize);
+    const size_t max_win = static_cast<size_t>(prop.accessPolicyMaxWindowSize);
+    const size_t clamped = req_bytes < max_persist ? req_bytes : max_persist;
+    err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, clamped);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    if (out_set_bytes) *out_set_bytes = clamped;
+    if (out_max_persist_bytes) *out_max_persist_bytes = max_persist;
+    if (out_max_window_bytes) *out_max_window_bytes = max_win;
+    return 0;
+}
+
+int ds_cuda_stream_set_access_policy_window(
+    ds_stream_t stream,
+    void* base_ptr,
+    size_t num_bytes,
+    float hit_ratio,
+    int hit_prop,
+    int miss_prop) {
+    cudaStreamAttrValue attr{};
+    if (num_bytes == 0 || hit_ratio <= 0.0f || base_ptr == nullptr) {
+        attr.accessPolicyWindow.base_ptr = nullptr;
+        attr.accessPolicyWindow.num_bytes = 0;
+        attr.accessPolicyWindow.hitRatio = 0.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    } else {
+        int dev = 0;
+        cudaError_t dev_err = cudaGetDevice(&dev);
+        if (dev_err != cudaSuccess) return static_cast<int>(dev_err);
+        cudaDeviceProp prop{};
+        dev_err = cudaGetDeviceProperties(&prop, dev);
+        if (dev_err != cudaSuccess) return static_cast<int>(dev_err);
+        const size_t max_win = static_cast<size_t>(prop.accessPolicyMaxWindowSize);
+        const size_t win_bytes = (num_bytes < max_win ? num_bytes : max_win) & ~size_t(127);
+        const float hr = hit_ratio < 0.0f ? 0.0f : (hit_ratio > 1.0f ? 1.0f : hit_ratio);
+        if (win_bytes == 0) {
+            attr.accessPolicyWindow.base_ptr = nullptr;
+            attr.accessPolicyWindow.num_bytes = 0;
+            attr.accessPolicyWindow.hitRatio = 0.0f;
+            attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+            attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+        } else {
+            attr.accessPolicyWindow.base_ptr = base_ptr;
+            attr.accessPolicyWindow.num_bytes = win_bytes;
+            attr.accessPolicyWindow.hitRatio = hr;
+            attr.accessPolicyWindow.hitProp = ds_map_access_property(hit_prop);
+            attr.accessPolicyWindow.missProp = ds_map_access_property(miss_prop);
+        }
+    }
+    return static_cast<int>(cudaStreamSetAttribute(
+        static_cast<cudaStream_t>(stream),
+        cudaStreamAttributeAccessPolicyWindow,
+        &attr));
+}
+
+int ds_cuda_ctx_reset_persisting_l2(void) {
+    return static_cast<int>(cudaCtxResetPersistingL2Cache());
+}
+
 const char* ds_cuda_last_error_str(void) {
     return cudaGetErrorString(cudaGetLastError());
 }

@@ -50,6 +50,19 @@ int ds_cuda_stream_destroy(ds_stream_t stream);
 int ds_cuda_stream_sync(ds_stream_t stream);
 int ds_cuda_stream_query(ds_stream_t stream);
 int ds_cuda_device_sync(void);
+int ds_cuda_device_set_persisting_l2(
+    size_t req_bytes,
+    size_t* out_set_bytes,
+    size_t* out_max_persist_bytes,
+    size_t* out_max_window_bytes);
+int ds_cuda_stream_set_access_policy_window(
+    ds_stream_t stream,
+    void* base_ptr,
+    size_t num_bytes,
+    float hit_ratio,
+    int hit_prop,
+    int miss_prop);
+int ds_cuda_ctx_reset_persisting_l2(void);
 int ds_wait_uva_flag_u32(
     const uint32_t* flag_ptr,
     const uint32_t* expected_ptr,

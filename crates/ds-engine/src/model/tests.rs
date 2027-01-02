@@ -2222,3 +2222,64 @@ fn wave58a_dp_split_attn_ag_counts_edge_cases_and_strip_bound() {
         8192, &sym_k7, 4, false, false, false, 1536
     ));
 }
+
+#[test]
+fn l2_persist_env_parsing() {
+    assert_eq!(parse_l2_persist_mib(None), 64, "default persisting L2 MiB");
+    assert_eq!(
+        parse_l2_persist_mib(Some("")),
+        64,
+        "empty value falls back to default"
+    );
+    assert_eq!(
+        parse_l2_persist_mib(Some("0")),
+        0,
+        "zero disables persisting L2"
+    );
+    assert_eq!(
+        parse_l2_persist_mib(Some(" 48 ")),
+        48,
+        "trimmed numeric value parses cleanly"
+    );
+    assert_eq!(
+        parse_l2_persist_mib(Some("invalid")),
+        64,
+        "invalid value falls back to default"
+    );
+
+    assert_eq!(
+        L2PersistTarget::parse(None),
+        L2PersistTarget::Kv3,
+        "default persisting L2 target is kv3"
+    );
+    assert_eq!(
+        L2PersistTarget::parse(Some("")),
+        L2PersistTarget::Kv3,
+        "empty target defaults to kv3"
+    );
+    assert_eq!(
+        L2PersistTarget::parse(Some("KV3")),
+        L2PersistTarget::Kv3,
+        "case-insensitive kv3"
+    );
+    assert_eq!(
+        L2PersistTarget::parse(Some(" kv3_idx ")),
+        L2PersistTarget::Kv3Idx,
+        "trimmed kv3_idx"
+    );
+    assert_eq!(
+        L2PersistTarget::parse(Some("arena")),
+        L2PersistTarget::Arena,
+        "arena target"
+    );
+    assert_eq!(
+        L2PersistTarget::parse(Some("DSPARK_WIN")),
+        L2PersistTarget::DsparkWin,
+        "dspark_win target"
+    );
+    assert_eq!(
+        L2PersistTarget::parse(Some("unknown_target")),
+        L2PersistTarget::Kv3,
+        "unrecognized target falls back to kv3"
+    );
+}

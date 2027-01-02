@@ -793,6 +793,24 @@ pub mod ffi {
         pub fn ds_cuda_stream_query(stream: DsStream) -> i32;
         /// Blockes until every stream of the device is idle; used at reuest boundaries and shutdown.
         pub fn ds_cuda_device_sync() -> i32;
+        /// Sets the device persisting L2 cache set-aside size (clamped to `persistingL2CacheMaxSize`) and reports device L2 limits.
+        pub fn ds_cuda_device_set_persisting_l2(
+            req_bytes: usize,
+            out_set_bytes: *mut usize,
+            out_max_persist_bytes: *mut usize,
+            out_max_window_bytes: *mut usize,
+        ) -> i32;
+        /// Sets or clears a stream's L2 access policy window (`hit_prop`/`miss_prop`: `0=Normal`, `1=Streaming`, `2=Persisting`).
+        pub fn ds_cuda_stream_set_access_policy_window(
+            stream: DsStream,
+            base_ptr: *mut c_void,
+            num_bytes: usize,
+            hit_ratio: f32,
+            hit_prop: i32,
+            miss_prop: i32,
+        ) -> i32;
+        /// Resets all persisting L2 cache lines on the current CUDA context back to normal eviction.
+        pub fn ds_cuda_ctx_reset_persisting_l2() -> i32;
         /// Spin-waits on a Grace-UVA `u32` flag until it equels `expected`, keeps the flag volatile, and is how the CPU waits for a GPU-written stage handoff.
         pub fn ds_wait_uva_flag_u32(
             flag_ptr: *const u32,
@@ -4045,6 +4063,59 @@ impl Gb300Device {
     pub fn create_stream_with_priority(&self, priority: StreamPriority) -> Result<CudaStream> {
         CudaStream::new_with_priority(priority)
     }
+
+    /// Binds this device ordinal as the calling OS thread's active CUDA device.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `cudaSetDevice` fails for `self.device_id`.
+    pub fn make_current(&self) -> Result<()> {
+        check_cuda(
+            // SAFETY: `self.device_id` is a valid CUDA device ordinal bound at init time.
+            unsafe { ffi::ds_cuda_set_device(self.device_id) },
+            "ds_cuda_set_device",
+        )
+    }
+
+    /// Configures the device persisting L2 cache set-aside (clamped to `persistingL2CacheMaxSize`)
+    /// and returns `(set_bytes, max_persist_bytes, max_window_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if binding the device or setting `cudaLimitPersistingL2CacheSize` fails.
+    pub fn set_persisting_l2_bytes(&self, req_bytes: usize) -> Result<(usize, usize, usize)> {
+        self.make_current()?;
+        let mut set_bytes = 0usize;
+        let mut max_persist = 0usize;
+        let mut max_window = 0usize;
+        check_cuda(
+            // SAFETY: the three out-pointers are stack locals written by CUDA on success.
+            unsafe {
+                ffi::ds_cuda_device_set_persisting_l2(
+                    req_bytes,
+                    &raw mut set_bytes,
+                    &raw mut max_persist,
+                    &raw mut max_window,
+                )
+            },
+            "ds_cuda_device_set_persisting_l2",
+        )?;
+        Ok((set_bytes, max_persist, max_window))
+    }
+
+    /// Resets all persisting L2 cache lines on this device's current context back to normal eviction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if binding the device or calling `cudaCtxResetPersistingL2Cache` fails.
+    pub fn reset_persisting_l2(&self) -> Result<()> {
+        self.make_current()?;
+        check_cuda(
+            // SAFETY: resets L2 persistence state on the active CUDA context with no pointer args.
+            unsafe { ffi::ds_cuda_ctx_reset_persisting_l2() },
+            "ds_cuda_ctx_reset_persisting_l2",
+        )
+    }
 }
 
 /// RAII non-blocking CUDA stream, the ordering edge every launch and copy of a step rides on.
@@ -4172,6 +4243,56 @@ impl CudaStream {
             check_cuda(-rc, "stream_query")?;
             Ok(false)
         }
+    }
+
+    /// Configures a persisting L2 access policy window (`hitProp = Persisting`, `missProp = Normal`)
+    /// on this stream covering `[base_ptr, base_ptr + num_bytes)` with `hit_ratio` in `[0.0, 1.0]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `cudaStreamSetAttribute(cudaStreamAttributeAccessPolicyWindow)` returns a CUDA error.
+    #[expect(
+        clippy::not_unsafe_ptr_arg_deref,
+        reason = "CUDA stream access policy windows treat base_ptr solely as a virtual address range tag for L2 eviction classification and never dereference it"
+    )]
+    pub fn set_l2_access_policy_window(
+        &self,
+        base_ptr: *mut c_void,
+        num_bytes: usize,
+        hit_ratio: f32,
+    ) -> Result<()> {
+        check_cuda(
+            // SAFETY: `self.raw` is a live CUDA stream owned by `&self`; `base_ptr` is only used as
+            // a virtual address range tag for L2 cache policy classification and is never dereferenced by the host.
+            unsafe {
+                ffi::ds_cuda_stream_set_access_policy_window(
+                    self.raw, base_ptr, num_bytes, hit_ratio, 2, 0,
+                )
+            },
+            "ds_cuda_stream_set_access_policy_window",
+        )
+    }
+
+    /// Clears this stream's L2 access policy window back to default (`num_bytes = 0`, `hit_ratio = 0.0`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `cudaStreamSetAttribute(cudaStreamAttributeAccessPolicyWindow)` returns a CUDA error.
+    pub fn clear_l2_access_policy_window(&self) -> Result<()> {
+        check_cuda(
+            // SAFETY: `self.raw` is a live CUDA stream owned by `&self`; null/zero clears the policy window.
+            unsafe {
+                ffi::ds_cuda_stream_set_access_policy_window(
+                    self.raw,
+                    std::ptr::null_mut(),
+                    0,
+                    0.0,
+                    0,
+                    0,
+                )
+            },
+            "ds_cuda_stream_set_access_policy_window",
+        )
     }
 }
 

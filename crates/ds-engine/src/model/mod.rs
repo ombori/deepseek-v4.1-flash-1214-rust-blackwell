@@ -1388,6 +1388,173 @@ pub(super) fn dense_wht16_nvfp4_min_m() -> usize {
     })
 }
 
+/// Wave 70A: Target GPU buffer pinned into the GB202 persisting L2 cache window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum L2PersistTarget {
+    /// Paged compressed KV pool for YOCO source 3 (`scratch.paged_kv[3].compress_kv_pool`, fallback to last).
+    Kv3,
+    /// Paged indexer K pool for YOCO source 3 (`scratch.paged_kv[3].index_k_pool`, fallback to last).
+    Kv3Idx,
+    /// Graph-colored transient activation arena (`scratch._transient_arena`).
+    Arena,
+    /// `DSpark` sliding-window KV ring (`dspark.window_kv`, if loaded).
+    DsparkWin,
+}
+
+impl L2PersistTarget {
+    #[must_use]
+    pub(super) fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return Self::Kv3;
+        };
+        let s = raw.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("kv3") {
+            Self::Kv3
+        } else if s.eq_ignore_ascii_case("kv3_idx") {
+            Self::Kv3Idx
+        } else if s.eq_ignore_ascii_case("arena") {
+            Self::Arena
+        } else if s.eq_ignore_ascii_case("dspark_win") {
+            Self::DsparkWin
+        } else {
+            tracing::warn!(
+                raw = s,
+                "Unrecognized SAGE_L2_PERSIST_TARGET value; defaulting to kv3"
+            );
+            Self::Kv3
+        }
+    }
+
+    #[must_use]
+    fn from_env() -> Self {
+        let raw = std::env::var("SAGE_L2_PERSIST_TARGET").ok();
+        Self::parse(raw.as_deref())
+    }
+
+    #[must_use]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kv3 => "kv3",
+            Self::Kv3Idx => "kv3_idx",
+            Self::Arena => "arena",
+            Self::DsparkWin => "dspark_win",
+        }
+    }
+}
+
+/// Wave 70A: Parses `SAGE_L2_PERSIST_MIB` (default `64`; `0` disables persisting L2 entirely).
+#[must_use]
+pub(super) fn parse_l2_persist_mib(raw: Option<&str>) -> usize {
+    let Some(raw) = raw else {
+        return 64;
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return 64;
+    }
+    s.parse::<usize>().unwrap_or(64)
+}
+
+#[must_use]
+fn l2_persist_mib_from_env() -> usize {
+    let raw = std::env::var("SAGE_L2_PERSIST_MIB").ok();
+    parse_l2_persist_mib(raw.as_deref())
+}
+
+/// Wave 70A: Configures GB202 persisting L2 cache set-aside and stream access policy windows
+/// on compute streams (`stream`, `aux_stream`, `gc_compute_stream`, `gc_aux_stream`), leaving
+/// `swap_stream` and `gc_comm_stream` untouched. Must run before any warmup or CUDA Graph capture.
+fn configure_persisting_l2(
+    device: &Gb300Device,
+    ep_rank: usize,
+    scratch: &ScratchBuffers,
+    dspark: Option<&DsparkState>,
+    compute_streams: &[Option<&CudaStream>],
+) -> Result<()> {
+    let persist_mib = l2_persist_mib_from_env();
+    if persist_mib == 0 {
+        return Ok(());
+    }
+    let target = L2PersistTarget::from_env();
+    let req_bytes = persist_mib.saturating_mul(1024 * 1024);
+    let (set_b, max_persist, max_win) = device.set_persisting_l2_bytes(req_bytes)?;
+    if set_b == 0 {
+        if ep_rank == 0 {
+            info!(
+                persist_mib,
+                target = target.as_str(),
+                max_persist_mib = format_args!("{:.2}", size_f64(max_persist) / (1024.0 * 1024.0)),
+                "Persisting L2 cache unavailable on device; skipping access policy window"
+            );
+        }
+        return Ok(());
+    }
+    let target_buf: Option<(*mut std::ffi::c_void, usize)> = match target {
+        L2PersistTarget::Kv3 => scratch
+            .paged_kv
+            .get(3)
+            .or_else(|| scratch.paged_kv.last())
+            .map(|pkv| {
+                (
+                    pkv.compress_kv_pool.as_ptr().cast_mut().cast(),
+                    pkv.compress_kv_pool.len(),
+                )
+            }),
+        L2PersistTarget::Kv3Idx => scratch
+            .paged_kv
+            .get(3)
+            .or_else(|| scratch.paged_kv.last())
+            .map(|pkv| {
+                (
+                    pkv.index_k_pool.as_ptr().cast_mut().cast(),
+                    pkv.index_k_pool.len(),
+                )
+            }),
+        L2PersistTarget::Arena => Some((
+            scratch._transient_arena.as_ptr().cast_mut().cast(),
+            scratch._transient_arena.len(),
+        )),
+        L2PersistTarget::DsparkWin => dspark.map(|dsp| {
+            (
+                dsp.window_kv.as_ptr().cast_mut().cast(),
+                dsp.window_kv.len(),
+            )
+        }),
+    };
+    let Some((base_ptr, buf_bytes)) = target_buf else {
+        if ep_rank == 0 {
+            info!(
+                target = target.as_str(),
+                set_mib = format_args!("{:.2}", size_f64(set_b) / (1024.0 * 1024.0)),
+                "Persisting L2 target buffer not present; skipping access policy window"
+            );
+        }
+        return Ok(());
+    };
+    let win_bytes = buf_bytes.min(max_win);
+    if win_bytes == 0 || base_ptr.is_null() {
+        return Ok(());
+    }
+    let hit_ratio = (size_f32(set_b) / size_f32(win_bytes)).clamp(0.0, 1.0);
+    for st in compute_streams.iter().flatten() {
+        st.set_l2_access_policy_window(base_ptr, win_bytes, hit_ratio)?;
+    }
+    if ep_rank == 0 {
+        info!(
+            target = target.as_str(),
+            req_mib = persist_mib,
+            set_mib = format_args!("{:.2}", size_f64(set_b) / (1024.0 * 1024.0)),
+            max_persist_mib = format_args!("{:.2}", size_f64(max_persist) / (1024.0 * 1024.0)),
+            max_win_mib = format_args!("{:.2}", size_f64(max_win) / (1024.0 * 1024.0)),
+            buf_mib = format_args!("{:.2}", size_f64(buf_bytes) / (1024.0 * 1024.0)),
+            win_mib = format_args!("{:.2}", size_f64(win_bytes) / (1024.0 * 1024.0)),
+            hit_ratio = format_args!("{hit_ratio:.4}"),
+            "Configured GB202 persisting L2 cache window"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 /// One FP8 (E4M3) block-scaled weight with its Blackwell-swizzled `UE8M0` scale view.
 pub struct Fp8Weight {
@@ -6167,6 +6334,19 @@ impl Gb300ModelRunner {
         scratch.sub_out_f32.zero_async(&stream)?;
         stream.sync()?;
 
+        configure_persisting_l2(
+            &device,
+            0,
+            &scratch,
+            None,
+            &[
+                Some(&stream),
+                Some(&aux_stream),
+                Some(&gc_compute_stream),
+                Some(&gc_aux_stream),
+            ],
+        )?;
+
         info!(
             elapsed_ms = t0.elapsed().as_millis(),
             hbm_experts = hbm_exp,
@@ -7126,6 +7306,19 @@ impl Gb300ModelRunner {
                             buf.zero_async(&stream)?;
                         }
                         stream.sync()?;
+
+                        configure_persisting_l2(
+                            &device,
+                            ep_rank,
+                            &scratch,
+                            dspark.as_ref(),
+                            &[
+                                Some(&stream),
+                                Some(&aux_stream),
+                                Some(&gc_compute_stream),
+                                Some(&gc_aux_stream),
+                            ],
+                        )?;
 
                         // Barrier 2: Rank 0 publishes its portable pinned Engram pointers for Ranks 1..N-1,
                         // and all ranks agree on post-KV free GDDR7 so P2P certified MXFP8 `lm_head` &
